@@ -155,6 +155,13 @@ finger and land where it lifts. A second finger (a pinch) cancels the unfinished
 drawing or brush stroke and keeps the tool armed; the chart stays held until every
 finger has lifted, so that pinch does not zoom. Elsewhere the chart pans and
 pinches as without the library. The mouse places and selects at the press.
+The touch / pen hit band (`touchHitTolerance`) is computed per press inside a
+scoped hit test, so a second-finger cancel or a browser `pointercancel` leaves no
+widened slop for the next press; the mouse always keeps the 6 px band and is never
+widened. Fill / background hits — the interior of a rectangle, circle, ellipse,
+range or position box, including when the shape is selected — count only for touch
+presses: a mouse (or pen) press on a fill passes through to the chart, while a
+touch press on the already selected fill starts the body drag.
 
 Drawing flags: `locked` (selectable, but no drag and no Delete) and `hidden`
 (not drawn, hit or selected). A drawing that gets hidden leaves the

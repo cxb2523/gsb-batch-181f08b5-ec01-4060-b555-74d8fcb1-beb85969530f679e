@@ -49,15 +49,14 @@ import { imageAnchors, imageBox } from "./images";
 import { signpostLayout } from "./signpost";
 import { calloutLayout, commentLayout, noteLayout, pinLayout, priceLabelLayout, priceLabelText, textToolLayout } from "./text-tools";
 
-/** A press on a fill, off the strokes (see HitResult `background`). */
+/** A press on a fill, off the strokes (see HitResult `background`). The marker
+ *  stays on the result even when the drawing is selected: selection decides
+ *  whether the runtime may drag the fill (the DrawingManager lets a touch
+ *  press on an already selected shape start the body drag), while
+ *  `pickTopmostHit`'s `fills` gate decides per pointer kind whether a
+ *  background hit counts at all. Collapsing it to a plain body here would let
+ *  a mouse press bypass the mouse-ignores-fill rule for a selected shape. */
 const background = (): HitResult => ({ hit: "body", background: true });
-
-/** Rectangle, circle, ellipse and the box tools (ranges, positions; TV
- *  backgroundHitTarget = MovePoint while selected): the fill of the selected
- *  shape is its body, so a press there keeps the selection and drags it;
- *  unselected it stays a background hit. */
-const grabbedWhenSelected = (hit: HitResult | null, selected: boolean): HitResult | null =>
-  selected && hit?.hit === "body" && hit.background ? { hit: "body" } : hit;
 
 /** The fill of a filled shape hits only while it is drawn. */
 const filled = (d: Drawing): boolean => d.style.fillBackground !== false;
@@ -253,7 +252,10 @@ function lineHit(pts: Pt[], cursor: Pt, tol = hitTolerance()): HitResult | null 
 /** Position tool (TV model): 4 virtual anchors — 0 = entry (free), 1 = close
  *  point (time-only), 2 = stop (price-only), 3 = target (price-only) — plus
  *  the risk/reward box body. Anchors come from positionAnchors, the same
- *  source as the renderer, so a drawn handle is always the grabbed one. */
+ *  source as the renderer, so a drawn handle is always the grabbed one. The
+ *  zones (always filled) are a background hit; the runtime's pointer gate
+ *  decides whether that fill counts (the DrawingManager counts background
+ *  hits for touch presses and ignores them for mouse / pen). */
 function positionHit(drawing: Drawing, pts: Pt[], cursor: Pt, coords: Coords | null | undefined): HitResult | null {
   if (!drawing.points[0] || !drawing.points[1]) return null;
   const geo = positionAnchors(drawing, pts, coords);
@@ -585,7 +587,8 @@ function circleHit(drawing: Drawing, pts: Pt[], cursor: Pt, tol: number): HitRes
  *  lines and the vertical distance line; date range: the two time lines and
  *  the horizontal distance line; date and price range: both distance lines
  *  and the border when drawn); the box is a background hit while the fill is
- *  on, the body while selected (like the rectangle). */
+ *  on. The manager's pointer gate ignores that fill for a mouse and counts it
+ *  for touch; a touch press on an already selected range drags the box. */
 function priceRangeHit(drawing: Drawing, pts: Pt[], cursor: Pt, width: number): HitResult | null {
   const h = endpointHit(pts, cursor);
   if (h) return h;
@@ -1285,7 +1288,7 @@ function hitTestKindOf(
       return forecastHit(pts, cursor, tol);
     case "long-position":
     case "short-position":
-      return grabbedWhenSelected(positionHit(drawing, pts, cursor, coords), selected);
+      return positionHit(drawing, pts, cursor, coords);
     case "bar-pattern":
       return barsPatternHit(drawing, pts, cursor, coords, tol);
     case "ghost-feed":
@@ -1452,17 +1455,17 @@ function hitTestKindOf(
     case "fib-retracement":
       return fibLevelsHit(drawing, pts, cursor, width, coords);
     case "rectangle":
-      return grabbedWhenSelected(rectangleToolHit(drawing, pts, cursor, coords?.timeAxis().width || width, tol), selected);
+      return rectangleToolHit(drawing, pts, cursor, coords?.timeAxis().width || width, tol);
     case "circle":
-      return grabbedWhenSelected(circleHit(drawing, pts, cursor, tol), selected);
+      return circleHit(drawing, pts, cursor, tol);
     case "ellipse":
-      return grabbedWhenSelected(ellipse3Hit(drawing, pts, cursor, tol), selected);
+      return ellipse3Hit(drawing, pts, cursor, tol);
     case "price-range":
-      return grabbedWhenSelected(priceRangeHit(drawing, pts, cursor, width), selected);
+      return priceRangeHit(drawing, pts, cursor, width);
     case "date-range":
-      return grabbedWhenSelected(dateRangeHit(drawing, pts, cursor, height), selected);
+      return dateRangeHit(drawing, pts, cursor, height);
     case "date-and-price-range":
-      return grabbedWhenSelected(dateAndPriceRangeHit(drawing, pts, cursor), selected);
+      return dateAndPriceRangeHit(drawing, pts, cursor);
     case "triangle":
       return triangleHit(drawing, pts, cursor, tol);
   }

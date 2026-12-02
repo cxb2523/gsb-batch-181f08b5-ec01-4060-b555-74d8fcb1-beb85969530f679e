@@ -621,9 +621,15 @@ export class DrawingManager {
     return (snapped && projectPoint(this.coords, snapped)) || cur;
   }
 
-  /** `touch`: a fill counts as the drawing's body; a mouse or pen press on
-   *  a fill passes through to the chart (TV MOVEPOINT_BACKGROUND).
-   *  `touchLike`: a touch / pen pointer, hit with `touchHitTolerance`. */
+  /** Pointer-aware topmost hit. `touch` (strict `pointerType === "touch"`) is
+   *  the only pointer kind that counts fill / background hits: a mouse or pen
+   *  press on a fill passes through to the chart (TV MOVEPOINT_BACKGROUND),
+   *  including the fill of an already selected shape — the core keeps the
+   *  `background` marker on selected fills, so this `fills` gate is the one
+   *  place the pointer-kind distinction is enforced and widening the slop can
+   *  never let a mouse reach a fill. `touchLike` (touch or pen) decides the
+   *  widened `touchHitTolerance` band for strokes, handles and boxes; the
+   *  mouse always passes `undefined` and gets the 6 px slop. */
   private hitTopmost(sp: Pt, touch: boolean, touchLike: boolean): { drawing: Drawing; mode: HitResult; pts: Pt[] } | null {
     const { w, h } = this.paneSize();
     // Drawings are clipped to the pane (TV): nothing hits over the axes.

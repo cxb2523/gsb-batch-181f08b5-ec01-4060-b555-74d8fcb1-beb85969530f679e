@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Touch hit tolerance now reaches every hit-test branch and stays consistent with the
+  mouse / fill distinction (task: touch tolerance through the hit chain):
+  - The `background` marker of a fill hit is no longer collapsed to a plain body when the
+    shape is selected (`grabbedWhenSelected` removed from the rectangle, circle, ellipse,
+    price / date / date-and-price range and long / short position dispatches). The marker now
+    survives `hitTestKind`, so `pickTopmostHit(..., { fills })` — the manager's pointer gate —
+    is the single place that decides whether a fill counts: a mouse or pen press on a fill
+    passes through to the chart **even when the shape is selected**, while a touch press on
+    the selected fill still starts the body drag (the gesture's `canDrag` comes from the
+    selection state). Widening the touch band can therefore never make a mouse select or
+    drag a fill area.
+  - The widened slop from `touchHitTolerance` was already applied through the scoped
+    `withHitTolerance` global to endpoint handles (`handleHitRadius`), plain and
+    width-scaled stroke tolerances (`hitTolerance` / `strokeTolerance`, including the
+    `lineTol(s, width)` branches), text / marker / image boxes (`hitSlopExtra`) and every
+    per-kind outline; tests now pin the width-scaled stacking (a 10 px line hit at 12 px
+    off with 16, missed by the mouse at the same offset) and the full selected-fill family
+    (rectangle, circle, ellipse, price / date / date-and-price range) for touch vs mouse.
+  - Tolerance state is request-scoped via `withHitTolerance` (save / restore in `finally`,
+    nesting-safe), so a second finger cancelling an unfinished placement (`cancelPlacement`)
+    or a browser `pointercancel` cannot leave the widened slop set; the next mouse press —
+    and the next touch press — always compute from the option with the mouse 6 px floor.
+    New `test/touch-tolerance-acceptance.test.ts` covers acceptance A1–A5 end to end with
+    the pointer harness.
+
 ## 0.11.2 (01/12/2026)
 
 ### Fixed

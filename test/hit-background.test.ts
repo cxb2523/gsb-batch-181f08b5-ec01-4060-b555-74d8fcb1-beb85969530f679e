@@ -2,8 +2,12 @@
 // handles and text of every drawing (TV background hits), so a filled shape on top never hides
 // the lines under it. The outline still hits with the fill off.
 // #31: the manager counts a fill only for touch; a mouse press on it passes through to the chart.
-// #32: a selected rectangle, circle or ellipse is grabbed by its fill.
-// #40: level / grid tools hit their lines, not their box; range and position boxes follow #32.
+// #32 / task 65027: the `background` marker stays on a selected shape's fill (selection no longer
+// rewrites it to a plain body): the pointer gate is the single mouse-vs-touch decision, so a
+// selected rectangle / circle / ellipse / box fill is grabbed by touch (the selection makes the
+// gesture draggable) but a mouse press on it still passes through.
+// #40: level / grid tools hit their lines, not their box; range and position boxes keep their
+// background fill marker in every selection state.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultStyleFor, hitTestKind, pickTopmostHit, type Drawing, type DrawingStyle, type HitResult, type Pt } from "../src";
 import { OFF, ptr, setup } from "./pointer-harness";
@@ -40,13 +44,25 @@ describe("filled shapes (#30)", () => {
     });
   }
 
-  it("selected rectangle, circle and ellipse: the fill is the body; the other shapes keep a background fill (#32)", () => {
+  it("selection keeps the fill as a background hit for every shape (the pointer gate decides the grab)", () => {
     const sel = (dr: Drawing, pts: Pt[], c: Pt) => hitTestKind(dr, pts, c, W, H, null, true);
     for (const s of SHAPES) {
-      const grabbed = s.kind === "rectangle" || s.kind === "circle" || s.kind === "ellipse";
-      expect(sel(d(s.kind), s.pts, s.inside)).toEqual(grabbed ? BODY : BG);
+      // The background marker is stable under selection: the manager's
+      // pickTopmostHit({ fills }) gate ignores it for a mouse and counts it for touch;
+      // a touch on an already selected shape then drags via the selection state.
+      expect(sel(d(s.kind), s.pts, s.inside)).toEqual(BG);
       expect(sel(d(s.kind, { fillBackground: false }), s.pts, s.inside)).toBeNull();
+      // The outline stays a plain body hit while selected.
+      expect(sel(d(s.kind), s.pts, s.edge)).toEqual(BODY);
     }
+    // The pointer gate itself: a mouse-style (`fills: false`) pick drops the selected fill,
+    // a touch-style pick (`fills: true`) returns it as the topmost background.
+    const rect = d("rectangle");
+    const pts = SHAPES[0].pts;
+    const inside = SHAPES[0].inside;
+    const tested = (dr: Drawing) => hitTestKind(dr, pts, inside, W, H, null, true);
+    expect(pickTopmostHit([rect], tested, { fills: false })).toBeNull();
+    expect(pickTopmostHit([rect], tested, { fills: true })?.hit).toEqual(BG);
   });
 
   it("rectangle: anchors still win, the extended box hits up to the pane edge", () => {
@@ -125,10 +141,10 @@ describe("level, grid and box tools (#40)", () => {
     { name: "long-position", mk: (s) => dp("long-position", 2, s), pts: [{ x: 100, y: 250 }, { x: 300, y: 250 }], line: { x: 200, y: 210 }, inside: { x: 200, y: 230 }, noFill: false },
   ];
   for (const t of BOXES) {
-    it(`${t.name}: a line = body; the box = background, the body while selected`, () => {
+    it(`${t.name}: a line = body; the box stays a background hit while selected (the pointer gate grabs it for touch)`, () => {
       expect(hit(t.mk(), t.pts, t.line)).toEqual(BODY);
       expect(hit(t.mk(), t.pts, t.inside)).toEqual(BG);
-      expect(sel(t.mk(), t.pts, t.inside)).toEqual(BODY);
+      expect(sel(t.mk(), t.pts, t.inside)).toEqual(BG);
       if (t.noFill) {
         expect(hit(t.mk({ fillBackground: false }), t.pts, t.inside)).toBeNull();
         expect(sel(t.mk({ fillBackground: false }), t.pts, t.inside)).toBeNull();
@@ -200,18 +216,35 @@ describe("DrawingManager (#30)", () => {
     expect(s.chart.applyOptions).not.toHaveBeenCalled();
     expect(s.dm.selection()).toEqual([]);
   });
-  it("a selected rectangle takes a mouse press on its fill: it stays selected and the gesture is its drag (#32)", () => {
+  it("a mouse press on a SELECTED rectangle's fill still passes through (the background gate is pointer-based)", () => {
     const { s, rect } = scene();
-    s.el.dispatchEvent(ptr("pointerdown", "mouse", 150, 350));
-    s.doc.dispatchEvent(ptr("pointerup", "mouse", 150, 350));
-    expect(s.dm.selection()).toEqual([rect]);
+    s.dm.select([rect]);
     s.chart.applyOptions.mockClear();
+    const before = s.dm.get(rect)!.points.map((p) => ({ ...p }));
     const down = ptr("pointerdown", "mouse", 100, 300);
     const stop = vi.spyOn(down, "stopPropagation");
     s.el.dispatchEvent(down);
-    expect(stop).toHaveBeenCalled();
-    expect(s.chart.applyOptions.mock.calls).toEqual([[OFF]]);
+    // The fill keeps its background marker while selected; the mouse gate drops it, so the
+    // manager neither stops the event nor holds the chart and the empty-press path clears selection.
+    expect(stop).not.toHaveBeenCalled();
+    expect(s.chart.applyOptions).not.toHaveBeenCalled();
+    expect(s.dm.selection()).toEqual([]);
     s.doc.dispatchEvent(ptr("pointerup", "mouse", 100, 300));
+    expect(s.dm.get(rect)!.points).toEqual(before);
+  });
+  it("a touch press on a selected rectangle's fill takes the gesture and drags the box", () => {
+    const { s, rect } = scene();
+    s.dm.select([rect]);
+    s.chart.applyOptions.mockClear();
+    const down = ptr("pointerdown", "touch", 100, 300, { pointerId: 1 });
+    const stop = vi.spyOn(down, "stopPropagation");
+    s.el.dispatchEvent(down);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(s.chart.applyOptions.mock.calls).toEqual([[OFF]]);
+    s.doc.dispatchEvent(ptr("pointermove", "touch", 140, 300, { pointerId: 1 }));
+    s.doc.dispatchEvent(ptr("pointerup", "touch", 140, 300, { pointerId: 1 }));
+    // dx = +40 screen px maps 1:1 to the time coordinate; the fill drag moved both anchors.
+    expect(s.dm.get(rect)!.points.map((p) => p.time)).toEqual([90, 390]);
     expect(s.dm.selection()).toEqual([rect]);
   });
   it("a touch on the rectangle's fill selects it (#31)", () => {
