@@ -7,6 +7,7 @@ content.system.stages.stage.create = function (...args) {
 content.system.stages.stage.prototype = {
   construct: function (t) {
     this.t = t
+    this.destroyed = false
 
     this.bus = content.system.kaleido.createSend()
     this.bus.gain.value = engine.const.zeroGain
@@ -17,7 +18,23 @@ content.system.stages.stage.prototype = {
     return this
   },
   destroy: function () {
-    engine.props.destroy(...this.props)
+    if (this.destroyed) {
+      return this
+    }
+
+    this.destroyed = true
+
+    // The engine resets all props on state reset before stages are reset.
+    // Only destroy props that this stage still owns so a reused stage is not
+    // torn down twice.
+    const live = new Set(engine.props.get())
+
+    if (this.props && this.props.length) {
+      engine.props.destroy(
+        ...this.props.filter((prop) => live.has(prop))
+      )
+    }
+
     this.props = []
 
     setTimeout(() => {

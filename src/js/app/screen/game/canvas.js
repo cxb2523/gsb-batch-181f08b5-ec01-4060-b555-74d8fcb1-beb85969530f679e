@@ -34,7 +34,7 @@ app.screen.game.canvas = (() => {
   }
 
   function analyzeStage(stage) {
-    if (!stage) {
+    if (!stage || stage.destroyed || !stage.props || !stage.props.length) {
       return []
     }
 
@@ -45,15 +45,36 @@ app.screen.game.canvas = (() => {
     const maxFrequency = engine.utility.midiToFrequency(root + 48 + 17),
       minFrequency = engine.utility.midiToFrequency(root + 24 - 9)
 
-    return stage.props.map((prop, index) => ({
-      angle: Math.sin(prop.relative.euler().yaw),
-      distance: engine.utility.scale(prop.distance, content.const.stageMinRadius, content.const.stageMaxRadius, 1, 0),
-      frequency: engine.utility.clamp(engine.utility.scale(prop.synth.param.frequency.value, minFrequency, maxFrequency, 0, 1), 0, 1),
-      gain,
-      index,
-      mod: prop.synth.param.mod.frequency.value,
-      z: stage.z,
-    }))
+    const analysis = []
+
+    for (const [index, prop] of stage.props.entries()) {
+      if (!isLiveProp(prop)) {
+        continue
+      }
+
+      analysis.push({
+        angle: Math.sin(prop.relative.euler().yaw),
+        distance: engine.utility.scale(prop.distance, content.const.stageMinRadius, content.const.stageMaxRadius, 1, 0),
+        frequency: engine.utility.clamp(engine.utility.scale(prop.synth.param.frequency.value, minFrequency, maxFrequency, 0, 1), 0, 1),
+        gain,
+        index,
+        mod: prop.synth.param.mod.frequency.value,
+        z: stage.z,
+      })
+    }
+
+    return analysis
+  }
+
+  function isLiveProp(prop) {
+    return Boolean(
+      prop &&
+      prop.instantiated &&
+      prop.relative &&
+      prop.synth &&
+      prop.synth.param &&
+      prop.synth.param.frequency
+    )
   }
 
   function calculatePatternRect(distance, angle, size) {
