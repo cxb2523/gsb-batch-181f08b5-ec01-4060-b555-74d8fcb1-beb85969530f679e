@@ -148,11 +148,11 @@ export class Engine {
     return { midi, freq, velocity: vel };
   }
 
-  noteOff(id) {
+  noteOff(id, { force = false } = {}) {
     const entry = this.voices.get(id);
     if (!entry) return;
     if (entry.voice.ring) return; // percussive presets ring out on their own
-    if (this.sustain) {
+    if (this.sustain && !force) {
       this.sustained.add(id);
       return;
     }
@@ -179,6 +179,18 @@ export class Engine {
     this.sustained.delete(id);
   }
 
+  /**
+   * Immediately end every voice. Used when the sound or scale changes: the old
+   * sound's held notes and drum tails must never ring underneath the new one.
+   * Clears every pending voice timer and sustain bookkeeping so nothing is left
+   * dangling. The sustain *switch* stays untouched — it mirrors the Space key.
+   */
+  stopAll() {
+    for (const id of [...this.voices.keys()]) this.stopVoice(id, true);
+    this.voices.clear();
+    this.sustained.clear();
+  }
+
   setSustain(on) {
     this.sustain = on;
     if (!on) {
@@ -188,9 +200,7 @@ export class Engine {
   }
 
   panic() {
-    for (const id of [...this.voices.keys()]) this.stopVoice(id, true);
-    this.voices.clear();
-    this.sustained.clear();
+    this.stopAll();
     if (this.ctx) {
       fadeOut(this.delFb.gain, this.ctx.currentTime, 0.05);
       this.delFb.gain.setTargetAtTime(0.34, this.ctx.currentTime + 0.2, 0.1);

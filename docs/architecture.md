@@ -50,6 +50,24 @@ comes back up without having moved past the drag threshold, it counts as a click
 instead (`App.pressKnob`) — which is how the sound knob steps through the presets
 in the current pack.
 
+## Switching pack, preset and scale
+
+All three changes (`setPack`, `setPreset`, `setScale`) call `App.beginSwitch`
+before applying the new sound. A switch must never leave the old sound ringing
+underneath the new one, so `beginSwitch`:
+
+1. bumps `auditionGen` and cancels every timer from the previous audition;
+2. marks the held keys released and clears the `held`/`mouseHeld` sets, so a key
+   the user still has physically down can be re-pressed for a fresh note;
+3. calls `Engine.stopAll` to kill every voice, including ringing drum tails.
+
+The new sound's audition is scheduled through `scheduleAudition`, whose
+callbacks capture the generation and no-op once a newer switch bumps it. Only
+the most recent audition can therefore sound, and its ids
+(`preview:<gen>` / `aud<gen>:<n>`) never overlap a user key's `k<index>` id.
+Sustain state is preserved across a switch (it tracks the Space key), while the
+engine's `sustained` voice set is cleared along with the voices.
+
 Keyboard input is bound on `window` and uses `event.code`, so the mapping
 follows physical key positions rather than the user's layout.
 

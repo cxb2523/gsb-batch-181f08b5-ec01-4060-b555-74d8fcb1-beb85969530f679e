@@ -7,6 +7,23 @@ npm install
 npm start
 ```
 
+## Switch-lifecycle tests
+
+`tools/switch-test.mjs` verifies that pack, preset and scale switches end every
+current voice before applying the new sound, that rapid switches leave only the
+newest audition audible with no dangling timers, and that sustain bookkeeping
+stays consistent. It runs under plain Node — no Electron needed — by loading the
+real `src/app.js` against a mock Web Audio graph and DOM, with a virtual clock
+so timers and ring-voice cleanup are deterministic:
+
+```bash
+node tools/switch-test.mjs
+```
+
+The mock nodes record note-on/off/kill and every scheduled timer, which is the
+state under test. The shim that exports `App` (the app normally boots itself on
+`DOMContentLoaded`) is written into `src/` and removed again on exit.
+
 ## Screenshot harness
 
 Iterating on pixel art through a live always-on-top window is slow. `tools/shots.mjs`
@@ -92,6 +109,7 @@ src/audio/           engine, dsp, voice, scales, audit
 src/audio/packs/     one file per sound pack, aggregated by presets.js
 src/core/            layout, keymap, pet
 src/render/          pixel, font, theme, device, display, face, particles
-tools/shots.mjs      Screenshot harness
+tools/shots.mjs       Screenshot harness
+tools/switch-test.mjs Headless pack/preset/scale switching tests
 docs/                These documents
 ```

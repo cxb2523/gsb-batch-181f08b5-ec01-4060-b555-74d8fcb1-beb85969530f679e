@@ -78,6 +78,12 @@ class App {
     this.knobDrag = null;
     this.lastPetAt = -99;
 
+    // Auditions are scheduled with setTimeout. Each switch (pack, preset or
+    // scale) gets a new generation, and timers from older generations no-op, so
+    // a switch can never leave a stale preview queued behind the current one.
+    this.auditionGen = 0;
+    this.auditionTimers = [];
+
     this.state = {
       time: 0,
       theme: themeFor(PACKS[0].presets[0].accent),
@@ -488,6 +494,9 @@ class App {
 
   panic() {
     this.releaseAll();
+    this.auditionGen++;
+    for (const timer of this.auditionTimers) clearTimeout(timer);
+    this.auditionTimers = [];
     this.engine.panic();
     for (const st of this.keyState) {
       st.down = false;
@@ -531,16 +540,19 @@ class App {
   }
 
   setScale(index) {
+    // End everything currently sounding and invalidate any preview still
+    // queued before the new scale is applied — no old-scale notes, no stale
+    // audition firing after this one.
+    this.beginSwitch();
     this.scaleIndex = index;
     this.refreshTonics();
-    // Retune anything still sounding so a knob turn never leaves a wrong note.
-    for (const padIndex of [...this.held]) this.releasePad(PADS[padIndex]);
     this.display.message(this.scale.name, 'SCALE', 1.4);
     this.pet.onScaleChange(this.scale);
     this.audition();
   }
 
   setPack(index) {
+    this.beginSwitch();
     this.packIndex = index;
     // Hold the slot when swapping packs, so the same position in two packs can
     // be compared back to back.
@@ -550,9 +562,34 @@ class App {
   }
 
   setPreset(index) {
+    this.beginSwitch();
     this.presetIndex = index;
     this.applyPreset();
     this.display.message(this.preset.name, this.pack.name, 1.4);
+  }
+
+  /**
+   * Common entry for every sound/scale change. Cleans the slate *before* the new
+   * sound is applied:
+   *  - cancels every timer belonging to the previous audition so an interrupted
+   *    preview can never sound (or release) late;
+   *  - releases the held keys, marking their visual state up too, so a key the
+   *    user still has physically down starts a fresh note on the next press;
+   *  - kills every engine voice, including ringing drum tails, and clears
+   *    sustain bookkeeping, so the voice table matches what can actually sound.
+   * Sustain itself stays in whatever state Space is in.
+   */
+  beginSwitch() {
+    this.auditionGen++;
+    for (const timer of this.auditionTimers) clearTimeout(timer);
+    this.auditionTimers = [];
+    for (const index of [...this.held]) {
+      const st = this.keyState[index];
+      st.down = false;
+    }
+    this.held.clear();
+    this.mouseHeld.clear();
+    this.engine.stopAll();
   }
 
   applyPreset() {
@@ -563,15 +600,30 @@ class App {
     this.auditionNote();
   }
 
+  /** Schedule a callback only while it remains the newest switch. */
+  scheduleAudition(fn, delay) {
+    const gen = this.auditionGen;
+    const timer = setTimeout(() => {
+      // Drop our own (and any stale) handle so the array tracks live timers.
+      this.auditionTimers = this.auditionTimers.filter((t) => t !== timer);
+      if (gen !== this.auditionGen) return;
+      fn(gen);
+    }, delay);
+    this.auditionTimers.push(timer);
+    return timer;
+  }
+
   /** Little arpeggio that shows off the new scale and ripples across the keys. */
   audition() {
     const degrees = [10, 12, 14];
     degrees.forEach((degree, i) => {
-      setTimeout(() => {
+      this.scheduleAudition((gen) => {
         const midi = degreeToMidi(this.scale, degree);
-        const id = `aud${i}`;
+        // Generation-scoped id: never collides with a user key (`k<index>`) and
+        // a later switch's previews can't overwrite this generation's voices.
+        const id = `aud${gen}:${i}`;
         this.engine.noteOn(id, midi, 0.4);
-        setTimeout(() => this.engine.noteOff(id), 320);
+        this.scheduleAudition(() => this.engine.noteOff(id, { force: true }), 320);
         const pad = PADS.find((q) => q.degree === degree);
         if (pad) this.keyState[pad.index].glow = 0.85;
         this.pet.gazeTarget.x = (degree / (PADS.length - 1) - 0.5) * 2;
@@ -580,9 +632,12 @@ class App {
   }
 
   auditionNote() {
+    const gen = this.auditionGen;
     const midi = degreeToMidi(this.scale, 12);
-    this.engine.noteOn('preview', midi, 0.45);
-    setTimeout(() => this.engine.noteOff('preview'), 420);
+    const id = `preview:${gen}`;
+    this.engine.noteOn(id, midi, 0.45);
+    // force: previews are UI gestures and must not be held by the sustain pedal.
+    this.scheduleAudition(() => this.engine.noteOff(id, { force: true }), 420);
   }
 
   petTouch() {

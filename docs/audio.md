@@ -56,7 +56,15 @@ voices because forty detuned oscillators are not worth the CPU. Voice stealing
 drops ringing voices before held ones.
 
 Sustain moves released ids into a `sustained` set instead of freeing them;
-turning sustain off releases the whole set.
+turning sustain off releases the whole set. `noteOff` takes an optional
+`{ force: true }` that bypasses the sustain pedal — audition/preview notes use
+it so a held Space never traps a UI sound in the voice table.
+
+`stopAll` immediately kills every voice (held *and* ringing, so drum tails die
+too), clears their timers and the `sustained` set, but leaves the sustain
+switch itself alone. The app calls it on every pack, preset or scale switch so
+the old sound can never ring underneath the new one; `panic` is now `stopAll`
+plus the delay-feedback reset.
 
 `pitchGain` rolls high notes off above MIDI 72 (about −6 dB per two octaves) so
 the top of a pentatonic keyboard doesn't bite.
@@ -179,3 +187,15 @@ lower than a detent: a button should feel heavier than a notch. Scale changes
 also trigger a
 three-note arpeggio of the new scale (`App.audition`), which doubles as a
 preview and lights up the corresponding keys.
+
+## Switching sounds without overlap
+
+Pack, preset and scale changes all funnel through `App.beginSwitch`, which runs
+*before* the new sound is applied. It bumps an `auditionGen` counter, cancels
+every timer owned by the previous audition, releases the held keys (clearing
+their visual down-state too), and calls `Engine.stopAll`. Audition callbacks are
+scheduled through `scheduleAudition`, which captures the generation and no-ops
+if a newer switch has happened, so a rapid burst of switches leaves only the
+latest preview audible with no stale timers. Audition voices use
+generation-scoped ids (`preview:<gen>`, `aud<gen>:<n>`) that never collide with
+the user-key ids `k<padIndex>`, and their `noteOff` is forced past sustain.
