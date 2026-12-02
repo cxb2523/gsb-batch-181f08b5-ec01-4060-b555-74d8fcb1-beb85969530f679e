@@ -484,9 +484,10 @@ function getObjectUrl(id: string): string {
 // Demo equivalents of the /api endpoints (same contract as server/src/index.ts)
 // ---------------------------------------------------------------------------
 
-/** GET /api/status → always demo, no account. */
+/** GET /api/status → always demo, no account. The static build never switches
+ *  sessions, so its session id is a stable constant. */
 export function getStatus(): Promise<StatusResponse> {
-  return Promise.resolve({ mode: 'demo', account: null });
+  return Promise.resolve({ sessionId: 'demo-static', mode: 'demo', account: null });
 }
 
 /** POST /api/token → rejected: there is no server to talk to Yandex. */

@@ -20,12 +20,28 @@ export interface Track {
 
 export type ServerMode = 'demo' | 'yandex';
 
-/** GET /api/status → 200 */
-export interface StatusResponse {
+/**
+ * Opaque identifier of the server's CURRENT session generation.
+ *
+ * Every mode/account transition mints a fresh id:
+ *  - boot in demo mode,
+ *  - a valid token accepted by POST /api/token (demo → yandex, or account A → B),
+ *  - a stored token rejected by Yandex and the server falling back to demo.
+ *
+ * The client treats a change of this id as a full session switch: it stops
+ * playback, drops the old queue/like-cache/wave state, invalidates in-flight
+ * requests and reloads for the new mode. It is NOT the Yandex rotor batch id
+ * (see WaveResponse.sessionId) — it identifies the app session so stale
+ * feedback from a previous generation can be rejected server-side.
+ */
+export interface SessionInfo {
+  sessionId: string;
   mode: ServerMode;
-  /** Present only in yandex mode. */
   account: { login: string } | null;
 }
+
+/** GET /api/status → 200 */
+export interface StatusResponse extends SessionInfo {}
 
 /** POST /api/token  body: TokenRequest → 200 TokenResponse | 401 ApiError */
 export interface TokenRequest {
@@ -34,6 +50,8 @@ export interface TokenRequest {
 export interface TokenResponse {
   ok: true;
   account: { login: string };
+  /** The new session generation's id — the client adopts it immediately. */
+  sessionId: string;
 }
 
 /** GET /api/search?q=<text> → 200. Empty/missing q: demo mode returns all
@@ -57,7 +75,19 @@ export interface WaveResponse {
 /** POST /api/wave/feedback body: WaveFeedbackRequest → 204 (best-effort).
  *  Reports playback events so the AI wave adapts. No-op in demo mode. */
 export interface WaveFeedbackRequest {
+  /**
+   * Yandex rotor batch id echoed from WaveResponse.sessionId (the `batch-id`
+   * query parameter of the rotor feedback call). May be null for demo waves.
+   */
   sessionId: string | null;
+  /**
+   * Current APP session id from StatusResponse/TokenResponse. The server uses
+   * it as a generation gate: feedback stamped with a previous session's id is
+   * discarded and never forwarded to the current account's rotor. Optional for
+   * backwards compatibility with older clients; the shipped client always
+   * sends it (and also sends it as the `X-App-Session` header).
+   */
+  appSessionId?: string | null;
   trackId: string;
   event: 'trackStarted' | 'trackFinished' | 'skip';
   /** Seconds into the track when the event fired (for finished/skip). */

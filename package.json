@@ -19,7 +19,9 @@
     "image:build": "bash scripts/build-image.sh",
     "start": "npm run build -w client && cross-env NODE_ENV=production npm run start -w server",
     "set-token": "node scripts/set-token.mjs",
-    "typecheck": "npm run typecheck -w server && npm run typecheck -w client"
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w client && npm run typecheck:tests",
+    "typecheck:tests": "tsc -p tests/tsconfig.json --noEmit",
+    "test": "node --import tsx --test tests/acceptance.server.test.ts tests/acceptance.client.test.ts"
   },
   "devDependencies": {
     "@types/express": "^4.17.21",

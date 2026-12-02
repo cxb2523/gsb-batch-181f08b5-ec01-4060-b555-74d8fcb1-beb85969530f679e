@@ -144,6 +144,35 @@ Getting a token (the token is short-lived — re-run `set-token` when it expires
 `.env` is gitignored; `set-token` writes it with `600` perms and only ever prints
 your login, never the token.
 
+## Session switching — one complete teardown chain
+
+Switching between demo mode and a Yandex account (or from one account to
+another, or when a stored token expires) is treated as a **session generation**
+change, not just a label swap:
+
+- The server (`server/src/session.ts`) mints a fresh opaque `sessionId` on every
+  transition — a valid `POST /api/token`, or a 401/403 from Yandex that forces
+  the session back to demo. The new id is returned by `GET /api/status` and
+  `POST /api/token`.
+- On a transition the server destroys every stream registered for the old
+  generation, so an old session's proxied audio can't keep flowing. Requests
+  carrying a stale `X-App-Session` header (or `appSessionId` on wave feedback)
+  are gated: stale like/playlist writes get `409`, stale wave feedback is
+  dropped with `204` and **never** forwarded to the current account's rotor.
+  Demo mode keeps all account side-effects as strict no-ops.
+- The client (`client/src/session.ts`) watches `/api/status` (immediate after a
+  token connect, on a 3 s poll, on tab refocus, and right after any 401/403).
+  When the session id changes it runs one serialized chain:
+  `Player.resetForSessionSwitch()` (stop audio, abort the stream, clear the
+  queue — the abort error is silenced so an interrupted switch ends quietly) →
+  clear the liked-id cache and My Wave batch state → swap the mode chrome →
+  reload playlists, liked ids and the new mode's wave queue. Every async loader
+  captures a monotonic epoch and discards responses from a superseded session,
+  so an old request arriving late can never overwrite the new queue/likes.
+
+The three required paths are encoded as runnable acceptance samples in
+[`tests/`](./tests/README.md) (`npm test`).
+
 ## API surface
 
 The client speaks one contract (`shared/types.ts`); the server implements it in
@@ -151,18 +180,18 @@ demo and yandex modes identically.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET  | `/api/status` | current mode + account |
-| POST | `/api/token` | validate + store an OAuth token |
+| GET  | `/api/status` | current mode + account + opaque `sessionId` (changes on every switch) |
+| POST | `/api/token` | validate + store an OAuth token; returns the new `sessionId` |
 | GET  | `/api/search?q=` | search tracks |
-| GET  | `/api/stream/:id` | audio bytes (HTTP Range) |
-| GET  | `/api/wave?after=` | next My Wave batch |
-| POST | `/api/wave/feedback` | report a wave playback event |
+| GET  | `/api/stream/:id` | audio bytes (HTTP Range); old-generation streams are cut on switch |
+| GET  | `/api/wave?after=` | next My Wave batch (`sessionId` = rotor batch id) |
+| POST | `/api/wave/feedback` | report a wave event; body `appSessionId`/`X-App-Session` gates stale sessions (no-op in demo) |
 | GET  | `/api/playlists` | list playlists |
 | GET  | `/api/playlists/:id/tracks` | tracks in a playlist |
 | POST | `/api/playlists/create` | create a playlist |
 | POST | `/api/playlists/:id/add` | add tracks to a playlist |
 | GET  | `/api/liked-ids` | liked track ids |
-| POST | `/api/like` | like / unlike a track |
+| POST | `/api/like` | like / unlike a track (stale `X-App-Session` → 409) |
 
 See `docs/yandex-api.md` for the probed Yandex endpoints and the streaming
 signature flow.
@@ -232,5 +261,8 @@ GitHub Pages demo contains only in-browser synthesized audio.
 - `npm start` — build the client and serve it from the server (single origin)
 - `npm run image:build` — build the container image + a Synology-importable tar (`dist/ya-namp.tar`)
 - `npm run build:binary` — build a self-contained SEA executable (`dist/ya-namp/…`)
-- `npm run typecheck` — typecheck both workspaces
+- `npm run typecheck` — typecheck both workspaces **and** the acceptance tests
+- `npm test` — run the local acceptance suite (`node:test` + `tsx`): the three
+  session-switch paths (normal switch, late old requests, token-failure → demo)
+  plus client epoch/reset checks. See [`tests/README.md`](./tests/README.md)
 - `npm run set-token` — write a Yandex token to `.env`

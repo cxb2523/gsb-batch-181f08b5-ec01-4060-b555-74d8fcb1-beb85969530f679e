@@ -36,13 +36,46 @@ export function errorMessage(err: unknown): string {
   return String(err);
 }
 
+/**
+ * Session guards installed by the UI (see session.ts):
+ *  - `sessionHeader` stamps every /api request with the current app session id
+ *    so the server can reject writes/feedback from a superseded generation;
+ *  - `onAuthFailure` fires on any 401/403 JSON response so the coordinator can
+ *    immediately re-sync /api/status when the server dropped the token.
+ * The indirection keeps this module the single /api URL owner without making
+ * it import the coordinator (which would create an import cycle with ui.ts).
+ */
+let sessionHeaderProvider: (() => string | null | undefined) | null = null;
+let authFailureListener: (() => void) | null = null;
+
+export function configureSessionGuards(guards: {
+  sessionHeader?: () => string | null | undefined;
+  onAuthFailure?: () => void;
+}): void {
+  sessionHeaderProvider = guards.sessionHeader ?? null;
+  authFailureListener = guards.onAuthFailure ?? null;
+}
+
+/** Headers (including the current session stamp) for a JSON API call. */
+function apiHeaders(init?: RequestInit): Headers {
+  const headers = new Headers(init?.headers);
+  const sessionId = sessionHeaderProvider?.();
+  if (sessionId) headers.set('X-App-Session', sessionId);
+  return headers;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(url, init);
+    res = await fetch(url, { ...init, headers: apiHeaders(init) });
   } catch (err) {
     // fetch() only rejects on network-level failures (server down, DNS, ...).
     throw new Error(`network error: ${errorMessage(err)}`);
+  }
+  if (res.status === 401 || res.status === 403) {
+    // The stored token may have just been rejected server-side and the server
+    // fallen back to demo — let the coordinator reconcile right away.
+    authFailureListener?.();
   }
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
@@ -60,13 +93,13 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-/** GET /api/status → { mode, account } */
+/** GET /api/status → { sessionId, mode, account } — sessionId changes on every switch. */
 export function getStatus(): Promise<StatusResponse> {
   if (import.meta.env.VITE_STATIC) return demo.getStatus();
   return requestJson<StatusResponse>('/api/status');
 }
 
-/** POST /api/token { token } → { ok: true, account } (throws with server `error` on 401). */
+/** POST /api/token { token } → { ok: true, account, sessionId } (throws with server `error` on 401). */
 export function submitToken(token: string): Promise<TokenResponse> {
   if (import.meta.env.VITE_STATIC) return demo.submitToken(token);
   const body: TokenRequest = { token };
@@ -160,13 +193,15 @@ export function getWave(after?: string): Promise<WaveResponse> {
 /**
  * POST /api/wave/feedback — best-effort rotor feedback (204, no body).
  * Never throws: a missed feedback ping must not disrupt playback.
+ * The body carries `appSessionId` (the current session generation); the
+ * header stamp is added too for defense in depth.
  */
 export async function sendWaveFeedback(body: WaveFeedbackRequest): Promise<void> {
   if (import.meta.env.VITE_STATIC) return; // demo: no rotor to report to — no-op
   try {
     await fetch('/api/wave/feedback', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders({ headers: { 'Content-Type': 'application/json' } }),
       body: JSON.stringify(body),
     });
   } catch (err) {

@@ -32,7 +32,7 @@ export interface PlayerEvents {
 }
 
 export class Player {
-  readonly audio: HTMLAudioElement = new Audio();
+  readonly audio: HTMLAudioElement;
 
   tracks: Track[] = [];
   currentIndex = -1;
@@ -41,6 +41,14 @@ export class Player {
   /** Winamp-style play modes. */
   repeatMode: RepeatMode = 'off';
   shuffle = false;
+
+  /**
+   * True while a session-switch teardown is aborting the current media load.
+   * The abort can queue an `error` event (MEDIA_ERR_ABORTED / network cut)
+   * that must be treated as the normal end of the interrupted stream rather
+   * than surfaced as an error popup.
+   */
+  private sessionResetInProgress = false;
 
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
@@ -69,15 +77,18 @@ export class Player {
     error: new Set(),
   };
 
-  constructor() {
+  constructor(audioElement?: HTMLAudioElement) {
+    // The optional injection exists for the Node acceptance tests (a fake
+    // media element); production constructs the real <audio>.
+    this.audio = audioElement ?? new Audio();
     this.audio.preload = 'auto';
     this.audio.volume = 0.8;
     this.audio.addEventListener('timeupdate', () => this.emit('timeupdate'));
     this.audio.addEventListener('durationchange', () => this.emit('timeupdate'));
     this.audio.addEventListener('playing', () => this.setState('playing'));
     this.audio.addEventListener('pause', () => {
-      // stop() sets 'stopped' synchronously before this queued event runs, and
-      // 'ended' is handled separately — only a real user pause lands here.
+      // stop()/reset set 'stopped' synchronously before this queued event runs,
+      // and 'ended' is handled separately — only a real user pause lands here.
       if (this.state === 'playing' && !this.audio.ended) this.setState('paused');
     });
     this.audio.addEventListener('ended', () => {
@@ -85,7 +96,10 @@ export class Player {
       this.emit('ended');
     });
     this.audio.addEventListener('error', () => {
-      if (this.currentIndex < 0) return; // no track loaded — nothing to report
+      // A session switch tears the stream down on purpose: the abort/network
+      // error queued by removing the src is the expected "interrupted end",
+      // not a playback failure. Also ignore errors with no loaded track.
+      if (this.sessionResetInProgress || this.currentIndex < 0) return;
       this.setState('stopped');
       this.emit('error', this.describeMediaError());
     });
@@ -186,6 +200,37 @@ export class Player {
     this.lastLoadId = ''; // allow an immediate re-click to replay the track
     this.setState('stopped');
     this.emit('timeupdate');
+  }
+
+  /**
+   * Full teardown for a session/mode switch (demo ↔ Yandex account, or token
+   * expiry fallback). Stops the audible stream immediately, releases the
+   * media resource (which aborts the in-flight /api/stream request), and
+   * empties the queue/selection. The abort-related media error is suppressed
+   * by the error listener guard so an interrupted switch never raises an
+   * error popup. The guard is released after the queued error event drains.
+   */
+  resetForSessionSwitch(): void {
+    this.sessionResetInProgress = true;
+    try {
+      this.audio.pause();
+      this.audio.removeAttribute('src');
+      // load() with no src aborts the current resource selection and drops
+      // the network stream instead of letting the old track keep sounding.
+      this.audio.load();
+    } catch (err) {
+      console.warn('[player] session reset audio teardown failed:', errorMessage(err));
+    }
+    this.tracks = [];
+    this.currentIndex = -1;
+    this.lastLoadId = '';
+    this.setState('stopped');
+    this.emit('timeupdate');
+    // Media error events from the abort are queued as tasks; keep the guard
+    // until they have been delivered.
+    setTimeout(() => {
+      this.sessionResetInProgress = false;
+    }, 0);
   }
 
   next(): void {

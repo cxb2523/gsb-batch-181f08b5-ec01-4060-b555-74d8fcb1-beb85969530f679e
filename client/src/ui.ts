@@ -8,6 +8,7 @@
 import type { StatusResponse } from '@shared';
 import {
   addToPlaylist,
+  configureSessionGuards,
   createPlaylist,
   errorMessage,
   getBitrate,
@@ -23,6 +24,8 @@ import {
 } from './api';
 import { EQ_FREQS, EQ_RANGE_DB } from './player';
 import type { PlaybackState, Player, RepeatMode } from './player';
+import { SessionCoordinator } from './session';
+import type { SessionSnapshot } from './session';
 
 const MARQUEE_CHARS = 32;
 const MARQUEE_SEPARATOR = ' *** ';
@@ -108,6 +111,13 @@ export function initUI(player: Player): void {
   let waveSessionId: string | null = null;
   let wavePrefetching = false;
   let yandexMode = false;
+
+  /**
+   * Session generation watcher. Created near boot; every /api/status session
+   * id change (or /api/token acceptance) runs performSessionSwitch(), and
+   * `epoch` guards all async list/like/wave loads against late old responses.
+   */
+  let session: SessionCoordinator;
 
   // ---------------------------------------------------------------- status
   function setStatus(text: string, kind: 'info' | 'error' = 'info'): void {
@@ -361,12 +371,18 @@ export function initUI(player: Player): void {
     connectBtn.textContent = '...';
     try {
       const res = await submitToken(token);
-      applyStatus({ mode: 'yandex', account: res.account });
       tokenInput.value = '';
-      void populatePlaylists(); // refresh the picker with the connected user's playlists
-      void refreshLikedIds(); // load the like state for the heart button
-      setStatus(`connected to yandex as ${res.account.login} — search to load tracks`, 'info');
-      setMarquee(`CONNECTED AS ${res.account.login} - SEARCH TO LOAD TRACKS`);
+      // Adopt the server's new generation: this runs the complete switch
+      // chain (stop playback, clear queue/likes/wave, apply mode chrome,
+      // reload playlists + liked ids + the new mode's wave queue).
+      const snapshot: SessionSnapshot = {
+        sessionId: res.sessionId,
+        mode: 'yandex',
+        account: res.account,
+      };
+      await session.adopt(snapshot);
+      setStatus(`connected to yandex as ${res.account.login} — new session loaded`, 'info');
+      setMarquee(`CONNECTED AS ${res.account.login} - SEARCH OR PRESS PLAY`);
     } catch (err) {
       setStatus(`token rejected: ${errorMessage(err)}`, 'error');
     } finally {
@@ -384,8 +400,12 @@ export function initUI(player: Player): void {
     setWaveActive(false); // a manual search leaves wave mode
     playlistPicker.value = ''; // the playlist is now search results, not a picked list
     setStatus(query ? `searching "${query}"…` : 'loading playlist…', 'info');
+    const epoch = session.captureEpoch();
     try {
       const res = await searchTracks(query);
+      // A session switch while the search was in flight supersedes this result:
+      // never let the old session's tracks overwrite the new queue.
+      if (!session.isCurrent(epoch)) return;
       player.setPlaylist(res.tracks);
       renderPlaylist();
       if (res.tracks.length === 0) {
@@ -402,6 +422,7 @@ export function initUI(player: Player): void {
         setStatus(`${n} track${n === 1 ? '' : 's'} in playlist`, 'info');
       }
     } catch (err) {
+      if (!session.isCurrent(epoch)) return; // switch chain owns the UI now
       setStatus(`search failed: ${errorMessage(err)}`, 'error');
       setMarquee(`ERROR: SEARCH FAILED - ${errorMessage(err)}`);
     }
@@ -414,8 +435,10 @@ export function initUI(player: Player): void {
   // ---------------------------------------------------------------- playlists
   /** Rebuild the picker options from the server (placeholder first). */
   async function populatePlaylists(): Promise<void> {
+    const epoch = session.captureEpoch();
     try {
       const res = await getPlaylists();
+      if (!session.isCurrent(epoch)) return; // old session's picker data
       const prevTarget = addTarget.value;
       playlistPicker.textContent = '';
       addTarget.textContent = '';
@@ -434,7 +457,7 @@ export function initUI(player: Player): void {
         addTarget.value = prevTarget;
       }
     } catch (err) {
-      setStatus(`could not load playlists: ${errorMessage(err)}`, 'error');
+      if (session.isCurrent(epoch)) setStatus(`could not load playlists: ${errorMessage(err)}`, 'error');
     }
   }
 
@@ -448,13 +471,17 @@ export function initUI(player: Player): void {
     }
     const label = addTarget.selectedOptions[0]?.textContent ?? 'playlist';
     setStatus(`adding "${track.title}" to ${label}…`, 'info');
+    const epoch = session.captureEpoch();
     try {
       const pl = await addToPlaylist(id, [track.id]);
+      if (!session.isCurrent(epoch)) return; // switched mid-write — server gated it too
       await populatePlaylists(); // refresh the counts shown in both pickers
       addTarget.value = id; // keep the same target selected
       setStatus(`added "${track.artist} - ${track.title}" → ${pl.title} (${pl.trackCount})`, 'info');
     } catch (err) {
-      setStatus(`could not add to playlist: ${errorMessage(err)}`, 'error');
+      if (session.isCurrent(epoch)) {
+        setStatus(`could not add to playlist: ${errorMessage(err)}`, 'error');
+      }
     }
   }
 
@@ -463,8 +490,10 @@ export function initUI(player: Player): void {
     setWaveActive(false); // picking a playlist leaves wave mode, like a search does
     const label = playlistPicker.selectedOptions[0]?.textContent ?? 'playlist';
     setStatus(`loading ${label}…`, 'info');
+    const epoch = session.captureEpoch();
     try {
       const res = await getPlaylistTracks(id);
+      if (!session.isCurrent(epoch)) return; // late old playlist must not replace the queue
       player.setPlaylist(res.tracks);
       renderPlaylist();
       const n = res.tracks.length;
@@ -474,6 +503,7 @@ export function initUI(player: Player): void {
         setStatus(`${label}: ${n} track${n === 1 ? '' : 's'} — press play or pick a row`, 'info');
       }
     } catch (err) {
+      if (!session.isCurrent(epoch)) return;
       setStatus(`could not load playlist: ${errorMessage(err)}`, 'error');
       setMarquee(`ERROR: PLAYLIST - ${errorMessage(err)}`);
     }
@@ -519,14 +549,16 @@ export function initUI(player: Player): void {
     const trackIds = player.tracks.map((t) => t.id);
     newPlSave.disabled = true;
     setStatus(`creating "${title}"…`, 'info');
+    const epoch = session.captureEpoch();
     try {
       const pl = await createPlaylist(title, trackIds.length ? trackIds : undefined);
+      if (!session.isCurrent(epoch)) return; // switched mid-create — ignore the result
       showNewPlaylist(false);
       await populatePlaylists();
       playlistPicker.value = pl.id; // select it; its tracks are already in the editor
       setStatus(`created "${pl.title}" (${pl.trackCount} track${pl.trackCount === 1 ? '' : 's'})`, 'info');
     } catch (err) {
-      setStatus(`could not create playlist: ${errorMessage(err)}`, 'error');
+      if (session.isCurrent(epoch)) setStatus(`could not create playlist: ${errorMessage(err)}`, 'error');
     } finally {
       newPlSave.disabled = false;
     }
@@ -549,14 +581,18 @@ export function initUI(player: Player): void {
     if (sub) sub.textContent = liked ? 'liked' : 'like';
   }
   async function refreshLikedIds(): Promise<void> {
+    const epoch = session.captureEpoch();
     try {
       const res = await getLikedIds();
+      // A switch replaced the like cache while this was in flight — the
+      // switch chain clears and reloads likes itself.
+      if (!session.isCurrent(epoch)) return;
       likedIds.clear();
       for (const id of res.ids) likedIds.add(id);
     } catch (err) {
       console.warn('[ya-namp] liked ids:', errorMessage(err)); // non-fatal
     }
-    renderLikeButton();
+    if (session.isCurrent(epoch)) renderLikeButton();
   }
   async function toggleLike(): Promise<void> {
     const track = player.currentTrack;
@@ -564,14 +600,17 @@ export function initUI(player: Player): void {
       setStatus('play a track to like it', 'info');
       return;
     }
+    const epoch = session.captureEpoch();
     const want = !likedIds.has(track.id);
     if (want) likedIds.add(track.id); // optimistic
     else likedIds.delete(track.id);
     renderLikeButton();
     try {
       await setLike(track.id, want);
+      if (!session.isCurrent(epoch)) return; // switched: the new session owns likes
       setStatus(`${want ? 'liked' : 'unliked'}: ${track.artist} - ${track.title}`, 'info');
     } catch (err) {
+      if (!session.isCurrent(epoch)) return; // don't revert the NEW session's cache
       if (want) likedIds.delete(track.id); // revert
       else likedIds.add(track.id);
       renderLikeButton();
@@ -812,7 +851,11 @@ export function initUI(player: Player): void {
     const track = player.currentTrack;
     if (!track) return;
     void sendWaveFeedback({
+      // rotor batch id from the current wave response (the Yandex session)
       sessionId: waveSessionId,
+      // app session generation — the server drops this feedback if it no
+      // longer matches the active session (switch / token fallback).
+      appSessionId: session.current?.sessionId ?? null,
       trackId: track.id,
       event,
       totalPlayedSeconds: Math.floor(player.audio.currentTime),
@@ -824,8 +867,10 @@ export function initUI(player: Player): void {
     setStatus('starting Моя волна…', 'info');
     setMarquee('МОЯ ВОЛНА - TUNING THE AI RADIO…');
     waveBtn.disabled = true;
+    const epoch = session.captureEpoch();
     try {
       const res = await getWave();
+      if (!session.isCurrent(epoch)) return; // a switch retuned the radio meanwhile
       if (res.tracks.length === 0) {
         setStatus('the wave returned no tracks', 'error');
         return;
@@ -841,6 +886,7 @@ export function initUI(player: Player): void {
         setMarquee('МОЯ ВОЛНА - PRESS PLAY TO START YOUR WAVE');
       }
     } catch (err) {
+      if (!session.isCurrent(epoch)) return; // switch chain reloads the new mode
       setStatus(`My Wave failed: ${errorMessage(err)}`, 'error');
       setMarquee(`ERROR: MY WAVE - ${errorMessage(err)}`);
     } finally {
@@ -854,8 +900,10 @@ export function initUI(player: Player): void {
     const ahead = player.tracks.length - player.currentIndex - 1;
     if (ahead >= WAVE_RUNWAY) return; // enough runway queued
     wavePrefetching = true;
+    const epoch = session.captureEpoch();
     try {
       const res = await getWave(player.frontierId ?? undefined);
+      if (!session.isCurrent(epoch)) return; // old batch must not extend the new queue
       // In yandex mode drop tracks already queued; in demo mode the catalog is
       // tiny, so allow repeats — that's what keeps the demo wave endless too.
       const existing = new Set(player.tracks.map((p) => p.id));
@@ -867,7 +915,9 @@ export function initUI(player: Player): void {
       }
     } catch (err) {
       // Non-fatal: the current queue keeps playing; surface it quietly.
-      setStatus(`could not extend the wave: ${errorMessage(err)}`, 'error');
+      if (session.isCurrent(epoch)) {
+        setStatus(`could not extend the wave: ${errorMessage(err)}`, 'error');
+      }
     } finally {
       wavePrefetching = false;
     }
@@ -974,9 +1024,28 @@ export function initUI(player: Player): void {
   });
 
   player.on('error', (message) => {
+    void handlePlayerError(message);
+  });
+
+  /**
+   * A media error can be either a real playback failure or the stream being
+   * cut by a session switch (the server destroys the old generation's stream
+   * on token accept / token-expiry fallback). Before surfacing anything,
+   * re-sync /api/status: if the session id changed, the switch chain has
+   * already stopped/cleared/reloaded — stay silent (the interrupted stream
+   * ends normally). Only genuine errors reach the status line / marquee.
+   */
+  async function handlePlayerError(message: string): Promise<void> {
+    const beforeSessionId = session.current?.sessionId ?? null;
+    await session.check();
+    const afterSessionId = session.current?.sessionId ?? null;
+    if (beforeSessionId !== null && afterSessionId !== beforeSessionId) {
+      console.info('[ya-namp] media error during session switch — handled silently:', message);
+      return;
+    }
     setStatus(message, 'error');
     setMarquee(`ERROR: ${message}`);
-  });
+  }
 
   // -------------------------------------------------------------- visualizer
   const visModes = ['spectrum', 'oscilloscope', 'off'] as const;
@@ -1082,22 +1151,83 @@ export function initUI(player: Player): void {
   updateTime();
   renderPlaylist();
 
-  async function boot(): Promise<void> {
-    setStatus('contacting server…', 'info');
-    try {
-      applyStatus(await getStatus());
-    } catch (err) {
+  /**
+   * The complete session-switch chain. Runs on the initial /api/status load
+   * (prev === null) and on every later session id change (Connect with a new
+   * token, or a server-side token-expiry fallback detected by polling / 401).
+   * Order matters: stop audio and discard old state BEFORE loading the new
+   * mode's data, and every loader is epoch-guarded against late old responses.
+   */
+  async function performSessionSwitch(
+    snap: SessionSnapshot,
+    prev: SessionSnapshot | null,
+  ): Promise<void> {
+    // 1. Stop the old session's playback and abort its stream at the media
+    //    element. The Player suppresses the resulting abort error event, so a
+    //    stream cut by the switch ends quietly instead of popping an error.
+    player.resetForSessionSwitch();
+
+    // 2. Clear the old session's caches and wave batch state.
+    likedIds.clear();
+    renderLikeButton(); // heart disabled + un-lit (no current track)
+    setWaveActive(false); // clears waveActive + waveSessionId + badge/wave lamp
+    wavePrefetching = false;
+    playlistPicker.value = ''; // the old picked playlist belongs to the old account
+    addTarget.value = '';
+    renderPlaylist(); // empty the queue <ol> and total duration
+
+    // 3. Swap the mode/account chrome (LED, label, search placeholder, layout).
+    applyStatus({
+      sessionId: snap.sessionId,
+      mode: snap.mode,
+      account: snap.account,
+    } satisfies StatusResponse);
+
+    if (prev) {
+      setStatus(
+        snap.mode === 'yandex'
+          ? `session switched → yandex${snap.account ? ` as ${snap.account.login}` : ''} — reloading lists…`
+          : 'session switched → demo mode — reloading demo catalog…',
+        'info',
+      );
+      setMarquee(
+        snap.mode === 'yandex'
+          ? `SWITCHING TO YANDEX${snap.account ? ` - ${snap.account.login.toUpperCase()}` : ''}`
+          : 'SWITCHING TO DEMO MODE',
+      );
+    }
+
+    // 4. Reload track list + status-scoped state for the NEW session.
+    //    These run concurrently but each applies only if its epoch is current.
+    void populatePlaylists(); // playlist picker (demo lists or the new account's)
+    void refreshLikedIds(); // heart cache for the new account (empty in demo)
+    // Load the new mode's default "Моя волна" queue (paused until a user
+    // gesture — browsers block autoplay). Press play to start.
+    await startWave(false);
+  }
+
+  const STATUS_POLL_MS = 3000;
+  session = new SessionCoordinator({
+    getStatus,
+    onSwitch: (snap, prev) => performSessionSwitch(snap, prev),
+    // The static GitHub Pages build is permanently demo with no switching;
+    // skip polling entirely there.
+    pollMs: IS_STATIC ? 0 : STATUS_POLL_MS,
+    onCheckError: (err) => {
+      // A failed poll while a session is already applied is transient — keep
+      // the current UI. Only the very first contact failure shows offline.
+      if (session.current) return;
       modeLed.className = 'led offline';
       modeLabel.textContent = 'offline';
       setStatus(`server unreachable: ${errorMessage(err)}`, 'error');
       setMarquee('SERVER UNREACHABLE - START THE BACKEND ON PORT 8058');
-      return;
-    }
-    void populatePlaylists(); // fill the playlist picker (demo playlists or the user's)
-    void refreshLikedIds(); // seed the heart button's like state
-    // Open + load "Моя волна" by default (paused until the first user gesture —
-    // browsers block autoplay). Press play to start.
-    await startWave(false);
-  }
-  void boot();
+    },
+  });
+  // Stamp every /api request with the current generation and reconcile
+  // immediately on 401/403 (server may have just fallen back to demo).
+  configureSessionGuards({
+    sessionHeader: () => session.headerValue(),
+    onAuthFailure: () => session.notifyAuthFailure(),
+  });
+  void session.start();
 }
