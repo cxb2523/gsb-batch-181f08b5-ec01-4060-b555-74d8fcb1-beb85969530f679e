@@ -24,6 +24,7 @@
 		"@sveltejs/vite-plugin-svelte": "^7.1.2",
 		"@types/node": "^22.19.20",
 		"@types/three": "^0.187.0",
+		"happy-dom": "^21.0.4",
 		"svelte": "^5.57.1",
 		"svelte-check": "^4.7.5",
 		"typescript": "^6.0.0",
