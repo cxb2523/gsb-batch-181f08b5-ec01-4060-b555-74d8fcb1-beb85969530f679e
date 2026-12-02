@@ -516,6 +516,7 @@ class PlaybackCore(QObject):
         self._resume_pending: Track | None = None   # waiting for the first play
         self._resume_ms = 0                         # where the song was left
         self._armed_resume_ms = 0                   # consumed by the next set_stream
+        self._armed_resume_id: str | None = None    # ...and ONLY by that track
 
         self._poll = QTimer(self)
         self._poll.setInterval(config.SEEK_POLL_MS)
@@ -653,6 +654,8 @@ class PlaybackCore(QObject):
         self.engine.upcoming = list(upcoming or [])
         self._resume_pending = current
         self._resume_ms = max(0, int(resume_ms))
+        self._armed_resume_ms = 0          # any older armed slot is stale now
+        self._armed_resume_id = None
         self.queue_changed.emit()
 
     def toggle(self) -> None:
@@ -661,6 +664,7 @@ class PlaybackCore(QObject):
             # stream and let set_stream() rejoin at the saved position.
             track = self._resume_pending
             self._armed_resume_ms = self._resume_ms
+            self._armed_resume_id = track.video_id   # bound to THIS song
             self._resume_pending = None
             self._resume_ms = 0
             self.track_changed.emit(track)
@@ -679,6 +683,11 @@ class PlaybackCore(QObject):
             self._player.play()
 
     def next(self) -> None:
+        # A skip ends crossfade business immediately: the shadow is
+        # stopped and the primed next track discarded, so it can never
+        # start sounding on its own. (The promotion's own relay lands
+        # here with the controller already DONE — a no-op then.)
+        self._xf_cancel_user()
         last = self.engine.current
         track = self.engine.advance()
         self.queue_changed.emit()
@@ -764,9 +773,10 @@ class PlaybackCore(QObject):
     def set_crossfade(self, seconds: int) -> None:
         """Set the crossfade length (whole seconds, 0 = off).
 
-        Clamped to 0..CROSSFADE_MAX_MS//1000. Live: switching off drops
-        a primed shadow (nothing would ever use it); a ramp already in
-        flight is left to finish so the promotion lands cleanly.
+        Clamped to 0..CROSSFADE_MAX_MS//1000. Live: switching off stops
+        a primed or already-ramping shadow and discards the preloaded
+        next track — with the feature off, nothing the shadow holds may
+        ever sound on its own.
         """
         limit = max(0, int(config.CROSSFADE_MAX_MS) // 1000)
         try:
@@ -777,9 +787,8 @@ class PlaybackCore(QObject):
         self._crossfade_seconds = seconds
         if self._xf is not None:
             self._xf.set_seconds(seconds)
-            if (seconds <= 0
-                    and self._xf.state == CrossfadeController.PRIMED):
-                self._xf.adopt(self._xf.current)   # drop the useless shadow
+            if seconds <= 0:
+                self._xf_cancel_user()   # drop the useless shadow
 
     def _make_shadow(self) -> MediaHandle | None:
         """Build a second player. Tests inject `shadow_factory` fakes."""
@@ -852,7 +861,10 @@ class PlaybackCore(QObject):
 
         Crossfade only ever engages on the NATURAL EndOfMedia path; a
         skip, a queue jump or a pause while a shadow exists must not let
-        the primed track start playing out from under the user.
+        the primed track start playing out from under the user. The
+        shadow is stopped and discarded, and the primary's output goes
+        back to the user's effective volume — a cancelled ramp must not
+        leave the room sitting at a fade intermediate.
         """
         ctl = self._xf
         if ctl is None:
@@ -860,6 +872,7 @@ class PlaybackCore(QObject):
         self._xf_stop_timer()
         if ctl.state in (CrossfadeController.PRIMED, CrossfadeController.CROSSFADING):
             ctl.adopt(ctl.current)   # stop + drop the shadow
+            self._apply_output_volume()   # the room is the primary's again
 
     def _xf_stop_timer(self) -> None:
         if self._xf_timer is not None:
@@ -970,13 +983,29 @@ class PlaybackCore(QObject):
             self._playing = True   # the shadow is audibly rolling
             self._poll.start()
             self.state_changed.emit(True)
-            self.apply_normalization(self._xf_primed_loudness)
+            # The ramp's last tick drove the retired leg to silence and
+            # left the incoming one at a fade fraction of the master —
+            # and a shadow without its own audio output leaves the
+            # SHARED output sitting on that faded value. Land the new
+            # primary exactly on the user's effective volume (master ×
+            # preamp, latest value) before the handoff is audible. The
+            # app's resolve echo re-applies loudness normalization on
+            # top, exactly as it does for any fresh set_stream().
+            self._apply_output_volume()
+            shadow.set_volume(self.effective_volume())
             duration = max(0, int(shadow.duration_ms))
             if duration:
                 self.duration_changed.emit(duration)
             # 4) exactly ONE queue advance — the promotion is the relay.
-            self.next()
+            #    The echo guard is armed BEFORE the advance: a
+            #    track_changed listener that resolves synchronously
+            #    (the app's local-file path) re-enters set_stream()
+            #    before next() returns, and must already be absorbed —
+            #    otherwise it would reload (and rearm-cancel) the very
+            #    stream that just took the room.
             self._xf_promoted_id = track.video_id   # absorb the resolve echo
+            self.next()
+            self._void_foreign_resume()
             # 5) hand the controller a fresh round (shadow reference is
             #    consumed — the promoted handle now lives as the backend).
             ctl.shadow = None
@@ -997,10 +1026,17 @@ class PlaybackCore(QObject):
     def _apply_output_volume(self) -> None:
         """Master volume × preamp → the output device (and the ramp)."""
         effective = self.effective_volume()
+        ctl = self._xf
+        if ctl is not None and ctl.state == CrossfadeController.CROSSFADING:
+            # The ramp owns both outputs until the promotion: re-scale
+            # it (the next tick lands the new value) instead of blasting
+            # the fading leg at full volume for a tick.
+            ctl.base_volume = effective
+            return
         if self._audio_out is not None:
             self._audio_out.setVolume(effective)
-        if self._xf is not None:
-            self._xf.base_volume = effective   # keep the ramp scaled to master
+        if ctl is not None:
+            ctl.base_volume = effective   # keep the ramp scaled to master
 
     def effective_volume(self) -> float:
         """What actually reaches the device: user volume shaped by preamp."""
@@ -1053,13 +1089,37 @@ class PlaybackCore(QObject):
             return self._resume_ms
         return self.position_ms
 
-    def _effective_resume(self, resume_ms: int) -> int:
-        """Explicit resume wins; else a restored-session resume, once."""
+    def _effective_resume(self, resume_ms: int, track: Track | None = None) -> int:
+        """Explicit resume wins; else a restored-session resume, once.
+
+        The armed slot is bound to the track restore_queue saved it for:
+        a set_stream for any OTHER track voids it instead of rejoining
+        the wrong song at the old position.
+        """
         explicit = max(0, int(resume_ms))
         if explicit:
             return explicit
+        armed_id = self._armed_resume_id
         armed, self._armed_resume_ms = self._armed_resume_ms, 0
+        self._armed_resume_id = None
+        if armed_id is not None and (track is None or track.video_id != armed_id):
+            return 0   # armed for another song: void, never apply across tracks
         return max(0, int(armed))
+
+    def _void_foreign_resume(self) -> None:
+        """Drop an armed restore-resume the queue has moved past.
+
+        A crossfade promotion advances the current track; if the resumed
+        song's stream never loaded (its resume is still armed), that
+        position belongs to a track that is no longer current — void it
+        rather than let it land on the crossed-over song.
+        """
+        if self._armed_resume_id is None:
+            return
+        current = self.engine.current
+        if current is None or current.video_id != self._armed_resume_id:
+            self._armed_resume_ms = 0
+            self._armed_resume_id = None
 
     def seek(self, position_ms: int) -> None:
         if self._player is not None:
@@ -1150,7 +1210,7 @@ class PlaybackCore(QObject):
         self.apply_normalization(loudness_db)
         from PyQt6.QtCore import QUrl
 
-        rejoin_ms = self._effective_resume(resume_ms)
+        rejoin_ms = self._effective_resume(resume_ms, track)
         rejoin = max(0, rejoin_ms - config.STREAM_RESUME_BACKSTEP_MS) if rejoin_ms else 0
         self._player.setSource(QUrl(url))
         self._player.setPlaybackRate(self._rate)

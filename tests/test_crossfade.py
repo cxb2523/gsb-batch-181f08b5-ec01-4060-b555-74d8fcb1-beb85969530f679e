@@ -407,6 +407,248 @@ def test_set_crossfade_clamps_and_zero_disables(enabled):
     assert shadow.stopped == 1
 
 
+# --- the finish line: volume restore, resume binding, cancel races ---
+
+
+class FakeAudioOut:
+    """The shared output device (QAudioOutput stand-in), recording volumes."""
+
+    def __init__(self):
+        self.volumes: list[float] = []
+
+    def setVolume(self, value):
+        self.volumes.append(round(float(value), 6))
+
+
+class FakeBackend:
+    """Qt-style primary backend, so set_stream() never builds a real player."""
+
+    def __init__(self):
+        self.sources: list[str] = []
+        self.positions: list[int] = []
+        self.plays = 0
+
+    def setSource(self, url):
+        self.sources.append(str(url))
+
+    def setPlaybackRate(self, rate):
+        pass
+
+    def play(self):
+        self.plays += 1
+
+    def setPosition(self, ms):
+        self.positions.append(int(ms))
+
+    def position(self):
+        return self.positions[-1] if self.positions else 0
+
+
+def test_core_promotion_lands_on_effective_volume(enabled):
+    """The fade must end ON the user's volume, not a fade intermediate."""
+    core, shadows = make_primed_core()
+    out = FakeAudioOut()
+    core._audio_out = out                  # the shared device (Qt stand-in)
+    core.set_volume(0.5)
+    core._on_end_of_media()
+    for _ in range(20):
+        core._xf_tick()
+    shadow = shadows[0]
+    assert core._player is shadow
+    # the retired leg was ramped to silence mid-fade...
+    assert 0.0 in out.volumes
+    # ...but the handoff restores the user's effective volume exactly
+    assert out.volumes[-1] == pytest.approx(core.effective_volume(), abs=1e-5)
+    assert shadow.volumes[-1] == pytest.approx(core.effective_volume(), abs=1e-5)
+
+
+def test_core_promotion_lands_on_effective_volume_with_preamp(enabled):
+    """Effective volume = user volume folded through the preamp."""
+    core, shadows = make_primed_core()
+    out = FakeAudioOut()
+    core._audio_out = out
+    core.set_volume(0.9)
+    core.set_preamp(-6.0)
+    expected = core.effective_volume()
+    assert expected < 0.9                  # the preamp really attenuates
+    core._on_end_of_media()
+    for _ in range(20):
+        core._xf_tick()
+    assert out.volumes[-1] == pytest.approx(expected, abs=1e-5)
+    assert shadows[0].volumes[-1] == pytest.approx(expected, abs=1e-5)
+
+
+def test_core_mid_ramp_volume_change_lands_on_latest(enabled):
+    """A volume nudge mid-fade wins at the finish line — and never blasts
+    the fading leg at full volume for a tick."""
+    core, shadows = make_primed_core()
+    out = FakeAudioOut()
+    core._audio_out = out
+    core.set_volume(0.8)
+    core._on_end_of_media()
+    for _ in range(10):                    # half the ramp
+        core._xf_tick()
+    core.set_volume(0.3)                   # user nudges mid-fade
+    assert 0.3 not in out.volumes          # no full-volume blip on the old leg
+    for _ in range(10):
+        core._xf_tick()
+    assert out.volumes[-1] == pytest.approx(0.3, abs=1e-5)
+    assert shadows[0].volumes[-1] == pytest.approx(0.3, abs=1e-5)
+
+
+def test_core_mid_ramp_preamp_change_lands_on_latest(enabled):
+    core, shadows = make_primed_core()
+    out = FakeAudioOut()
+    core._audio_out = out
+    core._on_end_of_media()
+    for _ in range(10):
+        core._xf_tick()
+    core.set_preamp(-6.0)                  # forge knob turned mid-fade
+    for _ in range(10):
+        core._xf_tick()
+    expected = core.effective_volume()
+    assert out.volumes[-1] == pytest.approx(expected, abs=1e-5)
+    assert shadows[0].volumes[-1] == pytest.approx(expected, abs=1e-5)
+
+
+def test_core_sync_resolve_echo_during_promotion_is_absorbed(enabled):
+    """The app's local-file path resolves SYNCHRONOUSLY: track_changed →
+    set_stream re-enters the core before the promotion's next() returns.
+    The echo guard must already be armed, or the promoted stream gets
+    reloaded and rearm-cancelled out from under the listener."""
+    core, shadows = make_primed_core()
+    core._player = FakeBackend()           # no real QMediaPlayer headless
+    core.track_changed.connect(
+        lambda t: core.set_stream(t, f"file:///{t.video_id}") if t else None
+    )
+    core._on_end_of_media()
+    for _ in range(20):
+        core._xf_tick()
+    shadow = shadows[0]
+    assert core._player is shadow
+    assert shadow.stopped == 0             # the promoted stream was NOT killed
+    assert shadow.loaded == ["https://example.com/t1"]   # ...nor reloaded
+    assert core.engine.current.video_id == "t1"
+    assert core._playing
+    assert core._xf_promoted_id is None    # the sync echo consumed the guard
+
+
+def test_core_resume_position_survives_crossfade_promotion(enabled):
+    """Restored session → first play → the track ends → crossfade. The
+    resume position rejoins the RESTORED song; the crossed-over song
+    starts from the top."""
+    core = PlaybackCore()
+    shadows: list[FakeHandle] = []
+
+    def factory() -> FakeHandle:
+        shadows.append(FakeHandle())
+        return shadows[-1]
+
+    core.shadow_factory = factory
+    core.set_crossfade(2)
+    backend = FakeBackend()
+    core._player = backend
+    songs = tracks(3)
+    core.restore_queue(songs[0], [], songs[1:], resume_ms=90_000)
+    core.toggle()                          # first play: arms the resume
+    assert core._armed_resume_ms == 90_000
+    core.set_stream(songs[0], "https://example.com/t0")
+    rejoin = 90_000 - config.STREAM_RESUME_BACKSTEP_MS
+    assert backend.positions == [rejoin]   # rejoined the restored song
+    assert core._armed_resume_ms == 0      # consumed by the right track
+    # the restored track plays out and hands over via the crossfade
+    core.prime_shadow(songs[1], "https://example.com/t1")
+    core._on_end_of_media()
+    for _ in range(20):
+        core._xf_tick()
+    shadow = shadows[0]
+    assert core.engine.current.video_id == "t1"
+    assert shadow.started == [0]           # the next song starts cold
+    core.set_stream(songs[1], "https://example.com/fresh")   # the echo
+    assert shadow.started == [0]           # ...still no resume leaked
+    assert core._armed_resume_ms == 0
+    assert core._armed_resume_id is None
+
+
+def test_core_armed_resume_voided_when_promotion_passes_it(enabled):
+    """If the queue advances (via the fade) past a song whose resume is
+    still armed — its stream never loaded — the position is voided, not
+    applied to the crossed-over track."""
+    core, _shadows = make_primed_core()
+    core._armed_resume_ms = 90_000
+    core._armed_resume_id = "t0"           # bound to the outgoing song
+    core._on_end_of_media()
+    for _ in range(20):
+        core._xf_tick()
+    assert core.engine.current.video_id == "t1"   # promotion moved past t0
+    assert core._armed_resume_ms == 0             # ...resume voided
+    assert core._armed_resume_id is None
+    assert core._effective_resume(0, tracks(3)[1]) == 0
+
+
+def test_core_user_skip_mid_ramp_stops_shadow_and_advances_once(enabled):
+    """A skip mid-fade stops the shadow, discards the primed track, and
+    the half-finished ramp can never promote later (double advance)."""
+    core, shadows = make_primed_core()
+    out = FakeAudioOut()
+    core._audio_out = out
+    core.set_volume(0.5)
+    core._on_end_of_media()
+    for _ in range(5):
+        core._xf_tick()
+    core.next()                            # user skips mid-ramp
+    shadow = shadows[0]
+    assert shadow.stopped == 1             # shadow silenced immediately
+    assert core._xf.state == CrossfadeController.IDLE
+    assert core._xf_timer is not None and not core._xf_timer.isActive()
+    assert core.engine.current.video_id == "t1"   # exactly one advance
+    assert out.volumes[-1] == pytest.approx(core.effective_volume(), abs=1e-5)
+    for _ in range(25):                    # the dead ramp never promotes
+        core._xf_tick()
+    assert core.engine.current.video_id == "t1"
+    assert [t.video_id for t in core.engine.upcoming] == ["t2"]
+
+
+def test_core_user_skip_while_primed_discards_shadow(enabled):
+    """A primed (preloaded, silent) shadow must never sound after a skip."""
+    core, shadows = make_primed_core()
+    assert core._xf.state == CrossfadeController.PRIMED
+    core.next()
+    assert shadows[0].stopped == 1
+    assert core._xf.state == CrossfadeController.IDLE
+    assert core._xf.shadow is None
+    assert core.engine.current.video_id == "t1"
+
+
+def test_core_pause_mid_ramp_stops_shadow(enabled, monkeypatch):
+    core, shadows = make_primed_core()
+    core._on_end_of_media()
+    for _ in range(5):
+        core._xf_tick()
+    monkeypatch.setattr(core, "_ensure_backend", lambda: False)
+    core.toggle()                          # pause mid-ramp
+    assert shadows[0].stopped == 1
+    assert core._xf.state == CrossfadeController.IDLE
+    for _ in range(25):                    # the cancelled ramp stays dead
+        core._xf_tick()
+    assert core.engine.current.video_id == "t0"
+
+
+def test_core_disable_mid_ramp_stops_shadow(enabled):
+    """Switching the feature off mid-fade stops the shadow too."""
+    core, shadows = make_primed_core()
+    core._on_end_of_media()
+    for _ in range(5):
+        core._xf_tick()
+    core.set_crossfade(0)
+    assert shadows[0].stopped == 1
+    assert core._xf.state == CrossfadeController.IDLE
+    assert core._xf_timer is not None and not core._xf_timer.isActive()
+    for _ in range(25):                    # no late promotion
+        core._xf_tick()
+    assert core.engine.current.video_id == "t0"
+
+
 # --- UI: the crossfade row on Now Playing + app settings roundtrip ---
 
 

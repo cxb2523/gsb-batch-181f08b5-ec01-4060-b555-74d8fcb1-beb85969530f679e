@@ -197,6 +197,22 @@ def test_effective_resume_explicit_wins(qapp):
     assert core._armed_resume_ms == 88_000   # untouched: explicit bypasses the slot
 
 
+def test_armed_resume_bound_to_its_track(qapp):
+    # The armed slot belongs to the song restore_queue saved it for: a
+    # set_stream for any other track voids it instead of rejoining the
+    # wrong song at the old position.
+    core = PlaybackCore(None)
+    core._armed_resume_ms = 88_000
+    core._armed_resume_id = "cur"
+    assert core._effective_resume(0, make_track(video_id="other")) == 0
+    assert core._armed_resume_ms == 0        # voided, not carried
+    assert core._armed_resume_id is None
+    core._armed_resume_ms = 88_000
+    core._armed_resume_id = "cur"
+    assert core._effective_resume(0, make_track(video_id="cur")) == 88_000
+    assert core._armed_resume_ms == 0        # consumed by the right track
+
+
 def test_position_ms_falls_back_to_observed(qapp):
     core = PlaybackCore(None)
     core._last_pos_ms = 12_345
