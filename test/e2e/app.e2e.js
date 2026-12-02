@@ -1131,6 +1131,140 @@ describe("desktop", () => {
 		await context.close();
 	});
 
+	it("keeps recording through a background change and a lost WebGL context", async () => {
+		const { page, context, errors } = await openApp({ viewport: { width: 800, height: 600 } });
+		// Start recording, let a couple of GIF frames land, then change the background.
+		await page.keyboard.press("v");
+		await page.waitForTimeout(700);
+		const recorded = () =>
+			page.evaluate(() => {
+				const recorder = /** @type {any} */ (window).nbody.recorder;
+				return {
+					recording: recorder.recording,
+					seconds: recorder.seconds,
+					gifFrames: recorder.gifFrames,
+				};
+			});
+		const started = await recorded();
+		assert.equal(started.recording, true);
+		assert.ok(started.gifFrames > 0, "GIF frames are growing");
+
+		await page.evaluate(() =>
+			/** @type {any} */ (window).nbody.setSettings({ background: "#203a5c" }),
+		);
+		await page.waitForTimeout(700);
+		const afterBackground = await recorded();
+		assert.equal(afterBackground.recording, true, "recording continues after the change");
+		assert.ok(
+			afterBackground.gifFrames > started.gifFrames,
+			`GIF frames ${started.gifFrames} -> ${afterBackground.gifFrames}`,
+		);
+		assert.ok(
+			afterBackground.seconds > started.seconds,
+			"the timeline kept moving through the change",
+		);
+
+		// Force a real context loss: the renderer (and its canvas) is replaced while
+		// recording. The recording must move to the new canvas instead of stopping.
+		const beforeLoss = await page.evaluate(() => {
+			const app = /** @type {any} */ (window).nbody;
+			app.lostCanvas = app.renderer.canvas;
+			app.renderer.dispose();
+			return { frames: app.recorder.gifFrames };
+		});
+		await page.waitForFunction(() => {
+			const app = /** @type {any} */ (window).nbody;
+			return app.renderer.canvas !== app.lostCanvas && !app.renderer.lost;
+		});
+		await page.waitForTimeout(800);
+		const afterLoss = await recorded();
+		assert.equal(afterLoss.recording, true, "recording survives the renderer swap");
+		assert.ok(
+			afterLoss.gifFrames > beforeLoss.frames,
+			`GIF keeps growing: ${beforeLoss.frames} -> ${afterLoss.gifFrames}`,
+		);
+		assert.ok(afterLoss.seconds > afterBackground.seconds, "the auto-stop clock kept running");
+		// The recorder is now following the new canvas, not the disposed one.
+		assert.equal(
+			await page.evaluate(() => {
+				const app = /** @type {any} */ (window).nbody;
+				return app.recorder.source === app.renderer.canvas;
+			}),
+			true,
+			"sampling moved to the recreated canvas",
+		);
+
+		// Stop: the video must cover the whole take (within a frame's tolerance), not
+		// just the part before the swap.
+		await page.keyboard.press("v");
+		await page.locator("#recording").waitFor({ state: "visible" });
+		const result = await page.evaluate(() => {
+			const videoLink = /** @type {HTMLAnchorElement} */ (
+				document.getElementById("recording-download-video")
+			);
+			const gifLink = /** @type {HTMLAnchorElement} */ (
+				document.getElementById("recording-download-gif")
+			);
+			return {
+				info: /** @type {HTMLElement} */ (document.getElementById("recording-info"))
+					.textContent,
+				videoLink: videoLink.hidden ? null : videoLink.textContent,
+				gifLink: gifLink.hidden ? null : gifLink.textContent,
+			};
+		});
+		assert.ok(result.videoLink, "the video was recorded");
+		assert.ok(result.gifLink, "the GIF was recorded");
+		assert.doesNotMatch(result.info ?? "", /stopped early/i, `info: ${result.info}`);
+		const said = Number(/(\d+(?:\.\d+)?) s recorded/.exec(result.info ?? "")?.[1]);
+		assert.ok(Number.isFinite(said) && said > 2, `duration reported: ${result.info}`);
+		// The video's own duration matches the recorded seconds (a seek may be needed to
+		// learn it, as MediaRecorder WebM has no duration header).
+		const duration = await page.evaluate(async () => {
+			const video = /** @type {HTMLVideoElement} */ (
+				document.getElementById("recording-video")
+			);
+			if (Number.isFinite(video.duration) && video.duration > 0) return video.duration;
+			return new Promise((resolve) => {
+				video.currentTime = 1e101;
+				video.addEventListener("seeked", () => resolve(video.duration), { once: true });
+			});
+		});
+		assert.equal(
+			Math.abs(duration - said) <= 2,
+			true,
+			`video ${duration}s vs recorded ${said}s (allowing for the end of the take)`,
+		);
+		await page.locator("#recording-close").click();
+		assert.deepEqual(errors, []);
+		await context.close();
+	});
+
+	it("ends the recording with a visible message when it can't follow a renderer swap", async () => {
+		const { page, context, errors } = await openApp({ viewport: { width: 800, height: 600 } });
+		await page.keyboard.press("v");
+		await page.waitForTimeout(600);
+		await page.evaluate(() => {
+			const app = /** @type {any} */ (window).nbody;
+			// Make the adoption fail for real: hand the recorder a canvas it can't draw.
+			const adopt = app.recorder.adoptSource.bind(app.recorder);
+			app.recorder.adoptSource = () => adopt({ width: 0, height: 0 });
+			app.lostCanvas = app.renderer.canvas;
+			app.renderer.dispose();
+		});
+		await page.locator("#recording").waitFor({ state: "visible" });
+		const info = await page.locator("#recording-info").textContent();
+		assert.match(info ?? "", /stopped early/i, `info: ${info}`);
+		assert.match(
+			(await page.locator("#toast").textContent()) ?? "",
+			/Recording stopped/,
+			"a visible toast explains it",
+		);
+		assert.ok(!(await page.locator("#rec-indicator").isVisible()), "recording is over");
+		await page.locator("#recording-close").click();
+		assert.deepEqual(errors, []);
+		await context.close();
+	});
+
 	it("recovers from a lost WebGL context and keeps drawing", async () => {
 		const { page, context, errors } = await openApp({ viewport: { width: 800, height: 600 } });
 		// dispose() forces a real context loss through WEBGL_lose_context.

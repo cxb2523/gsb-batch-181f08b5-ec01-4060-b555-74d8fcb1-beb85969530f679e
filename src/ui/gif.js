@@ -1,8 +1,12 @@
 /**
  * Small, dependency-free, streaming animated-GIF (GIF89a) encoder for canvas recordings.
  *
- * Every frame shares one fixed 256-entry global palette, so frames are quantized and
- * LZW-compressed as soon as they are added; only the compressed bytes are kept.
+ * The first frame's 256-entry palette is written as the file's global color table, so
+ * frames are quantized and LZW-compressed as soon as they are added; only the compressed
+ * bytes are kept. If the background changes mid-recording, earlier frames must not be
+ * rewritten (the pixels are already compressed), so later frames carry that new palette
+ * as a per-frame local color table instead. A frame whose background matches the global
+ * one again omits the local table.
  *
  * Palette layout:
  * - 0: the exact background color (also the logical-screen background index).
@@ -90,6 +94,16 @@ function checkDimension(name, value) {
 
 /** @param {number} c */
 const toByte = (c) => Math.min(255, Math.max(0, Math.round(Number(c) || 0)));
+
+/**
+ * @param {ArrayLike<number>} a
+ * @param {ArrayLike<number>} b
+ */
+function arraysEqual(a, b) {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+	return true;
+}
 
 /**
  * @param {readonly [number, number, number]} background
@@ -223,7 +237,14 @@ export class GifEncoder {
 	#width;
 	#height;
 	#delayCs;
+	/** Palette of the background in the global color table (written once, up front). */
+	#globalPalette;
+	/** Palette actually used to quantize the next frame (the global one, or a new local one). */
 	#palette;
+	/** Background RGB of the palette in use, to tell whether the global table still fits. */
+	#paletteBackground;
+	/** The background the global color table was written with. */
+	#globalBackground;
 	#writer = new ByteWriter();
 	#frameCount = 0;
 	/** @type {Uint8Array<ArrayBuffer> | null} */
@@ -251,7 +272,14 @@ export class GifEncoder {
 		const delay = Number.isFinite(delayMs) ? delayMs : DEFAULT_DELAY_MS;
 		this.#delayCs = Math.min(0xffff, Math.max(MIN_DELAY_CS, Math.round(delay / 10)));
 		const bg = background ?? DEFAULT_BACKGROUND;
-		this.#palette = buildPalette([toByte(bg[0]), toByte(bg[1]), toByte(bg[2])]);
+		this.#globalBackground = /** @type {[number, number, number]} */ ([
+			toByte(bg[0]),
+			toByte(bg[1]),
+			toByte(bg[2]),
+		]);
+		this.#globalPalette = buildPalette(this.#globalBackground);
+		this.#palette = this.#globalPalette;
+		this.#paletteBackground = this.#globalBackground;
 		this.#indices = new Uint8Array(width * height);
 		this.#writeHeader(loop);
 	}
@@ -269,9 +297,15 @@ export class GifEncoder {
 	/**
 	 * Quantizes and compresses one frame immediately; the pixels are not retained.
 	 *
+	 * A matching `background` keeps the file's global color table. A different one writes
+	 * a per-frame local color table (so already-encoded frames are untouched) and uses it
+	 * for the next frames until the background changes again. Omitting it means the
+	 * global background (no local table).
+	 *
 	 * @param {Uint8ClampedArray | Uint8Array} rgba width*height*4 bytes (ImageData.data). Alpha is ignored.
+	 * @param {[number, number, number]} [background] RGB of empty space in this frame.
 	 */
-	addFrame(rgba) {
+	addFrame(rgba, background) {
 		if (this.#result) throw new Error("GifEncoder: addFrame() called after finish()");
 		const expected = this.#width * this.#height * 4;
 		if (!rgba || rgba.length !== expected) {
@@ -279,21 +313,55 @@ export class GifEncoder {
 				`GifEncoder: expected ${expected} RGBA bytes for ${this.#width}×${this.#height}, got ${rgba?.length}`,
 			);
 		}
+		const localPalette = this.#selectPalette(background ?? this.#globalBackground);
 		this.#quantize(rgba);
 		const w = this.#writer;
 		// Graphic control extension: disposal 1 (leave in place), no transparency.
 		w.bytes(Uint8Array.of(0x21, 0xf9, 4, 0b0000_0100));
 		w.u16(this.#delayCs);
 		w.bytes(Uint8Array.of(0, 0));
-		// Image descriptor: full frame, no local color table, not interlaced.
+		// Image descriptor: full frame, not interlaced, with a local table when needed.
 		w.byte(0x2c);
 		w.u16(0);
 		w.u16(0);
 		w.u16(this.#width);
 		w.u16(this.#height);
-		w.byte(0);
+		if (localPalette) {
+			// Local color table present, sorted? no, same 256-entry size as the global one.
+			w.byte(0b1000_0111);
+			w.bytes(localPalette);
+		} else {
+			w.byte(0);
+		}
 		this.#compress();
 		this.#frameCount++;
+	}
+
+	/**
+	 * Picks the palette for a frame and reports whether it is a new local table.
+	 *
+	 * @param {[number, number, number]} background
+	 * @returns {Uint8Array | null} The local palette to write, or null for the global one.
+	 */
+	#selectPalette(background) {
+		const bg = /** @type {[number, number, number]} */ ([
+			toByte(background[0]),
+			toByte(background[1]),
+			toByte(background[2]),
+		]);
+		const sameAsGlobal = arraysEqual(bg, this.#globalBackground);
+		if (sameAsGlobal) {
+			this.#palette = this.#globalPalette;
+			this.#paletteBackground = this.#globalBackground;
+			return null;
+		}
+		if (!arraysEqual(bg, this.#paletteBackground)) {
+			// Only rebuild when the color actually changed: consecutive frames at the same
+			// new background can reuse the palette they just wrote.
+			this.#palette = buildPalette(bg);
+			this.#paletteBackground = bg;
+		}
+		return this.#palette;
 	}
 
 	/**
@@ -318,7 +386,7 @@ export class GifEncoder {
 		w.byte(0b1111_0111);
 		w.byte(BACKGROUND_INDEX);
 		w.byte(0); // pixel aspect ratio: unspecified
-		w.bytes(this.#palette);
+		w.bytes(this.#globalPalette);
 		if (loop) {
 			w.bytes(Uint8Array.of(0x21, 0xff, 11));
 			w.ascii("NETSCAPE2.0");

@@ -2,183 +2,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createRng } from "../src/physics/rng.js";
 import { GifEncoder } from "../src/ui/gif.js";
+import { decodeGif } from "./support/gifDecoder.js";
 
-/**
- * @typedef {{ delayCs: number | null, width: number, height: number, indices: Uint8Array,
- *   rgba: Uint8Array, clears: number }} DecodedFrame
- * @typedef {{ width: number, height: number, backgroundIndex: number, palette: Uint8Array,
- *   loop: number | null, frames: DecodedFrame[] }} DecodedGif
- */
-
-/**
- * Minimal, strict GIF decoder: just enough to verify the encoder's output.
- *
- * @param {Uint8Array} bytes
- * @returns {DecodedGif}
- */
-function decodeGif(bytes) {
-	let p = 0;
-	const u8 = () => {
-		if (p >= bytes.length) throw new Error("unexpected end of file");
-		return bytes[p++];
-	};
-	const u16 = () => u8() | (u8() << 8);
-	const ascii = (/** @type {number} */ n) =>
-		String.fromCharCode(...Array.from({ length: n }, u8));
-	const subBlocks = () => {
-		/** @type {number[]} */
-		const data = [];
-		for (let size = u8(); size !== 0; size = u8()) {
-			for (let i = 0; i < size; i++) data.push(u8());
-		}
-		return Uint8Array.from(data);
-	};
-
-	assert.equal(ascii(6), "GIF89a");
-	const width = u16();
-	const height = u16();
-	const packed = u8();
-	const backgroundIndex = u8();
-	u8(); // aspect
-	assert.ok(packed & 0x80, "global color table present");
-	const palette = Uint8Array.from({ length: 3 * (2 << (packed & 7)) }, u8);
-
-	/** @type {number | null} */
-	let loop = null;
-	/** @type {number | null} */
-	let delayCs = null;
-	/** @type {DecodedFrame[]} */
-	const frames = [];
-	for (;;) {
-		const introducer = u8();
-		if (introducer === 0x3b) break;
-		if (introducer === 0x21) {
-			const label = u8();
-			if (label === 0xf9) {
-				assert.equal(u8(), 4);
-				u8(); // packed
-				delayCs = u16();
-				u8(); // transparent index
-				assert.equal(u8(), 0, "GCE terminator");
-			} else if (label === 0xff) {
-				assert.equal(u8(), 11);
-				const app = ascii(11);
-				const data = subBlocks();
-				if (app === "NETSCAPE2.0") {
-					assert.equal(data[0], 1);
-					loop = data[1] | (data[2] << 8);
-				}
-			} else {
-				subBlocks();
-			}
-		} else if (introducer === 0x2c) {
-			u16(); // left
-			u16(); // top
-			const w = u16();
-			const h = u16();
-			assert.equal(u8() & 0x80, 0, "no local color table");
-			const minCodeSize = u8();
-			const { indices, clears } = lzwDecode(subBlocks(), minCodeSize, w * h);
-			const rgba = new Uint8Array(w * h * 4);
-			for (let i = 0; i < indices.length; i++) {
-				rgba[i * 4] = palette[indices[i] * 3];
-				rgba[i * 4 + 1] = palette[indices[i] * 3 + 1];
-				rgba[i * 4 + 2] = palette[indices[i] * 3 + 2];
-				rgba[i * 4 + 3] = 255;
-			}
-			frames.push({ delayCs, width: w, height: h, indices, rgba, clears });
-			delayCs = null;
-		} else {
-			throw new Error(`unknown block 0x${introducer.toString(16)} at ${p - 1}`);
-		}
-	}
-	assert.equal(p, bytes.length, "nothing after the trailer");
-	return { width, height, backgroundIndex, palette, loop, frames };
-}
-
-/**
- * @param {Uint8Array} data Concatenated image data sub-blocks.
- * @param {number} minCodeSize
- * @param {number} pixelCount
- */
-function lzwDecode(data, minCodeSize, pixelCount) {
-	const clearCode = 1 << minCodeSize;
-	const endCode = clearCode + 1;
-	const prefix = new Int32Array(4096);
-	const suffix = new Uint8Array(4096);
-	const first = new Uint8Array(4096);
-	const length = new Int32Array(4096);
-	for (let i = 0; i < clearCode; i++) {
-		suffix[i] = i;
-		first[i] = i;
-		length[i] = 1;
-	}
-	const out = new Uint8Array(pixelCount);
-	let op = 0;
-	let codeSize = minCodeSize + 1;
-	let nextCode = endCode + 1;
-	let prev = -1;
-	let clears = 0;
-	let bitPos = 0;
-	let ended = false;
-
-	/** @param {number} code */
-	const writeSequence = (code) => {
-		const n = length[code];
-		if (op + n > pixelCount) throw new Error("too many pixels");
-		for (let i = n - 1, c = code; i >= 0; i--, c = prefix[c]) out[op + i] = suffix[c];
-		op += n;
-	};
-
-	while (bitPos + codeSize <= data.length * 8) {
-		let code = 0;
-		for (let i = 0; i < codeSize; i++, bitPos++) {
-			code |= ((data[bitPos >> 3] >> (bitPos & 7)) & 1) << i;
-		}
-		if (code === clearCode) {
-			clears++;
-			codeSize = minCodeSize + 1;
-			nextCode = endCode + 1;
-			prev = -1;
-			continue;
-		}
-		if (code === endCode) {
-			ended = true;
-			break;
-		}
-		if (prev === -1) {
-			if (code >= clearCode) throw new Error(`bad first code ${code}`);
-			writeSequence(code);
-			prev = code;
-			continue;
-		}
-		let firstChar;
-		if (code < nextCode) {
-			writeSequence(code);
-			firstChar = first[code];
-		} else if (code === nextCode && nextCode < 4096) {
-			firstChar = first[prev];
-			writeSequence(prev);
-			if (op >= pixelCount) throw new Error("too many pixels");
-			out[op++] = firstChar;
-		} else {
-			throw new Error(`code ${code} out of range (next ${nextCode})`);
-		}
-		if (nextCode < 4096) {
-			prefix[nextCode] = prev;
-			suffix[nextCode] = firstChar;
-			first[nextCode] = first[prev];
-			length[nextCode] = length[prev] + 1;
-			nextCode++;
-			if (nextCode === 1 << codeSize && codeSize < 12) codeSize++;
-		}
-		prev = code;
-	}
-	assert.ok(ended, "end-of-information code present");
-	assert.ok(data.length - Math.ceil(bitPos / 8) === 0, "no trailing data after end code");
-	assert.equal(op, pixelCount, "pixel count");
-	return { indices: out, clears };
-}
+/** @typedef {import("./support/gifDecoder.js").DecodedFrame} DecodedFrame */
 
 /** @type {[number, number, number]} */
 const BG = [13, 15, 20];
@@ -256,6 +82,120 @@ function nearestDistance(palette, r, g, b) {
 	}
 	return best;
 }
+
+describe("GifEncoder background changes", () => {
+	const NEW_BG = /** @type {[number, number, number]} */ ([40, 20, 70]);
+
+	/** @param {DecodedFrame} frame @param {[number, number, number]} color */
+	const assertSpace = (frame, color) =>
+		assert.deepEqual(
+			[...frame.rgba.subarray(0, 3)],
+			color,
+			"empty space is the frame's background",
+		);
+
+	it("keeps the global palette and adds a local table for the new background", () => {
+		const gif = new GifEncoder(3, 2, { background: BG });
+		gif.addFrame(makeFrame(3, 2, () => BG));
+		gif.addFrame(
+			makeFrame(3, 2, () => NEW_BG),
+			NEW_BG,
+		);
+		gif.addFrame(
+			makeFrame(3, 2, () => NEW_BG),
+			NEW_BG,
+		);
+		const decoded = decodeGif(gif.finish());
+		assert.deepEqual([...decoded.palette.subarray(0, 3)], BG, "global table untouched");
+		assert.equal(decoded.frames[0].localPalette, null);
+		const local1 = decoded.frames[1].localPalette;
+		const local2 = decoded.frames[2].localPalette;
+		assert.ok(local1);
+		assert.ok(local2);
+		assert.deepEqual([...local1.subarray(0, 3)], NEW_BG);
+		// Same new color again: a local table is still needed, with the same contents.
+		assert.deepEqual([...local2.subarray(0, 3)], NEW_BG);
+		// Every frame's empty space is its own background, never the stale one.
+		assertSpace(decoded.frames[0], BG);
+		assertSpace(decoded.frames[1], NEW_BG);
+		assertSpace(decoded.frames[2], NEW_BG);
+	});
+
+	it("does not rewrite earlier frames when the background changes later", () => {
+		const gif = new GifEncoder(4, 1, { background: BG });
+		gif.addFrame(makeFrame(4, 1, (x) => (x < 2 ? [255, 0, 0] : BG)));
+		const earlyBytes = gif.byteLength;
+		gif.addFrame(
+			makeFrame(4, 1, () => NEW_BG),
+			NEW_BG,
+		);
+		const decoded = decodeGif(gif.finish());
+		// The first frame's pixels still decode exactly as encoded.
+		assert.equal(decoded.frames[0].localPalette, null);
+		assert.deepEqual([...decoded.frames[0].rgba.subarray(0, 3)], [255, 0, 0]);
+		assert.deepEqual([...decoded.frames[0].rgba.subarray(8, 11)], BG);
+		// The file only grew: nothing before the second frame was rewritten.
+		assert.ok(gif.byteLength > earlyBytes);
+	});
+
+	it("falls back to the global table when the background returns to it", () => {
+		const gif = new GifEncoder(2, 1, { background: BG });
+		gif.addFrame(makeFrame(2, 1, () => BG));
+		gif.addFrame(
+			makeFrame(2, 1, () => NEW_BG),
+			NEW_BG,
+		);
+		gif.addFrame(
+			makeFrame(2, 1, () => BG),
+			BG,
+		);
+		const { frames } = decodeGif(gif.finish());
+		assert.notEqual(frames[1].localPalette, null);
+		assert.equal(frames[2].localPalette, null);
+		assert.deepEqual([...frames[2].rgba.subarray(0, 3)], BG);
+	});
+
+	it("encodes a background close to the old one exactly, not as a stale index 0", () => {
+		const gif = new GifEncoder(2, 1, { background: BG });
+		gif.addFrame(makeFrame(2, 1, () => BG));
+		// Close enough to the global background that the stale palette would have snapped
+		// it to index 0 (the old color).
+		const close = /** @type {[number, number, number]} */ ([14, 22, 26]);
+		gif.addFrame(
+			makeFrame(2, 1, () => close),
+			close,
+		);
+		const { frames } = decodeGif(gif.finish());
+		assert.deepEqual([...frames[1].rgba.subarray(0, 3)], close);
+	});
+
+	it("local tables are the same size as the global one (LZW format unchanged)", () => {
+		const gif = new GifEncoder(2, 2, { background: BG });
+		gif.addFrame(makeFrame(2, 2));
+		gif.addFrame(
+			makeFrame(2, 2, () => NEW_BG),
+			NEW_BG,
+		);
+		const local = decodeGif(gif.finish()).frames[1].localPalette;
+		assert.ok(local);
+		assert.equal(local.length, 256 * 3);
+	});
+
+	it("a frame with no background argument goes back to the global table", () => {
+		const gif = new GifEncoder(2, 1, { background: BG });
+		gif.addFrame(makeFrame(2, 1, () => BG));
+		gif.addFrame(
+			makeFrame(2, 1, () => NEW_BG),
+			NEW_BG,
+		);
+		// No background stated: the frame is quantized with the global palette and has
+		// no local table, so its index 0 must decode to the global background.
+		gif.addFrame(makeFrame(2, 1, () => BG));
+		const { frames } = decodeGif(gif.finish());
+		assert.equal(frames[2].localPalette, null);
+		assert.deepEqual([...frames[2].rgba.subarray(0, 3)], BG);
+	});
+});
 
 describe("GifEncoder", () => {
 	it("writes a GIF89a with a 256-color global table and an infinite loop", () => {

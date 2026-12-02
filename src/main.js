@@ -497,8 +497,8 @@ class App {
 			await this.#finishRecording();
 			return;
 		}
-		const rgb = parseHexColor(this.settings.background) ?? { r: 0, g: 0, b: 0 };
-		this.recorder.start(this.renderer.canvas, [rgb.r, rgb.g, rgb.b]);
+		const rgb = backgroundRgb(this.settings.background);
+		this.recorder.start(this.renderer.canvas, rgb);
 		this.#syncRecordingIndicator();
 		this.toast.show("Recording… press V or tap REC to stop", 2500);
 	}
@@ -517,6 +517,11 @@ class App {
 			this.#finishingRecording = false;
 		}
 		if (!recording) return; // already finished (e.g. the time limit and V together)
+		if (recording.failure) {
+			// The renderer had to be replaced and the recording couldn't follow it:
+			// say so instead of handing back a file that is silently missing the rest.
+			this.toast.show(`Recording stopped: ${recording.failure}`, 4000);
+		}
 		this.#discardRecording();
 		const video = byId("recording-video", HTMLVideoElement);
 		const gif = byId("recording-gif", HTMLImageElement);
@@ -546,6 +551,7 @@ class App {
 		gifLink.hidden = !recording.gif;
 		byId("recording-info", HTMLElement).textContent =
 			`${recording.seconds.toFixed(1)} s recorded.` +
+			(recording.failure ? ` Recording stopped early: ${recording.failure}.` : "") +
 			(recording.gifTruncated ? " The GIF stops early to keep the file small." : "");
 		this.recordingDialog.showModal();
 	}
@@ -762,6 +768,7 @@ class App {
 				break;
 			case "background":
 				this.renderer.setBackground(this.settings.background);
+				this.recorder.setBackground(backgroundRgb(this.settings.background));
 				this.#applyPageBackground();
 				break;
 			case "sound":
@@ -862,11 +869,22 @@ class App {
 	}
 
 	#replaceRenderer() {
-		if (this.recorder.recording) void this.#finishRecording();
 		this.renderer.dispose();
 		this.renderer = this.#createRenderer();
 		this.renderer.resize(this.camera.width, this.camera.height, this.#dpr || 1);
 		this.#lastCamera = this.camera.snapshot();
+		// Move the recording onto the new canvas instead of ending it: a recreated
+		// renderer is a new canvas, and the old one's stream is released on dispose.
+		if (this.recorder.recording) {
+			if (
+				!this.recorder.adoptSource(
+					this.renderer.canvas,
+					backgroundRgb(this.settings.background),
+				)
+			) {
+				void this.#finishRecording();
+			}
+		}
 	}
 
 	#resize() {
@@ -1445,6 +1463,17 @@ class App {
 			threads: this.client.threads,
 		});
 	}
+}
+
+/**
+ * The background color setting as the RGB triple the renderer and recorder use.
+ *
+ * @param {string} background `#rrggbb`
+ * @returns {[number, number, number]}
+ */
+function backgroundRgb(background) {
+	const rgb = parseHexColor(background) ?? { r: 0, g: 0, b: 0 };
+	return [rgb.r, rgb.g, rgb.b];
 }
 
 /**
