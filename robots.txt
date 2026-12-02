@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://audvis-ivory.vercel.app/sitemap.xml
