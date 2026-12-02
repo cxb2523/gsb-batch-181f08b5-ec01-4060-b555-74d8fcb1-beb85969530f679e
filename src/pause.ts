@@ -12,8 +12,14 @@ import {
 import { audioChannels } from './info';
 import { getAudioInfoFromElement } from './utils';
 import { emitAudioPause, emitAudioResume } from './events';
-import { transitionVolume, getFadeConfig } from './volume';
+import {
+  transitionVolume,
+  getFadeConfig,
+  getEffectiveChannelVolume,
+  applyEffectiveVolume
+} from './volume';
 import { setWebAudioVolume } from './web-audio';
+import { withChannelLock } from './channel-lock';
 
 /**
  * Gets the current volume for a channel, accounting for synchronous state
@@ -82,6 +88,11 @@ export const pauseWithFade = async (
   const config: FadeConfig = getFadeConfig(fadeType);
   const effectiveDuration: number = duration ?? config.duration;
 
+  // Remember the actual output level in effect before any fade so the paused
+  // session records the real audible volume (channel volume x global multiplier,
+  // including ducking), not the zero the fade ends at.
+  const preFadeVolume: number = getEffectiveChannelVolume(channel);
+
   // Race condition fix: Use existing fadeState originalVolume if already transitioning,
   // otherwise capture current volume
   let originalVolume: number;
@@ -107,6 +118,9 @@ export const pauseWithFade = async (
   if (effectiveDuration === 0) {
     // Instant pause
     await pauseChannel(channelNumber);
+    // pauseChannel captures the effective level itself; normalize to the
+    // pre-fade value so the recorded paused volume is never a transient zero
+    channel.pausedVolume = preFadeVolume;
     // Reset volume to original for resume (synchronously to avoid state issues)
     setChannelVolumeSync(channelNumber, originalVolume);
     // Mark transition as complete for instant pause
@@ -120,6 +134,9 @@ export const pauseWithFade = async (
   await transitionVolume(channelNumber, 0, effectiveDuration, config.pauseCurve);
   // Pause the audio
   await pauseChannel(channelNumber);
+  // The fade ended at zero; restore the real pre-fade output level as the
+  // recorded paused volume for observability and consistent shared state
+  channel.pausedVolume = preFadeVolume;
 
   // Restore channel.volume for resume, but DON'T restore gain node to prevent blip
   // The gain node will be restored during the resume fade
@@ -163,7 +180,6 @@ export const resumeWithFade = async (
     await resumeChannel(channelNumber);
     return;
   }
-
   // Use provided fadeType or fall back to stored fadeType from pause
   const effectiveFadeType: FadeType = fadeType ?? fadeState.fadeType;
   const config: FadeConfig = getFadeConfig(effectiveFadeType);
@@ -183,7 +199,11 @@ export const resumeWithFade = async (
     const targetVolume = fadeState.originalVolume > 0 ? fadeState.originalVolume : 1.0;
 
     setChannelVolumeSync(channelNumber, targetVolume);
-    await resumeChannel(channelNumber);
+    // Skip the internal volume re-apply: setChannelVolumeSync just wrote the
+    // desired level and we re-assert the effective level explicitly below so
+    // ducking/global-volume state stays authoritative.
+    await resumeChannelInternal(channelNumber, true);
+    await applyEffectiveVolume(channelNumber);
 
     fadeState.isPaused = false;
     fadeState.isTransitioning = false;
@@ -209,10 +229,18 @@ export const resumeWithFade = async (
     audio.volume = 0;
   }
 
-  await resumeChannel(channelNumber);
+  // Resume playback without re-applying volume here; the fade-in below owns the
+  // output level until it completes.
+  await resumeChannelInternal(channelNumber, true);
 
   // Use the stored original volume, not current volume, to prevent race conditions
   await transitionVolume(channelNumber, targetVolume, effectiveDuration, config.resumeCurve);
+
+  // The fade ends at the desired channel volume; re-assert the effective output
+  // so a ducking suppression active during pause, or a global-volume change made
+  // while paused, is reflected immediately instead of leaving a stale level.
+  await applyEffectiveVolume(channelNumber);
+
   fadeState.isPaused = false;
   fadeState.isTransitioning = false;
 };
@@ -345,25 +373,32 @@ export const togglePauseAllWithFade = async (
  * ```
  */
 export const pauseChannel = async (channelNumber: number = 0): Promise<void> => {
-  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
+  return withChannelLock(channelNumber, 'pauseChannel', async () => {
+    const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
 
-  if (channel && channel.queue.length > 0) {
-    const currentAudio: HTMLAudioElement = channel.queue[0];
+    if (channel && channel.queue.length > 0) {
+      const currentAudio: HTMLAudioElement = channel.queue[0];
 
-    if (!currentAudio.paused && !currentAudio.ended) {
-      currentAudio.pause();
-      channel.isPaused = true;
+      if (!currentAudio.paused && !currentAudio.ended) {
+        // Preserve the ACTUAL output volume in effect right now (channel volume
+        // x global multiplier, including any active ducking) so the paused
+        // session remembers exactly what it sounded like.
+        channel.pausedVolume = getEffectiveChannelVolume(channel);
 
-      const audioInfo: AudioInfo | null = getAudioInfoFromElement(
-        currentAudio,
-        channelNumber,
-        audioChannels
-      );
-      if (audioInfo) {
-        emitAudioPause(channelNumber, audioInfo, audioChannels);
+        currentAudio.pause();
+        channel.isPaused = true;
+
+        const audioInfo: AudioInfo | null = getAudioInfoFromElement(
+          currentAudio,
+          channelNumber,
+          audioChannels
+        );
+        if (audioInfo) {
+          emitAudioPause(channelNumber, audioInfo, audioChannels);
+        }
       }
     }
-  }
+  });
 };
 
 /**
@@ -377,26 +412,51 @@ export const pauseChannel = async (channelNumber: number = 0): Promise<void> => 
  * ```
  */
 export const resumeChannel = async (channelNumber: number = 0): Promise<void> => {
-  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
+  return resumeChannelInternal(channelNumber, false);
+};
 
-  if (channel && channel.queue.length > 0) {
-    const currentAudio: HTMLAudioElement = channel.queue[0];
+/**
+ * Internal resume implementation that can skip the effective-volume re-apply.
+ * The skip is used by fade resume, which animates the volume itself and
+ * re-asserts the effective (possibly ducked / globally scaled) level afterwards.
+ * @param channelNumber - The channel number to resume
+ * @param skipVolumeReapply - Whether to leave output volume untouched on resume
+ * @internal
+ */
+const resumeChannelInternal = async (
+  channelNumber: number,
+  skipVolumeReapply: boolean
+): Promise<void> => {
+  return withChannelLock(channelNumber, 'resumeChannel', async () => {
+    const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
 
-    // Only resume if both the channel is marked as paused AND the audio element is actually paused AND not ended
-    if (channel.isPaused && currentAudio.paused && !currentAudio.ended) {
-      await currentAudio.play();
-      channel.isPaused = false;
+    if (channel && channel.queue.length > 0) {
+      const currentAudio: HTMLAudioElement = channel.queue[0];
 
-      const audioInfo: AudioInfo | null = getAudioInfoFromElement(
-        currentAudio,
-        channelNumber,
-        audioChannels
-      );
-      if (audioInfo) {
-        emitAudioResume(channelNumber, audioInfo, audioChannels);
+      // Only resume if both the channel is marked as paused AND the audio element is actually paused AND not ended
+      if (channel.isPaused && currentAudio.paused && !currentAudio.ended) {
+        await currentAudio.play();
+        channel.isPaused = false;
+        channel.pausedVolume = undefined;
+
+        if (!skipVolumeReapply) {
+          // Recompute the output from the shared state rather than reusing the
+          // stale element volume. This picks up global-volume changes made while
+          // paused and preserves an active ducking suppression.
+          await applyEffectiveVolume(channelNumber);
+        }
+
+        const audioInfo: AudioInfo | null = getAudioInfoFromElement(
+          currentAudio,
+          channelNumber,
+          audioChannels
+        );
+        if (audioInfo) {
+          emitAudioResume(channelNumber, audioInfo, audioChannels);
+        }
       }
     }
-  }
+  });
 };
 
 /**

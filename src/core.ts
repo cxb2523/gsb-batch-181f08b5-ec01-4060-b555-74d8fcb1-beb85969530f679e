@@ -14,13 +14,15 @@ import {
 } from './events';
 import {
   applyVolumeDucking,
+  applyEffectiveVolume,
   cancelVolumeTransition,
   cleanupWebAudioForAudio,
-  getGlobalVolume,
   initializeWebAudioForAudio,
+  resetDuckingState,
   restoreVolumeLevels
 } from './volume';
 import { setupAudioErrorHandling, handleAudioError } from './errors';
+import { withChannelLock } from './channel-lock';
 
 /**
  * Global queue configuration
@@ -32,72 +34,61 @@ let globalQueueConfig: QueueConfig = {
 };
 
 /**
- * Operation lock timeout in milliseconds
- */
-const OPERATION_LOCK_TIMEOUT: number = 100;
-
-/**
- * Acquires an operation lock for a channel to prevent race conditions
- * @param channelNumber - The channel number to lock
- * @param operationName - Name of the operation for debugging
- * @returns Promise that resolves when lock is acquired
+ * Removes every playback resource attached to an audio element for a channel:
+ * its progress listeners, its Web Audio nodes and any running volume transition.
+ * Safe to call more than once for the same element.
+ * @param audio - The audio element being torn down
+ * @param channelNumber - The channel the audio belongs to
  * @internal
  */
-const acquireChannelLock = async (channelNumber: number, operationName: string): Promise<void> => {
-  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
-  if (!channel) return;
-
-  const startTime: number = Date.now();
-
-  // Wait for any existing lock to be released
-  while (channel.isLocked) {
-    // Prevent infinite waiting with timeout
-    if (Date.now() - startTime > OPERATION_LOCK_TIMEOUT) {
-      // eslint-disable-next-line no-console
-      console.warn(
-        `Operation lock timeout for channel ${channelNumber} during ${operationName}. ` +
-          `Forcibly acquiring lock.`
-      );
-      break;
-    }
-
-    // Small delay to prevent tight polling
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-
-  channel.isLocked = true;
+const teardownAudioResources = (audio: HTMLAudioElement, channelNumber: number): void => {
+  cleanupProgressTracking(audio, channelNumber, audioChannels);
+  cleanupWebAudioForAudio(audio, channelNumber);
 };
 
 /**
- * Releases an operation lock for a channel
- * @param channelNumber - The channel number to unlock
+ * Resets the per-channel playback/volume state that belongs to a single audio
+ * playback session. Called whenever the current audio leaves the queue so a
+ * later playback cannot inherit stale pause or fade state.
+ *
+ * Ducking flags are deliberately left untouched here: a background channel that
+ * advances its own queue while the priority channel is still active must remain
+ * ducked. The ducking lifecycle is owned exclusively by applyVolumeDucking /
+ * restoreVolumeLevels / resetDuckingState.
+ * @param channel - The channel whose transient state is being reset
  * @internal
  */
-const releaseChannelLock = (channelNumber: number): void => {
-  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
-  if (channel) {
-    channel.isLocked = false;
-  }
+const resetPlaybackState = (channel: ExtendedAudioQueueChannel): void => {
+  channel.isPaused = false;
+  channel.pausedVolume = undefined;
+  delete channel.fadeState;
 };
 
 /**
- * Executes an operation with channel lock protection
- * @param channelNumber - The channel number to operate on
- * @param operationName - Name of the operation for debugging
- * @param operation - The operation to execute
- * @returns Promise that resolves with the operation result
+ * Lifecycle listeners (loadedmetadata/play/ended) registered in playAudioQueue,
+ * kept per audio element so manual stop/destroy paths can remove exactly the
+ * same handlers that were added, leaving no stale listeners behind.
+ */
+interface LifecycleListeners {
+  handleEnded: EventListener;
+  handleLoadedMetadata: EventListener;
+  handlePlay: EventListener;
+}
+const lifecycleListeners: WeakMap<HTMLAudioElement, LifecycleListeners> = new WeakMap();
+
+/**
+ * Removes the playAudioQueue lifecycle listeners previously attached to an
+ * audio element. Safe to call when no listeners were registered.
+ * @param audio - The audio element whose lifecycle listeners are removed
  * @internal
  */
-const withChannelLock = async <T>(
-  channelNumber: number,
-  operationName: string,
-  operation: () => Promise<T>
-): Promise<T> => {
-  try {
-    await acquireChannelLock(channelNumber, operationName);
-    return await operation();
-  } finally {
-    releaseChannelLock(channelNumber);
+const removeLifecycleListenersFor = (audio: HTMLAudioElement): void => {
+  const listeners: LifecycleListeners | undefined = lifecycleListeners.get(audio);
+  if (listeners) {
+    audio.removeEventListener('loadedmetadata', listeners.handleLoadedMetadata);
+    audio.removeEventListener('play', listeners.handlePlay);
+    audio.removeEventListener('ended', listeners.handleEnded);
+    lifecycleListeners.delete(audio);
   }
 };
 
@@ -373,11 +364,10 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
 
   const currentAudio: HTMLAudioElement = channel.queue[0];
 
-  // Apply channel volume with global volume multiplier if not already set
-  if (currentAudio.volume === 1.0 && channel.volume !== undefined) {
-    const globalVolume: number = getGlobalVolume();
-    currentAudio.volume = channel.volume * globalVolume;
-  }
+  // Apply the effective output from the shared volume state (channel volume x
+  // global multiplier, with ducking when active). This replaces any stale value
+  // left on the element by a previous playback session.
+  await applyEffectiveVolume(channelNumber);
 
   setupProgressTracking(currentAudio, channelNumber, audioChannels);
 
@@ -450,12 +440,14 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
       } else {
         // For non-looping audio, remove from queue and play next
         currentAudio.pause();
-        cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
-        cleanupWebAudioForAudio(currentAudio, channelNumber);
+        removeLifecycleListenersFor(currentAudio);
+        teardownAudioResources(currentAudio, channelNumber);
+        cancelVolumeTransition(channelNumber);
         channel.queue.shift();
-        channel.isPaused = false; // Reset pause state
+        resetPlaybackState(channel);
 
-        // Restore volume levels AFTER removing audio from queue
+        // Restore volume levels AFTER removing audio from queue (so the
+        // priority-channel-empty check sees the up-to-date queue)
         await restoreVolumeLevels(channelNumber);
 
         emitQueueChange(channelNumber, audioChannels);
@@ -465,10 +457,16 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
       }
     };
 
-    // Add event listeners
+    // Add event listeners and remember them so stop/destroy paths can detach
+    // the exact handler instances later
     currentAudio.addEventListener('loadedmetadata', handleLoadedMetadata);
     currentAudio.addEventListener('play', handlePlay);
     currentAudio.addEventListener('ended', handleEnded);
+    lifecycleListeners.set(currentAudio, {
+      handleEnded: handleEnded as EventListener,
+      handleLoadedMetadata,
+      handlePlay
+    });
 
     // Check if metadata is already loaded (in case it loads before we add the listener)
     if (currentAudio.readyState >= 1) {
@@ -496,8 +494,12 @@ export const playAudioQueue = async (channelNumber: number): Promise<void> => {
  * ```
  */
 export const stopCurrentAudioInChannel = async (channelNumber: number = 0): Promise<void> => {
-  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
-  if (channel && channel.queue.length > 0) {
+  return withChannelLock(channelNumber, 'stopCurrentAudioInChannel', async () => {
+    const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+    if (!channel || channel.queue.length === 0) {
+      return;
+    }
+
     const currentAudio: HTMLAudioElement = channel.queue[0];
 
     emitAudioComplete(
@@ -512,11 +514,14 @@ export const stopCurrentAudioInChannel = async (channelNumber: number = 0): Prom
     );
 
     currentAudio.pause();
-    cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
+    removeLifecycleListenersFor(currentAudio);
+    teardownAudioResources(currentAudio, channelNumber);
+    cancelVolumeTransition(channelNumber);
     channel.queue.shift();
-    channel.isPaused = false; // Reset pause state
+    resetPlaybackState(channel);
 
-    // Restore volume levels AFTER removing from queue (so queue.length check works correctly)
+    // Restore volume levels AFTER removing from queue (so the priority
+    // channel empty check works correctly and ducking returns to baseline)
     await restoreVolumeLevels(channelNumber);
 
     emitQueueChange(channelNumber, audioChannels);
@@ -526,7 +531,7 @@ export const stopCurrentAudioInChannel = async (channelNumber: number = 0): Prom
       // eslint-disable-next-line no-console
       playAudioQueue(channelNumber).catch(console.error);
     }
-  }
+  });
 };
 
 /**
@@ -540,37 +545,49 @@ export const stopCurrentAudioInChannel = async (channelNumber: number = 0): Prom
  */
 export const stopAllAudioInChannel = async (channelNumber: number = 0): Promise<void> => {
   return withChannelLock(channelNumber, 'stopAllAudioInChannel', async () => {
-    const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
-    if (channel) {
-      if (channel.queue.length > 0) {
-        const currentAudio: HTMLAudioElement = channel.queue[0];
-
-        emitAudioComplete(
-          channelNumber,
-          {
-            channelNumber,
-            fileName: extractFileName(currentAudio.src),
-            remainingInQueue: 0, // Will be 0 since we're clearing the queue
-            src: currentAudio.src
-          },
-          audioChannels
-        );
-
-        // Restore volume levels when stopping
-        await restoreVolumeLevels(channelNumber);
-
-        currentAudio.pause();
-        cleanupProgressTracking(currentAudio, channelNumber, audioChannels);
-      }
-      // Clean up all progress tracking for this channel
-      channel.queue.forEach((audio) =>
-        cleanupProgressTracking(audio, channelNumber, audioChannels)
-      );
-      channel.queue = [];
-      channel.isPaused = false; // Reset pause state
-
-      emitQueueChange(channelNumber, audioChannels);
+    const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+    if (!channel) {
+      return;
     }
+
+    if (channel.queue.length > 0) {
+      const currentAudio: HTMLAudioElement = channel.queue[0];
+
+      emitAudioComplete(
+        channelNumber,
+        {
+          channelNumber,
+          fileName: extractFileName(currentAudio.src),
+          remainingInQueue: 0, // Will be 0 since we're clearing the queue
+          src: currentAudio.src
+        },
+        audioChannels
+      );
+
+      currentAudio.pause();
+    }
+
+    // Snapshot and detach every audio element BEFORE clearing the queue so each
+    // one loses its progress listeners, lifecycle listeners and Web Audio nodes
+    const queuedAudio: HTMLAudioElement[] = [...channel.queue];
+    queuedAudio.forEach((audio: HTMLAudioElement) => {
+      removeLifecycleListenersFor(audio);
+      teardownAudioResources(audio, channelNumber);
+    });
+
+    // Cancel any in-flight volume transition for this channel
+    cancelVolumeTransition(channelNumber);
+
+    // Clear the queue first so restoreVolumeLevels observes an empty priority
+    // channel and actually restores ducked background channels to baseline,
+    // instead of early-returning and leaving them suppressed
+    channel.queue = [];
+    resetPlaybackState(channel);
+    resetDuckingState();
+
+    await restoreVolumeLevels(channelNumber);
+
+    emitQueueChange(channelNumber, audioChannels);
   });
 };
 
@@ -605,6 +622,10 @@ export const destroyChannel = async (channelNumber: number = 0): Promise<void> =
   // Comprehensive cleanup of all audio elements in the queue
   if (channel.queue && channel.queue.length > 0) {
     channel.queue.forEach((audio: HTMLAudioElement) => {
+      // Detach playback listeners and Web Audio nodes for every queued element
+      removeLifecycleListenersFor(audio);
+      teardownAudioResources(audio, channelNumber);
+
       // Properly clean up each audio element
       const cleanAudio = audio;
       cleanAudio.pause();
@@ -630,6 +651,11 @@ export const destroyChannel = async (channelNumber: number = 0): Promise<void> =
       }
     });
   }
+
+  // Cancel any in-flight volume transition before tearing the channel down
+  cancelVolumeTransition(channelNumber);
+  // Ensure no residual ducking flag outlives the destroyed channel
+  resetDuckingState();
 
   // Stop all audio in the channel (this handles additional cleanup)
   await stopAllAudioInChannel(channelNumber);
@@ -657,9 +683,12 @@ export const destroyChannel = async (channelNumber: number = 0): Promise<void> =
   // Remove optional channel configuration
   delete channel.fadeState;
   delete channel.retryConfig;
+  delete channel.pausedVolume;
 
   // Reset required properties to clean state
   channel.isPaused = false;
+  channel.isDucked = false;
+  channel.isLocked = false;
   channel.volume = 1.0;
   channel.queue = [];
 

@@ -337,12 +337,33 @@ export interface ExtendedAudioQueueChannel {
   audioStartCallbacks: Set<AudioStartCallback>;
   /** Current fade state if pause/resume with fade is active */
   fadeState?: ChannelFadeState;
+  /**
+   * Whether this channel's output volume is currently suppressed by ducking.
+   * When true, the effective output uses the configured ducking volume instead
+   * of the channel's desired volume. This is the single source of truth shared
+   * by the pause/resume, ducking and global-volume paths.
+   */
+  isDucked?: boolean;
+  /**
+   * Whether this channel is currently acting as the ACTIVE priority channel for
+   * ducking. A priority channel is not suppressed - it plays at the configured
+   * priority volume - but it still participates in the shared ducking lifecycle
+   * so global-volume changes and pause/resume treat it consistently.
+   */
+  isPriorityDucked?: boolean;
   /** Whether the channel is currently paused */
   isPaused: boolean;
   /** Active operation lock to prevent race conditions */
   isLocked?: boolean;
   /** Maximum allowed queue size for this channel */
   maxQueueSize?: number;
+  /**
+   * The actual output volume (channel volume multiplied by the global volume
+   * multiplier, including any active ducking) captured at the moment the channel
+   * was paused. Used to preserve the paused output level while allowing resume
+   * to recompute the effective volume from the current shared state.
+   */
+  pausedVolume?: number;
   /** Map of progress callbacks keyed by audio element or global symbol */
   progressCallbacks: Map<HTMLAudioElement | typeof GLOBAL_PROGRESS_KEY, Set<ProgressCallback>>;
   /** Array of HTMLAudioElement objects in the queue */

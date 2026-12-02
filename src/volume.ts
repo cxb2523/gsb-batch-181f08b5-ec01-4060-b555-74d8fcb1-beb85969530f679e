@@ -84,6 +84,67 @@ const easingFunctions: Record<EasingType, (t: number) => number> = {
 };
 
 /**
+ * Clamps a volume value to the valid 0-1 range
+ * @param value - Raw volume value
+ * @returns Clamped volume value
+ * @internal
+ */
+const clampVolume = (value: number): number => Math.max(0, Math.min(1, value));
+
+/**
+ * Returns the base (pre-global-multiplier) output volume for a channel based on
+ * its role in the current ducking session. The priority channel plays at the
+ * configured priority volume, suppressed channels at the ducking volume, and
+ * every other channel at its own desired volume. Keeping this decision in one
+ * place means pause/resume, ducking and global-volume paths always agree.
+ * @param channel - The channel to inspect
+ * @returns The base output volume in 0-1 channel-volume units
+ * @internal
+ */
+const getBaseOutputVolume = (channel: ExtendedAudioQueueChannel): number => {
+  if (channel.isDucked && globalVolumeConfig) {
+    return globalVolumeConfig.duckingVolume;
+  }
+  if (channel.isPriorityDucked && globalVolumeConfig) {
+    return globalVolumeConfig.priorityVolume;
+  }
+  return channel.volume ?? 1.0;
+};
+
+/**
+ * Computes the effective output volume (base output x global volume) WITHOUT
+ * writing it anywhere. This is the single calculation shared by every volume
+ * path (pause/resume, ducking and the global multiplier).
+ * @param channel - The channel whose effective volume is needed
+ * @returns Effective output volume clamped to 0-1
+ * @internal
+ */
+export const getEffectiveChannelVolume = (channel: ExtendedAudioQueueChannel): number => {
+  const baseVolume: number = getBaseOutputVolume(channel);
+  return clampVolume(baseVolume * globalVolume);
+};
+
+/**
+ * Computes and applies the effective output volume of a channel to its current
+ * audio element (and Web Audio gain node when active). The desired channel
+ * volume, ducking flag and global multiplier are all read fresh from the shared
+ * state, so callers never have to remember which combination to use.
+ * @param channelNumber - The channel number to synchronize
+ * @returns Promise that resolves once the volume has been applied
+ * @internal
+ */
+export const applyEffectiveVolume = async (channelNumber: number): Promise<void> => {
+  const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
+  if (!channel || channel.queue.length === 0) {
+    return;
+  }
+
+  const effectiveVolume: number = getEffectiveChannelVolume(channel);
+  const currentAudio: HTMLAudioElement = channel.queue[0];
+  await setVolumeForAudio(currentAudio, effectiveVolume, channelNumber, true);
+};
+
+/**
  * Smoothly transitions volume for a specific channel over time
  * @param channelNumber - The channel number to transition
  * @param targetVolume - Target volume level (0-1)
@@ -254,13 +315,14 @@ export const setChannelVolume = async (
   if (transitionDuration && transitionDuration > 0) {
     // Smooth transition
     await transitionVolume(channelNumber, clampedVolume, transitionDuration, easing);
+    // Re-assert the effective output so a transitioned channel still respects
+    // an active ducking suppression and the current global volume multiplier
+    await applyEffectiveVolume(channelNumber);
   } else {
-    // Instant change (backward compatibility)
+    // Instant change (backward compatibility). Store the desired channel
+    // volume, then apply the effective output (which may stay ducked).
     channel.volume = clampedVolume;
-    if (channel.queue.length > 0) {
-      const currentAudio: HTMLAudioElement = channel.queue[0];
-      await setVolumeForAudio(currentAudio, clampedVolume, channelNumber);
-    }
+    await applyEffectiveVolume(channelNumber);
   }
 };
 
@@ -329,13 +391,12 @@ export const setGlobalVolume = async (volume: number): Promise<void> => {
   // Clamp to valid range
   globalVolume = Math.max(0, Math.min(1, volume));
 
-  // Update all currently playing audio to reflect the new global volume
-  // Note: setVolumeForAudio internally multiplies channel.volume by globalVolume
+  // Recompute the effective output (channel volume x new global multiplier,
+  // preserving any active ducking) for every channel that currently holds audio
   const updatePromises: Promise<void>[] = [];
-  audioChannels.forEach((channel: ExtendedAudioQueueChannel, channelNumber: number) => {
-    if (channel && channel.queue.length > 0) {
-      const currentAudio: HTMLAudioElement = channel.queue[0];
-      updatePromises.push(setVolumeForAudio(currentAudio, channel.volume, channelNumber));
+  audioChannels.forEach((_channel: ExtendedAudioQueueChannel, channelNumber: number) => {
+    if (audioChannels[channelNumber] && audioChannels[channelNumber].queue.length > 0) {
+      updatePromises.push(applyEffectiveVolume(channelNumber));
     }
   });
 
@@ -437,15 +498,18 @@ export const applyVolumeDucking = async (activeChannelNumber: number): Promise<v
     }
 
     if (channelNumber === activeChannelNumber) {
-      // This is the priority channel - set to priority volume
-      // Only change audio volume, preserve channel.volume as desired volume
+      // This is the priority channel: mark its ducking role (it plays at the
+      // priority volume rather than being suppressed) and set its output level.
+      channel.isPriorityDucked = true;
+      channel.isDucked = false;
       const currentAudio: HTMLAudioElement = channel.queue[0];
       transitionPromises.push(
         transitionAudioVolume(currentAudio, config.priorityVolume, duration, easing, channelNumber)
       );
     } else {
-      // This is a background channel - duck it
-      // Only change audio volume, preserve channel.volume as desired volume
+      // This is a background channel - suppress it and record the ducking state
+      channel.isDucked = true;
+      channel.isPriorityDucked = false;
       const currentAudio: HTMLAudioElement = channel.queue[0];
       transitionPromises.push(
         transitionAudioVolume(currentAudio, config.duckingVolume, duration, easing, channelNumber)
@@ -468,28 +532,42 @@ export const restoreVolumeLevels = async (stoppedChannelNumber: number): Promise
     return; // No ducking configured for this channel
   }
 
-  // Check if the priority channel queue is now empty
-  const priorityChannel = audioChannels[stoppedChannelNumber];
+  const config = globalVolumeConfig;
+
+  // If the priority channel still holds audio, ducking must remain active for
+  // every channel. Leave both the flags and the output levels untouched.
+  const priorityChannel: ExtendedAudioQueueChannel | undefined =
+    audioChannels[stoppedChannelNumber];
   if (priorityChannel && priorityChannel.queue.length > 0) {
     return; // Priority channel still has audio queued, don't restore yet
   }
 
-  const config = globalVolumeConfig;
   const transitionPromises: Promise<void>[] = [];
+  const duration = config.restoreTransitionDuration ?? 250;
+  const easing = config.transitionEasing ?? EasingType.EaseOut;
 
-  // Restore volume for all channels EXCEPT the priority channel
+  // Clear the ducking flags on EVERY channel first (including empty ones and
+  // the priority channel itself). This guarantees no channel can remain
+  // logically ducked once the priority channel has stopped, even if its queue
+  // is already empty when this function runs.
+  audioChannels.forEach((channel: ExtendedAudioQueueChannel | undefined) => {
+    if (channel) {
+      channel.isDucked = false;
+      channel.isPriorityDucked = false;
+    }
+  });
+
+  // Restore volume for all channels EXCEPT the priority channel. Channels that
+  // still hold audio are transitioned back to their desired (un-ducked) level.
   audioChannels.forEach((channel: ExtendedAudioQueueChannel, channelNumber: number) => {
     // Skip the priority channel itself and channels without audio
     if (channelNumber === stoppedChannelNumber || !channel || channel.queue.length === 0) {
       return;
     }
 
-    // Restore this channel to its desired volume
-    const duration = config.restoreTransitionDuration ?? 250;
-    const easing = config.transitionEasing ?? EasingType.EaseOut;
+    // Restore this channel to its desired volume. transitionAudioVolume applies
+    // the global multiplier, matching the ducking path.
     const targetVolume = channel.volume ?? 1.0;
-
-    // Only transition the audio element volume, keep channel.volume as the desired volume
     const currentAudio: HTMLAudioElement = channel.queue[0];
     transitionPromises.push(
       transitionAudioVolume(currentAudio, targetVolume, duration, easing, channelNumber)
@@ -498,6 +576,22 @@ export const restoreVolumeLevels = async (stoppedChannelNumber: number): Promise
 
   // Wait for all transitions to complete
   await Promise.all(transitionPromises);
+};
+
+/**
+ * Clears any residual ducking state across all channels without performing
+ * volume transitions. Used by full teardown paths (stop all / destroy) where
+ * audio elements are being discarded, so no channel must be left logically
+ * ducked for a future playback session.
+ * @internal
+ */
+export const resetDuckingState = (): void => {
+  audioChannels.forEach((channel: ExtendedAudioQueueChannel | undefined) => {
+    if (channel) {
+      channel.isDucked = false;
+      channel.isPriorityDucked = false;
+    }
+  });
 };
 
 /**
@@ -659,8 +753,11 @@ const initializeWebAudioForChannel = async (channelNumber: number): Promise<void
 /**
  * Sets volume for an audio element using the appropriate method (Web Audio API or standard)
  * @param audio - The audio element to set volume for
- * @param volume - Channel volume level (0-1) - will be multiplied by global volume
+ * @param volume - Volume level (0-1). When isEffectiveVolume is false this is the channel
+ * volume and gets multiplied by the global volume; when true it is already the final
+ * effective output volume and is applied as-is.
  * @param channelNumber - The channel number this audio belongs to
+ * @param isEffectiveVolume - Whether the provided volume already includes global/ducking
  * @param transitionDuration - Optional transition duration in milliseconds
  * @internal
  */
@@ -668,18 +765,23 @@ const setVolumeForAudio = async (
   audio: HTMLAudioElement,
   volume: number,
   channelNumber: number,
+  isEffectiveVolume: boolean = false,
   transitionDuration?: number
 ): Promise<void> => {
-  const channel: ExtendedAudioQueueChannel = audioChannels[channelNumber];
+  const channel: ExtendedAudioQueueChannel | undefined = audioChannels[channelNumber];
 
-  // Apply global volume multiplier to the channel volume
-  const actualVolume: number = volume * globalVolume;
+  // Apply global volume multiplier unless the caller already computed the
+  // effective volume (ducking-aware helpers pass isEffectiveVolume = true)
+  const actualVolume: number = isEffectiveVolume ? clampVolume(volume) : volume * globalVolume;
 
   // Use Web Audio API if available and initialized
   if (channel?.webAudioContext && channel.webAudioNodes) {
     const nodes = channel.webAudioNodes.get(audio);
     if (nodes) {
       setWebAudioVolume(nodes.gainNode, actualVolume, transitionDuration);
+      // Keep the element volume in sync for state snapshots and environments
+      // where Web Audio is unavailable
+      audio.volume = actualVolume;
       return;
     }
   }

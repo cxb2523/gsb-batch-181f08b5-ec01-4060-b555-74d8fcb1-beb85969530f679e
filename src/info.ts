@@ -44,8 +44,11 @@ export const getWhitelistedChannelProperties = (): string[] => {
     ...Object.getOwnPropertyNames(sampleChannel),
     // Add optional properties that might not be present on the sample
     'fadeState',
+    'isDucked',
     'isLocked',
+    'isPriorityDucked',
     'maxQueueSize',
+    'pausedVolume',
     'retryConfig',
     'volumeConfig', // Legacy property that might still be used
     'webAudioContext', // Web Audio API context

@@ -35,6 +35,9 @@ beforeEach(async () => {
   audioChannels.length = 0;
   // Reset global volume to default
   await setGlobalVolume(1.0);
+  // Clear any ducking configuration and per-channel ducking flags left over
+  // from previous tests so shared volume state starts each test clean
+  clearVolumeDucking();
 });
 
 // Mock performance.now for consistent timing in tests

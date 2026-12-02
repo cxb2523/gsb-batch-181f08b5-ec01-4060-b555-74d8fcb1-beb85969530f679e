@@ -945,13 +945,17 @@ describe('Channel Modification Warning System', () => {
       // Verify the whitelist is generated dynamically (not empty, not suspiciously large)
       expect(Array.isArray(whitelistedProperties)).toBe(true);
       expect(whitelistedProperties.length).toBeGreaterThan(5); // At least some core properties
-      expect(whitelistedProperties.length).toBeLessThan(20); // Not suspiciously large
+      expect(whitelistedProperties.length).toBeLessThan(25); // Not suspiciously large
 
       // Verify it includes essential properties that must exist for the system to work
       expect(whitelistedProperties).toContain('queue'); // Core functionality
       expect(whitelistedProperties).toContain('volume'); // Core functionality
       expect(whitelistedProperties).toContain('isPaused'); // Core functionality
       expect(whitelistedProperties).toContain('fadeState'); // The original issue we fixed
+      // Shared volume-state fields used by pause/resume, ducking and global volume
+      expect(whitelistedProperties).toContain('isDucked');
+      expect(whitelistedProperties).toContain('isPriorityDucked');
+      expect(whitelistedProperties).toContain('pausedVolume');
     });
 
     it('should prevent warnings for all whitelisted properties automatically', () => {
