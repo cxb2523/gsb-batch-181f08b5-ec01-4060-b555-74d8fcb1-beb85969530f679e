@@ -554,6 +554,11 @@ select {
   overflow: hidden;
 }
 
+.seek-track.is-disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
 .seek-fill {
   height: 100%;
   width: 0%;

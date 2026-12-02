@@ -99,6 +99,16 @@
   const previewRenderer = new Renderer();
   const exporter = new Exporter(audioEngine, Renderer);
 
+  // Small read-only handle so the export session lifecycle can be inspected
+  // from the console or automated checks without changing any page entry.
+  global.audvis = Object.freeze({
+    audioEngine,
+    exporter,
+    getExportState: () => exporter.getSessionState()
+  });
+
+  let statusNoticeUntil = 0;
+
   const state = {
     graphType: 'bar',
     activeCategory: 'all',
@@ -290,14 +300,30 @@
     const hasAudio = engineState.hasAudio;
     const isFile = engineState.mode === 'file';
     const isPlaying = engineState.isPlaying;
+    const exporting = exporter.isExporting;
 
-    els.playButton.disabled = !hasAudio;
-    els.stopButton.disabled = !hasAudio;
-    els.back5Btn.disabled = !isFile;
-    els.fwd5Btn.disabled = !isFile;
-    els.exportButton.disabled = !hasAudio || exporter.isExporting;
-    els.quickExportBtn.disabled = !hasAudio || exporter.isExporting;
+    const overlayOpen = !els.exportOverlay.classList.contains('hidden');
+    els.playButton.disabled = !hasAudio || exporting;
+    els.stopButton.disabled = !hasAudio || exporting;
+    els.back5Btn.disabled = !isFile || exporting;
+    els.fwd5Btn.disabled = !isFile || exporting;
+    els.exportButton.disabled = !hasAudio || exporting;
+    els.quickExportBtn.disabled = !hasAudio || exporting;
+    // Source switching is locked for the duration of an export so two
+    // sources can never feed the same export stream.
+    els.openAudioBtn.disabled = exporting;
+    els.demoBtn.disabled = exporting;
+    els.micBtn.disabled = exporting;
+    els.seekTrack.classList.toggle('is-disabled', exporting);
 
+    if (overlayOpen) {
+      // Both modal actions stay clickable for the whole session. The exporter
+      // guards duplicate and too-early clicks itself (a Stop & Save that
+      // arrives before recording starts simply tears the session down rather
+      // than downloading an empty file).
+      els.exportCancelBtn.disabled = false;
+      els.exportStopSaveBtn.disabled = false;
+    }
     els.demoBtn.classList.toggle('btn-active', engineState.mode === 'demo' && isPlaying);
     els.micBtn.classList.toggle('btn-active', engineState.mode === 'mic' && isPlaying);
 
@@ -313,17 +339,32 @@
       els.playIcon.innerHTML = '<path d="M8 5v14l11-7z"/>';
     }
 
-    if (!hasAudio) {
-      els.status.textContent = 'Showing ambient preview — load an audio file, Demo Synth, or Mic.';
-    } else if (engineState.mode === 'mic') {
-      els.status.textContent = 'Capturing live microphone input (speaker output muted to avoid echo).';
-    } else if (engineState.mode === 'demo') {
-      els.status.textContent = isPlaying ? 'Playing procedural audvis Demo Synth (118 BPM).' : 'Demo Synth paused.';
-    } else {
-      els.status.textContent = isPlaying ? `Playing: ${engineState.trackName}` : `Ready: ${engineState.trackName}`;
+    // A transient result message (export finished/cancelled/failed) must not
+    // be immediately clobbered by the late 'pause' state events that fire
+    // while the export tears its source down.
+    if (performance.now() >= statusNoticeUntil) {
+      if (!hasAudio) {
+        els.status.textContent = 'Showing ambient preview — load an audio file, Demo Synth, or Mic.';
+      } else if (engineState.mode === 'mic') {
+        els.status.textContent = 'Capturing live microphone input (speaker output muted to avoid echo).';
+      } else if (engineState.mode === 'demo') {
+        els.status.textContent = isPlaying ? 'Playing procedural audvis Demo Synth (118 BPM).' : 'Demo Synth paused.';
+      } else {
+        els.status.textContent = isPlaying ? `Playing: ${engineState.trackName}` : `Ready: ${engineState.trackName}`;
+      }
     }
 
     els.muteBtn.textContent = engineState.muted ? 'Unmute' : 'Mute';
+  }
+
+  // Shows a result message and briefly shields it from routine state updates.
+  function setStatusNotice(text, holdMs = 2500) {
+    els.status.textContent = text;
+    statusNoticeUntil = holdMs > 0 ? performance.now() + holdMs : 0;
+  }
+
+  function clearStatusNotice() {
+    statusNoticeUntil = 0;
   }
 
   function updateTimeline() {
@@ -396,6 +437,11 @@
 
   async function handleAudioFile(file) {
     if (!file) return;
+    if (exporter.isExporting) {
+      setStatusNotice('Cannot load a new file while exporting. Cancel the export first.');
+      els.audioInput.value = '';
+      return;
+    }
     if (!file.type.startsWith('audio/') && !/\.(mp3|wav|ogg|m4a|aac|flac|webm)$/i.test(file.name)) {
       els.status.textContent = 'Please select a valid audio file (MP3, WAV, AAC, OGG, FLAC).';
       return;
@@ -412,12 +458,14 @@
     const s = audioEngine.getState();
     if (!s.hasAudio || exporter.isExporting) return;
 
+    clearStatusNotice();
     const isLive = s.mode !== 'file';
     els.exportOverlay.classList.remove('hidden');
     els.exportTitle.textContent = `Exporting ${state.exportFormat.toUpperCase()}…`;
     els.exportProgress.textContent = 'Initializing encoder…';
     els.exportProgressBar.style.width = '0%';
     els.exportStopSaveBtn.classList.toggle('hidden', !isLive);
+    els.exportCancelBtn.disabled = false;
     updateTransportUI(audioEngine.getState());
 
     exporter.startExport({
@@ -437,13 +485,35 @@
       },
       onComplete: (fileName, byteSize) => {
         els.exportOverlay.classList.add('hidden');
-        const mb = (byteSize / (1024 * 1024)).toFixed(2);
-        els.status.textContent = `Exported ${fileName} (${mb} MB).`;
         updateTransportUI(audioEngine.getState());
+        const mb = (byteSize / (1024 * 1024)).toFixed(2);
+        setStatusNotice(`Exported ${fileName} (${mb} MB).`);
       },
       onError: (msg) => {
         els.exportOverlay.classList.add('hidden');
-        els.status.textContent = msg;
+        updateTransportUI(audioEngine.getState());
+        setStatusNotice(msg);
+      },
+      onCancelled: (reason) => {
+        els.exportOverlay.classList.add('hidden');
+        updateTransportUI(audioEngine.getState());
+        setStatusNotice(
+          reason === 'not-started'
+            ? 'Export stopped before recording began. Ready to export again.'
+            : 'Export cancelled. Ready to export again.'
+        );
+      }
+    }).then((started) => {
+      if (!started && !els.exportOverlay.classList.contains('hidden')) {
+        // The session never reached recording and no callback reported why.
+        els.exportOverlay.classList.add('hidden');
+        const msg = els.status.textContent;
+        setStatusNotice(
+          msg && msg !== 'Initializing encoder…' ? msg : 'Export could not be started.'
+        );
+        updateTransportUI(audioEngine.getState());
+      } else if (started) {
+        // Refresh the modal buttons now that the session is recording.
         updateTransportUI(audioEngine.getState());
       }
     });
@@ -455,22 +525,44 @@
     els.status.textContent = msg;
   };
 
-  els.openAudioBtn.addEventListener('click', () => els.audioInput.click());
+  function reportExportLocked() {
+    setStatusNotice('Finish or cancel the current export before changing the audio source.');
+  }
+
+  els.openAudioBtn.addEventListener('click', () => {
+    if (exporter.isExporting) {
+      reportExportLocked();
+      return;
+    }
+    els.audioInput.click();
+  });
   els.audioInput.addEventListener('change', (e) => {
     const file = e.target.files?.[0];
     if (file) handleAudioFile(file);
   });
 
   els.demoBtn.addEventListener('click', async () => {
+    if (exporter.isExporting) {
+      reportExportLocked();
+      return;
+    }
     const s = audioEngine.getState();
     if (s.mode === 'demo' && s.isPlaying) {
       audioEngine.pause();
     } else {
-      await audioEngine.startDemoSynth();
+      try {
+        await audioEngine.startDemoSynth();
+      } catch (err) {
+        els.status.textContent = err?.message || 'Could not start Demo Synth.';
+      }
     }
   });
 
   els.micBtn.addEventListener('click', async () => {
+    if (exporter.isExporting) {
+      reportExportLocked();
+      return;
+    }
     const s = audioEngine.getState();
     if (s.mode === 'mic' && s.isPlaying) {
       audioEngine.stop();
@@ -483,10 +575,22 @@
     }
   });
 
-  els.playButton.addEventListener('click', () => audioEngine.togglePlayPause());
-  els.stopButton.addEventListener('click', () => audioEngine.stop());
-  els.back5Btn.addEventListener('click', () => audioEngine.seekRelative(-5));
-  els.fwd5Btn.addEventListener('click', () => audioEngine.seekRelative(5));
+  els.playButton.addEventListener('click', () => {
+    if (exporter.isExporting) return;
+    audioEngine.togglePlayPause();
+  });
+  els.stopButton.addEventListener('click', () => {
+    if (exporter.isExporting) return;
+    audioEngine.stop();
+  });
+  els.back5Btn.addEventListener('click', () => {
+    if (exporter.isExporting) return;
+    audioEngine.seekRelative(-5);
+  });
+  els.fwd5Btn.addEventListener('click', () => {
+    if (exporter.isExporting) return;
+    audioEngine.seekRelative(5);
+  });
 
   els.muteBtn.addEventListener('click', () => {
     audioEngine.setMuted(!audioEngine.muted);
@@ -506,6 +610,7 @@
     audioEngine.seek(ratio * dur);
   }
   els.seekTrack.addEventListener('pointerdown', (e) => {
+    if (exporter.isExporting) return;
     if (audioEngine.mode !== 'file') return;
     isSeeking = true;
     seekFromPointer(e.clientX);
@@ -700,6 +805,11 @@
     if (tag === 'input' || tag === 'select' || tag === 'textarea') {
       if (e.target.type !== 'range' && e.target.type !== 'file') return;
       if (e.code === 'Space' && e.target.type === 'range') return;
+    }
+
+    if (exporter.isExporting) {
+      if (e.code === 'Space' || e.key === 's' || e.key === 'S') e.preventDefault();
+      return;
     }
 
     if (e.code === 'Space') {

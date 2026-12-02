@@ -8,6 +8,7 @@
       this.gainNode = null;
       this.sourceBus = null;
       this.exportDest = null;
+      this._exportActive = false;
 
       this.audioEl = new Audio();
       this.audioEl.crossOrigin = 'anonymous';
@@ -59,12 +60,11 @@
         this.analyser.minDecibels = -92;
         this.analyser.maxDecibels = -12;
 
-        this.exportDest = this.ctx.createMediaStreamDestination();
+        this.exportDest = null;
 
         this.sourceBus.connect(this.gainNode);
         this.gainNode.connect(this.analyser);
         this.analyser.connect(this.ctx.destination);
-        this.sourceBus.connect(this.exportDest);
 
         this._resizeBuffers();
       }
@@ -135,6 +135,7 @@
 
     async loadFile(file) {
       if (!file) return;
+      this._assertSourceSwitchAllowed();
       await this._ensureContext();
       this.stopAllSources();
 
@@ -157,7 +158,12 @@
     }
 
     async startDemoSynth() {
+      this._assertSourceSwitchAllowed();
       await this._ensureContext();
+      return this._startDemoSynthInternal();
+    }
+
+    async _startDemoSynthInternal() {
       this.stopAllSources();
 
       this.mode = 'demo';
@@ -317,6 +323,7 @@
     }
 
     async startMic() {
+      this._assertSourceSwitchAllowed();
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error('Microphone capture is not supported in this browser.');
       }
@@ -332,16 +339,32 @@
         video: false
       });
 
+      // Re-check after the (async) permission prompt: an export may have
+      // started while the user was deciding. Refuse rather than double-feed.
+      if (this._exportActive) {
+        stream.getTracks().forEach((t) => t.stop());
+        throw new Error('Mic cannot be started while an export is recording. Cancel or stop the export first.');
+      }
+
       this._micStream = stream;
       this._micSource = this.ctx.createMediaStreamSource(stream);
-      // Connect mic only to analyser (and exportDest) so speakers don't feedback
+      // Connect mic only to the analyser (and the per-export destination,
+      // if one is active) so speakers don't feedback
       this._micSource.connect(this.analyser);
-      this._micSource.connect(this.exportDest);
+      if (this.exportDest) {
+        this._micSource.connect(this.exportDest);
+      }
 
       this.mode = 'mic';
       this.trackName = 'Live Microphone';
       this.isPlaying = true;
       this._emitState();
+    }
+
+    _assertSourceSwitchAllowed() {
+      if (this._exportActive) {
+        throw new Error('Audio source cannot be changed while an export is recording. Cancel or stop the export first.');
+      }
     }
 
     stopAllSources() {
@@ -373,7 +396,9 @@
         this.isPlaying = true;
       } else if (this.mode === 'demo') {
         if (!this._demoTimer) {
-          await this.startDemoSynth();
+          // Resuming the current source is not a source switch, so this
+          // path is allowed even while an export is recording.
+          await this._startDemoSynthInternal();
           return;
         }
         this.isPlaying = true;
@@ -537,6 +562,71 @@
 
     getExportAudioStream() {
       return this.exportDest ? this.exportDest.stream : null;
+    }
+
+    /**
+     * Opens an isolated audio destination for one export session.
+     * Each export gets a fresh MediaStreamDestination so its track lifecycle
+     * is fully owned by the exporter; nothing leaks into the next session.
+     */
+    async beginExportSession() {
+      await this._ensureContext();
+      this._teardownExportDest();
+
+      this._exportActive = true;
+      this.exportDest = this.ctx.createMediaStreamDestination();
+      this.sourceBus.connect(this.exportDest);
+      if (this._micSource) {
+        this._micSource.connect(this.exportDest);
+      }
+      this._emitState();
+      return this.exportDest.stream;
+    }
+
+    /**
+     * Closes the export destination and returns the engine to a clean,
+     * re-exportable state. The source is stopped per mode:
+     * file → pause (+ rewind when cancelled), demo → stop synth, mic → stop capture.
+     */
+    endExportSession(outcome) {
+      this._teardownExportDest();
+      this._exportActive = false;
+
+      if (this.mode === 'file') {
+        if (!this.audioEl.paused) this.audioEl.pause();
+        this.isPlaying = false;
+        // Cancel/error returns the file to its start; a finished export keeps
+        // its position so the waveform state matches the saved video end.
+        if (outcome !== 'save') {
+          this.audioEl.currentTime = 0;
+        }
+      } else if (this.mode === 'demo') {
+        if (this._demoTimer) {
+          clearInterval(this._demoTimer);
+          this._demoTimer = null;
+        }
+        this.isPlaying = false;
+      } else if (this.mode === 'mic') {
+        this.stopAllSources();
+        this.mode = 'none';
+        this.trackName = '';
+      }
+
+      this._emitState();
+    }
+
+    _teardownExportDest() {
+      if (!this.exportDest) return;
+      try {
+        if (this.sourceBus) this.sourceBus.disconnect(this.exportDest);
+      } catch (_e) {}
+      try {
+        if (this._micSource) this._micSource.disconnect(this.exportDest);
+      } catch (_e) {}
+      try {
+        this.exportDest.stream.getTracks().forEach((t) => t.stop());
+      } catch (_e) {}
+      this.exportDest = null;
     }
   }
 
