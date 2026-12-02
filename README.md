@@ -978,6 +978,40 @@ Alternatively, any static web server capable of serving ES modules can be used.
 
 ---
 
+# ✅ Verification
+
+The level-clear → 600ms → settlement → Continue/Restart transition is backed by a
+small state machine (`levelTransition.js`) and a repeatable, dependency-free
+browser verification suite in [`verification/`](./verification/README.md).
+
+```bash
+# Fast deterministic unit tests for the single-timer state machine
+npm run test:transition
+
+# Real-browser (Chrome/Edge via CDP, real pointer events) end-to-end checks:
+# Level 1 race window + Continue cleanup, preview level, tutorial path, Restart
+npm run verify
+
+# Serve the game locally for manual checks
+npm run serve            # http://127.0.0.1:8123
+npm run preview-url      # print a ?level=... custom-preview URL
+```
+
+`npm run verify` starts its own static server, auto-discovers a CDP-capable
+browser (probing installed Chrome/Edge and the Playwright-cached Chromium
+builds), and writes `verification/report.json` plus screenshots under
+`verification/screenshots/`. It covers the required invariants: exactly one
+settlement timer per clear, stray taps during the 600ms window cost no life
+and record no miss, bursting bubbles stay visible but become non-interactive
+once the settlement is shown, and Continue/Restart cancel any pending timer
+and purge the previous level's burst bubbles, pointer effects, and combo
+prompts. The preview and tutorial paths are exercised separately. See
+[`verification/README.md`](./verification/README.md) for the full scenario
+list, environment notes (including the Chrome 136+ remote-debugging profile
+restriction), and manual steps.
+
+---
+
 # 🌐 Deployment
 
 The project can be deployed as a static website because the core game logic executes entirely in the browser.

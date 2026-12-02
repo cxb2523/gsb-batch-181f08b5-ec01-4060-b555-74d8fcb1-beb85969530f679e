@@ -202,6 +202,19 @@ export const makeScoreStore = (levelManager) => {
     ...store.get("blasts").filter((b) => b.popped > 1),
   ];
 
+  // Combo prompts are transient on-screen spring messages driven by the
+  // records above. When the player leaves a settlement (Continue/Restart)
+  // we mark every pending prompt as shown so its "xN!" animation cannot
+  // carry into the next level. Score records and totals are untouched.
+  const dismissComboMessages = () => {
+    store.get("slingshots").forEach((combo) => {
+      combo.hasShownCombo = true;
+    });
+    store.get("blasts").forEach((combo) => {
+      combo.hasShownCombo = true;
+    });
+  };
+
   const levelScoreNumber = () => {
     const level = levelManager.getLevel();
     const numMoves =
@@ -264,6 +277,7 @@ export const makeScoreStore = (levelManager) => {
     sumCategoryLevelEvents,
     sumPopped,
     getCombos,
+    dismissComboMessages,
     levelScoreNumber,
     overallScoreNumber,
     getTaps,

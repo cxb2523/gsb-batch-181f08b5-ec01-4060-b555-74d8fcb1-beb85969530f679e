@@ -16,6 +16,7 @@ export const makeInterstitialButtonManager = (canvasManager) => {
   let isHoveringShareButton;
   let delayHasPassed;
   let showingShare = false;
+  let currentText = null;
 
   const pointInButton = ({ x, y }, buttonSize) => {
     CTX.save();
@@ -84,6 +85,7 @@ export const makeInterstitialButtonManager = (canvasManager) => {
     msElapsed,
     { delay = 0, text = "Continue", isSharable = false }
   ) => {
+    currentText = text;
     continueButton.spring.update(deltaTime);
     shareButton.spring.update(deltaTime);
     delayHasPassed = msElapsed - delay > 0;
@@ -219,6 +221,27 @@ export const makeInterstitialButtonManager = (canvasManager) => {
     handleClick,
     handleHover,
     hasDelayPassed: () => !!delayHasPassed,
+    getCurrentText: () => currentText,
+    // Logical (canvas coordinate) center of the currently laid-out primary
+    // button. Used by automated browser verification to dispatch real
+    // pointer events at the same hit area the game tests.
+    getContinueButtonCenter: () => {
+      const size = showingShare
+        ? continueButton.sizes.partial
+        : continueButton.sizes.default;
+      // The path is centered on the origin and size.transform() translates
+      // to the button center; recover that translation from the layout.
+      if (showingShare) {
+        return {
+          x: edgeMargin + size.width / 2,
+          y: canvasManager.getHeight() - edgeMargin - 72 / 2,
+        };
+      }
+      return {
+        x: canvasManager.getWidth() / 2,
+        y: canvasManager.getHeight() - edgeMargin - 72 / 2,
+      };
+    },
   };
 };
 

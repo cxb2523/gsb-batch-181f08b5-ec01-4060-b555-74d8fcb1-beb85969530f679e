@@ -1,0 +1,17 @@
+{
+  "name": "bubbles",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bubbles — a vanilla JS/Canvas bubble-popping game with a hardened level-clear transition state chain.",
+  "type": "module",
+  "scripts": {
+    "serve": "node verification/serve.mjs 8123",
+    "verify": "node verification/verify-browser.mjs",
+    "test:transition": "node --test verification/transition.test.mjs",
+    "preview-url": "node verification/make-preview-url.mjs 8123"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

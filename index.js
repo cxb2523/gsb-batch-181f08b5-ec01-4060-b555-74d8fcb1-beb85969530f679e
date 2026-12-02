@@ -27,6 +27,10 @@ import { makeScoreStore } from "./scoreStore.js";
 import { makeTutorialManager } from "./tutorial.js";
 import { makeFirework } from "./firework.js";
 import { makeShareImageManager } from "./shareImage.js";
+import {
+  makeLevelTransition,
+  SETTLEMENT_DELAY_MS,
+} from "./levelTransition.js";
 
 function parsePreviewData(encodedLevel) {
   if (!encodedLevel) return false;
@@ -104,10 +108,56 @@ let previousLevelBalls;
 let balls;
 let ripples;
 let fireworks;
-let showInterstitialTimeout;
+
+// Small in-memory event log used by the repeatable browser verification
+// scripts (verification/verify-browser.mjs) and handy when debugging the
+// clear -> settlement -> advance chain.
+const gameEventLog = [];
+const logGameEvent = (type, details = {}) => {
+  gameEventLog.push({ t: Math.round(performance.now()), type, ...details });
+  if (gameEventLog.length > 300) gameEventLog.shift();
+};
+
+// Owns the single "level cleared -> wait 600ms -> settlement" chain for
+// normal and preview levels. The tutorial never requests a settlement.
+const levelTransition = makeLevelTransition({
+  delay: SETTLEMENT_DELAY_MS,
+  onSettle: () => presentSettlementPage("clear-delay"),
+});
+
+// True while the post-clear delay is running (settlement not yet shown).
+// Gameplay input is locked during this window so a stray tap on empty
+// space can never create a miss, life loss, ripple, or pointer effect.
+const isTransitionInputLocked = () =>
+  levelTransition.isPending() || levelManager.isInterstitialShowing();
+
+// Single entry point for showing the level settlement page. Every path
+// (delayed clear, immediate missed-last-bubble, ...) goes through here so
+// any pending clear timer is cancelled first and the chain phase is
+// coherent.
+function presentSettlementPage(via) {
+  levelTransition.markSettlementShown();
+  logGameEvent("settlement-shown", { via });
+  levelManager.showLevelInterstitial();
+}
+
+function clearTransientLevelEffects() {
+  // Pointer gestures/effects from the completed level must not survive
+  // into the next one.
+  activePointers = [];
+  pointerTriggerOutput = [];
+  ripples = [];
+  // Combo "xN!" prompts are visual-only; keep the score records but stop
+  // their messages from animating over the new level.
+  scoreStore.dismissComboMessages();
+}
 
 function resetGame() {
-  clearTimeout(showInterstitialTimeout);
+  // Cancels any not-yet-fired settlement timer and returns the chain to
+  // its active phase before tearing the level down.
+  levelTransition.reset();
+  logGameEvent("game-reset");
+
   activePointers = [];
   pointerTriggerOutput = [];
   previousLevelBalls = [];
@@ -116,9 +166,12 @@ function resetGame() {
   fireworks = [];
   lifeManager.reset();
   levelManager.reset();
-  tutorialManager.isTutorialComplete()
-    ? levelManager.showLevelInterstitial()
-    : tutorialManager.showTutorial();
+  if (tutorialManager.isTutorialComplete()) {
+    logGameEvent("interstitial-shown", { via: "reset-intro" });
+    levelManager.showLevelInterstitial();
+  } else {
+    tutorialManager.showTutorial();
+  }
   audioManager.resetPluckSequence();
   scoreStore.reset();
 }
@@ -142,6 +195,20 @@ function resetOngoingVisuals() {
 }
 
 function advanceFromInterstitial() {
+  // The player left the settlement: cancel a settlement timer that has not
+  // fired yet (defensive; the page is normally only clickable after the
+  // timer fired and the button intro delay passed) and unlock the chain
+  // for the next level.
+  levelTransition.reset();
+  logGameEvent("settlement-action", {
+    action:
+      levelManager.isGameOver() ||
+      levelManager.isLastLevel() ||
+      levelManager.missedFirstBubble()
+        ? "restart"
+        : "continue",
+  });
+
   levelManager.isGameOver() ||
   levelManager.isLastLevel() ||
   levelManager.missedFirstBubble()
@@ -158,6 +225,11 @@ canvasManager.getElement().addEventListener("pointerdown", (e) => {
       advanceFromInterstitial,
       shareImageManager.share
     );
+  } else if (levelTransition.isPending()) {
+    // All bubbles are cleared and the 600ms settlement delay is running.
+    // Swallow stray presses (including taps on empty space) so they cannot
+    // record misses, subtract lives, spawn ripples, or start gestures.
+    logGameEvent("input-ignored", { reason: "settlement-pending", x, y });
   } else {
     try {
       canvasManager.getElement().setPointerCapture(pointerId);
@@ -196,7 +268,7 @@ canvasManager.getElement().addEventListener("pointerup", (e) => {
 
   releasedPointers.forEach((pointer) => {
     pointer.setPosition({ x, y });
-    if (!levelManager.isInterstitialShowing()) pointer.trigger();
+    if (!isTransitionInputLocked()) pointer.trigger();
   });
 
   e.preventDefault();
@@ -371,12 +443,20 @@ animate((deltaTime) => {
   CTX.restore();
 
   cameraWrapper(() => {
-    // Trigger holdBlasts that have been held down past the max time
-    if (!levelManager.isInterstitialShowing()) {
+    // Trigger holdBlasts that have been held down past the max time.
+    // The clear->settlement window and the settlement page itself lock
+    // gameplay input, so a held pointer may not spawn a new blast then.
+    if (!isTransitionInputLocked()) {
       triggerTimedOutHoldBlasts();
     }
 
-    detectCollisionsForGameObjects();
+    // Collision resolution is gameplay-only. While the settlement page is
+    // up, the final burst bubbles remain visible and keep animating (their
+    // particles update inside ball.draw), but they are excluded from all
+    // hit/collision counting and can no longer pop anything.
+    if (!levelManager.isInterstitialShowing()) {
+      detectCollisionsForGameObjects();
+    }
 
     // Draw text elements (level, life, interstitial) underneath bubbles
     levelManager.drawInterstitialMessage({
@@ -477,6 +557,17 @@ animate((deltaTime) => {
 });
 
 function handleGameClick(currentTapPosition, ballAtPointOfInitialTap) {
+  // The level is cleared and the settlement chain is in flight or the
+  // settlement page is already up. Ignore the tap entirely: no score tap
+  // record, no miss, no life deduction, no ripple, no miss sound.
+  if (isTransitionInputLocked()) {
+    logGameEvent("game-click-ignored", {
+      x: currentTapPosition?.x,
+      y: currentTapPosition?.y,
+    });
+    return;
+  }
+
   // In case of an active tutorial, the ball pop may be the first interaction
   // Subsequent calls are ignored.
   audioManager.initialize();
@@ -511,31 +602,39 @@ function onPointerTrigger(output) {
 }
 
 function onPop() {
-  if (balls.filter((b) => b.inPlay()).length === 0) {
-    // Pause before showing interstitial so user can see the final bubble pop
-    clearTimeout(showInterstitialTimeout);
-    showInterstitialTimeout = setTimeout(
-      levelManager.showLevelInterstitial,
-      600
-    );
+  // A pop only completes the level when no bubble is still in play.
+  if (balls.some((b) => b.inPlay())) return;
+
+  // The transition machine makes the schedule idempotent: the first clear
+  // arms the single 600ms settlement timer; concurrent/later pop callbacks
+  // cannot stack or restart it.
+  if (levelTransition.requestSettlement()) {
+    logGameEvent("clear-scheduled", { delay: SETTLEMENT_DELAY_MS });
   }
 }
 
 function onMiss() {
-  if (!levelManager.isGameOver()) {
-    scoreStore.recordMiss();
-    lifeManager.subtract();
-    audioManager.playRandomFireworks();
+  if (levelManager.isGameOver()) return;
 
-    if (lifeManager.getLives() <= 0) {
-      onGameEnd();
-    } else if (balls.filter((b) => b.inPlay()).length === 0) {
-      if (levelManager.getLevel() === 1) {
-        levelManager.setMissedFirstBubble();
-      }
-      levelManager.showLevelInterstitial();
-    }
+  scoreStore.recordMiss();
+  lifeManager.subtract();
+  audioManager.playRandomFireworks();
+
+  if (lifeManager.getLives() <= 0) {
+    onGameEnd();
+    return;
   }
+
+  // Other bubbles are still in play: this escaped bubble only costs a life.
+  if (balls.some((b) => b.inPlay())) return;
+
+  // The last active bubble escaped (no pop animation to wait for): end the
+  // level immediately. Routing through presentSettlementPage cancels any
+  // pending clear timer so the two settlement paths cannot race.
+  if (levelManager.getLevel() === 1 && !previewDataPresent) {
+    levelManager.setMissedFirstBubble();
+  }
+  presentSettlementPage("miss-last-bubble");
 }
 
 function onTutorialPop() {
@@ -545,7 +644,9 @@ function onTutorialPop() {
 }
 
 function onGameEnd() {
-  clearTimeout(showInterstitialTimeout);
+  // Cancel a pending clear delay and lock input before the game-over page.
+  levelTransition.markSettlementShown();
+  logGameEvent("game-over");
   audioManager.playLose();
   levelManager.onGameOver();
 }
@@ -554,6 +655,10 @@ function onInterstitial() {
   scoreDisplay.update();
   shareImageManager.update();
   resetOngoingVisuals();
+  logGameEvent("interstitial-entered", {
+    gameOver: levelManager.isGameOver(),
+    lastLevel: levelManager.isLastLevel(),
+  });
 
   if (!levelManager.isGameOver() && levelManager.isLastLevel()) {
     fireworks = new Array(8)
@@ -565,8 +670,13 @@ function onInterstitial() {
 function onLevelAdvance() {
   resetLevelData();
 
-  // Allow popping animation to finish playing for previous level bubbles
-  previousLevelBalls = balls.filter((b) => b.isPopping());
+  // Boundary cleanup: drop the completed level's residual burst bubbles
+  // (they stayed visible on the settlement page because `balls` is untouched
+  // while the interstitial is up), pointer gestures/effects, and pending
+  // combo prompts so none of them enter the next level.
+  clearTransientLevelEffects();
+  previousLevelBalls = [];
+
   balls = makeLevelBalls(
     canvasManager,
     levelManager.getLevelData(),
@@ -577,18 +687,23 @@ function onLevelAdvance() {
   // Call on first interaction. Subsequent calls are ignored.
   audioManager.initialize();
   audioManager.playRandomLevel();
+  logGameEvent("level-advance", { level: levelManager.getLevel() });
 }
 
 function onPreviewAdvance() {
   resetPreviewData();
 
-  // Allow popping animation to finish playing for previous level bubbles
-  previousLevelBalls = balls.filter((b) => b.isPopping());
+  // Same boundary cleanup as normal levels; the preview replays the same
+  // custom level from a clean state.
+  clearTransientLevelEffects();
+  previousLevelBalls = [];
+
   balls = makeLevelBalls(canvasManager, previewData, onPop, onMiss);
 
   // Call on first interaction. Subsequent calls are ignored.
   audioManager.initialize();
   audioManager.playRandomLevel();
+  logGameEvent("preview-advance", { name: previewData.name });
 }
 
 function onTutorialStart() {
@@ -599,3 +714,96 @@ function onTutorialAdvance() {
   previousLevelBalls = balls.filter((b) => b.isPopping());
   balls = tutorialManager.generateBalls(onTutorialPop, () => {});
 }
+
+// ---------------------------------------------------------------------------
+// Verification / debugging surface. Read-only game state for the repeatable
+// browser checks in verification/verify-browser.mjs (and anyone driving the
+// page with DevTools). The mutating seam is only exposed when the page is
+// loaded with `?verify=1`.
+// ---------------------------------------------------------------------------
+const verifyMode = new URLSearchParams(window.location.search).has("verify");
+
+window.__bubbles = {
+  verifyMode,
+  getState: () => ({
+    phase: levelTransition.getPhase(),
+    transitionPending: levelTransition.isPending(),
+    settlementTimerPending: levelTransition.hasPendingTimer(),
+    clearScheduleCount: levelTransition.getScheduleCount(),
+    clearFireCount: levelTransition.getFireCount(),
+    interstitialShowing: levelManager.isInterstitialShowing(),
+    interstitialButtonText: interstitialButtonManager.getCurrentText(),
+    continueButtonCenter:
+      interstitialButtonManager.getContinueButtonCenter(),
+    gameOver: levelManager.isGameOver(),
+    missedFirstBubble: levelManager.missedFirstBubble(),
+    level: levelManager.getLevel(),
+    preview: previewDataPresent,
+    previewName: previewData ? previewData.name : null,
+    tutorialComplete: tutorialManager.isTutorialComplete(),
+    tutorialStep: tutorialManager.getCurrentStepIndex(),
+    lives: lifeManager.getLives(),
+    canvasWidth: canvasManager.getWidth(),
+    canvasHeight: canvasManager.getHeight(),
+    balls: balls.map((b) => ({
+      x: b.getPosition().x,
+      y: b.getPosition().y,
+      radius: b.getRadius(),
+      inPlay: b.inPlay(),
+      inViewport: b.inViewport(),
+      popped: b.isPopped(),
+      popping: b.isPopping(),
+    })),
+    previousLevelBalls: previousLevelBalls.length,
+    activePointers: activePointers.length,
+    pointerOutputs: pointerTriggerOutput.length,
+    ripples: ripples.length,
+    fireworks: fireworks.length,
+    combosTotal: scoreStore.getCombos().length,
+    combosPending: scoreStore
+      .getCombos()
+      .filter((combo) => !combo.hasShownCombo).length,
+    missedBubbles: scoreStore.sumCategoryLevelEvents("missedBubbles").num,
+    taps: scoreStore.getTaps().length,
+  }),
+  events: gameEventLog,
+  ...(verifyMode
+    ? {
+        // Test seam: inject a non-gone pointer output (e.g. a lingering
+        // slingshot/blast) into the real effect list. The advance cleanup
+        // must discard it together with all other previous-level effects.
+        injectLingeringPointerOutput: () => {
+          pointerTriggerOutput.push({
+            getPosition: () => ({
+              x: 8,
+              y: canvasManager.getHeight() - 8,
+            }),
+            getRadius: () => 6,
+            getVelocity: () => ({ x: 0, y: 0 }),
+            getRelativeVelocity: () => ({ x: 0, y: 0 }),
+            logCollision: () => {},
+            draw: () => {},
+            isGone: () => false,
+            causesShake: () => false,
+            isSlingshot: () => true,
+            isHoldBlast: () => false,
+          });
+          return pointerTriggerOutput.length;
+        },
+        // Create a real multi-pop blast combo through the production
+        // score store + combo spring/render path so verification can prove
+        // the Continue cleanup dismisses pending combo prompts.
+        injectComboForVerification: () => {
+          const id = scoreStore.recordBlast(
+            { x: canvasManager.getWidth() / 2, y: canvasManager.getHeight() / 2 - 60 },
+            120,
+            2
+          );
+          scoreStore.updateBlast(id, 2);
+          return scoreStore
+            .getCombos()
+            .filter((combo) => !combo.hasShownCombo).length;
+        },
+      }
+    : {}),
+};

@@ -129,6 +129,7 @@ export const makeTutorialManager = (
   return {
     isTutorialComplete: () => tutorialComplete,
     isTutorialCompletedThisSession: () => tutorialCompletedThisSession,
+    getCurrentStepIndex: () => currentTutorialStepIndex,
     showTutorial,
     advance,
     canMakeTap,
