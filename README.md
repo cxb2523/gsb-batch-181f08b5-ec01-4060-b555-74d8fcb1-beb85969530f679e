@@ -36,7 +36,20 @@ node tools/run.mjs --mode rec --out out/rec --dsf 1.4 --audiolen 300
 python3 tools/assemble.py out/rec out/film.mp4 "Film title"
 ```
 
-`run.mjs` options: `--mode try|rec`, `--out DIR`, `--dsf N` (device scale, 1.4 renders 2688x1512), `--from CHAPTER`, `--to CHAPTER`, `--every SECONDS` (try-mode still interval), `--audiolen SECONDS` (offline audio length), `--crf N`, `--max FRAMES`.
+`run.mjs` options: `--mode try|rec`, `--out DIR`, `--dsf N` (device scale, 1.4 renders 2688x1512), `--from CHAPTER`, `--to CHAPTER`, `--every SECONDS` (try-mode still interval), `--audiolen SECONDS` (offline audio length), `--crf N`, `--preset NAME` (x264 preset, default `slow`; use `ultrafast` for rehearsals), `--max FRAMES`, `--memmin PCT` (free-memory guard threshold, default 8; env `LS_MEM_MIN_PCT`), `--page DIR` (page root, default `../page`), `--lib FILE` / `--scenario FILE` (director scripts, defaults `tools/lib.js` / `tools/scenario.js`). `FFMPEG` overrides the ffmpeg binary.
+
+### Interruptions and truncated takes
+
+Every exit path — the scenario finishing, `--max`, the free-memory guard, a page/runtime error, and `SIGINT`/`SIGTERM`/`SIGHUP` (and `SIGBREAK` on Windows) — runs one finalize sequence instead of hard-closing the pipe:
+
+1. the open capture segment is closed and `edl.json` is written (segment frame counts are incremented only after each JPEG has been handed to ffmpeg with backpressure, so EDL frames equal the frames ffmpeg received);
+2. the ffmpeg input is ended (EOF) and the encoder is awaited, so `video.mkv` is finalized cleanly;
+3. the same offline-PCM export as the happy path writes `audio.wav` and `audio.json` (if the page is already gone, a valid silent WAV is written as a fallback);
+4. Chrome (whole process tree on Windows / process group on POSIX), the static server and the temp `chrome-profile` are removed.
+
+Exit codes: `0` normal finish or `--max` cap; `1` run/finalize or memory/page error; `129`/`130`/`143`/`149` for `SIGHUP`/`SIGINT`/`SIGTERM`/`SIGBREAK`. Chrome and ffmpeg are spawned in their own process groups, so a Ctrl-C aimed at `run.mjs` does not signal them.
+
+`assemble.py` works on these truncated recordings: it requires `video.mkv` frame count to equal the sum of EDL segment frames and fails explicitly with `frame count mismatch` otherwise; audio shorter than a span is zero-filled on the existing frame-boundary rule (partial overlaps are copied), and short clips get clamped fades. In `try` mode an interruption still leaves every still written so far plus `edl.json`.
 
 ## Adapting it to another page
 

@@ -1,7 +1,8 @@
 // Minimal CDP driver: one private headless Chrome on the GPU + a static server for the page copy.
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 // Set CHROME_PATH to override. Defaults cover macOS, Linux and Windows installs of Google Chrome.
@@ -24,7 +25,45 @@ export function serve(root) {
   return new Promise((r) => srv.listen(0, '127.0.0.1', () => r({ url: `http://127.0.0.1:${srv.address().port}/`, close: () => srv.close() })));
 }
 
-export async function launch({ width = 1920, height = 1080, dsf = 1, profile, callTimeout = 900000 }) {
+// Kill a spawned browser (and, on Windows, its whole child tree / on POSIX its process group).
+// Only ever called on the process handle this driver launched.
+function killProcessTree(proc, force) {
+  if (!proc || proc.pid === undefined) return;
+  if (process.platform === 'win32') {
+    const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+    try {
+      execFileSync(taskkill, ['/pid', String(proc.pid), '/T', ...(force ? ['/F'] : [])], { stdio: 'ignore' });
+      return;
+    } catch { /* already gone, or taskkill unavailable: fall through to direct kill */ }
+  } else {
+    try { process.kill(-proc.pid, force ? 'SIGKILL' : 'SIGTERM'); return; } catch { /* not a group leader */ }
+  }
+  try { proc.kill(force ? 'SIGKILL' : 'SIGTERM'); } catch {}
+}
+
+// Environment for the Chrome child. Some agent/sandbox wrappers redirect USERPROFILE/HOME/
+// LOCALAPPDATA into a per-session config home; Chrome 158+ then rejects remote debugging even
+// with an explicit --user-data-dir ("requires a non-default data directory"). Anchor the
+// profile-location variables to the real profile from the process token (os.userInfo), which is
+// a no-op on a normal machine. The recording itself still uses the explicit --user-data-dir.
+function chromeEnv() {
+  const env = { ...process.env };
+  if (process.platform === 'win32') {
+    let home = env.USERPROFILE;
+    try { home = os.userInfo().homedir || home; } catch {}
+    if (home) {
+      env.USERPROFILE = home;
+      env.HOME = home;
+      env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+      env.APPDATA = path.join(home, 'AppData', 'Roaming');
+      const m = /^([A-Za-z]:)[\\/]/.exec(home);
+      if (m) { env.HOMEDRIVE = m[1]; env.HOMEPATH = home.slice(m[1].length); }
+    }
+  }
+  return env;
+}
+
+export async function launch({ width = 1920, height = 1080, dsf = 1, profile, callTimeout = 900000, manageProcessSignals = true, detached = true }) {
   fs.mkdirSync(profile, { recursive: true });
   const args = [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
@@ -35,19 +74,37 @@ export async function launch({ width = 1920, height = 1080, dsf = 1, profile, ca
     `--window-size=${width},${height}`, `--force-device-scale-factor=${dsf}`,
     `--${MARK}`, 'about:blank',
   ];
-  const proc = spawn(CHROME, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-  const wsUrl = await new Promise((res, rej) => {
-    let buf = '';
-    const to = setTimeout(() => rej(new Error('chrome start timeout: ' + buf.slice(-400))), 20000);
-    proc.stderr.on('data', (d) => {
-      buf += d;
-      const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
-      if (m) { clearTimeout(to); res(m[1]); }
+  // detached puts Chrome in its own process group/session: a Ctrl-C aimed at the recorder's group
+  // (or a signal sent to the recorder pid) never reaches the browser, so the recorder can still
+  // drain the page's audio and shut the browser down itself.
+  const proc = spawn(CHROME, args, { stdio: ['ignore', 'ignore', 'pipe'], detached, env: chromeEnv() });
+  // Last-resort backstop if the node process exits without calling close().
+  process.on('exit', () => { try { killProcessTree(proc, true); } catch {} });
+  let wsUrl;
+  try {
+    wsUrl = await new Promise((res, rej) => {
+      let buf = '';
+      const to = setTimeout(() => rej(new Error('chrome start timeout: ' + buf.slice(-400))), 20000);
+      proc.stderr.on('data', (d) => {
+        buf += d;
+        const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
+        if (m) { clearTimeout(to); res(m[1]); }
+      });
+      proc.on('exit', (c) => { clearTimeout(to); rej(new Error('chrome exited ' + c + ' ' + buf.slice(-400))); });
     });
-    proc.on('exit', (c) => { clearTimeout(to); rej(new Error('chrome exited ' + c + ' ' + buf.slice(-400))); });
-  });
+  } catch (e) {
+    // Startup failed (bad Chrome, blocked debugging, timeout): never leave the browser behind.
+    killProcessTree(proc, true);
+    throw e;
+  }
   const ws = new WebSocket(wsUrl);
-  await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+  try {
+    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+  } catch (e) {
+    try { ws.close(); } catch {}
+    killProcessTree(proc, true);
+    throw e;
+  }
   let id = 0; const pend = new Map(); const listeners = [];
   ws.onmessage = (ev) => {
     const m = JSON.parse(ev.data);
@@ -86,9 +143,18 @@ export async function launch({ width = 1920, height = 1080, dsf = 1, profile, ca
   };
   const mouse = (type, x, y, extra = {}) => S('Input.dispatchMouseEvent', { type, x, y, button: 'none', buttons: 0, clickCount: 0, ...extra });
   let closed = false;
-  const close = async () => { if (closed) return; closed = true; try { ws.close(); } catch {} proc.kill('SIGTERM'); await new Promise((r) => setTimeout(r, 500)); try { proc.kill('SIGKILL'); } catch {} };
-  process.on('exit', () => { try { proc.kill('SIGKILL'); } catch {} });
-  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => { close().then(() => process.exit(1)); });
-  process.on('uncaughtException', (e) => { console.error(e); close().then(() => process.exit(1)); });
+  const close = async () => {
+    if (closed) return; closed = true;
+    try { ws.close(); } catch {}
+    killProcessTree(proc, false);
+    await new Promise((r) => setTimeout(r, 600));
+    killProcessTree(proc, true);
+  };
+  // Default lifecycle for the standalone diagnostics; run.mjs installs its own cooperative
+  // shutdown (it must finish edl.json/audio before the browser goes away), so it opts out.
+  if (manageProcessSignals) {
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => { close().then(() => process.exit(1)); });
+    process.on('uncaughtException', (e) => { console.error(e); close().then(() => process.exit(1)); });
+  }
   return { S, ev, grab, mouse, close, logs, pid: proc.pid, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
 }

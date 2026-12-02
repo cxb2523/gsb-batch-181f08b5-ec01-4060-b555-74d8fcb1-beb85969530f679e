@@ -29,14 +29,21 @@ def run(args, **kw):
 
 def count(args):
     r = run(args + ['-map', '0:v', '-c', 'copy', '-f', 'framecrc', '-'])
+    if r.returncode != 0:
+        # A missing/corrupt video.mkv must be reported as a count failure, not silently as 0.
+        tail = (r.stderr or '').strip().splitlines()[-8:]
+        print('frame count probe failed:\n  ' + '\n  '.join(tail))
     return sum(1 for l in r.stdout.splitlines() if l and not l.startswith('#'))
 
 segs = edl['segs']
+if not segs:
+    sys.exit('edl.json has no capture segments; nothing to assemble (run did not capture any frames)')
 total = sum(s['frames'] for s in segs)
 n_mkv = count(['-i', os.path.join(rec, 'video.mkv')])
 print('segments %d, frames %d (%.2f s) | x264 video frames %d' % (len(segs), total, total / FPS, n_mkv))
 if n_mkv != total:
-    sys.exit('frame count mismatch: video %d vs edl %d' % (n_mkv, total))
+    sys.exit('frame count mismatch: video %d vs edl %d (last segment reports %d frames; the recording was likely truncated mid-frame)'
+             % (n_mkv, total, segs[-1].get('frames', -1)))
 
 FADE = int(0.006 * SR)
 parts = []
@@ -62,18 +69,29 @@ with wave.open(raw, 'wb') as w:
     w.writeframes((np.clip(audio, -1, 1) * 32767).astype('<i2').tobytes())
 
 LN = 'loudnorm=I=-16:TP=-1.5:LRA=11'
+def loudnorm_report(stderr):
+    m = re.search(r'\{[^{}]*"input_i"[^{}]*\}', stderr or '')
+    if not m:
+        print((stderr or '')[-1500:])
+        sys.exit('loudnorm analysis produced no report (audio.cut.wav may be empty or unreadable)')
+    return json.loads(m.group(0))
+
 r = run(['-i', raw, '-af', LN + ':print_format=json', '-f', 'null', '-'])
-m = json.loads(re.search(r'\{[^{}]*"input_i"[^{}]*\}', r.stderr).group(0))
+m = loudnorm_report(r.stderr)
 print('sound before: %s LUFS, %s dBTP, LRA %s' % (m['input_i'], m['input_tp'], m['input_lra']))
 gain = max(min(-16.0 - float(m['input_i']), 12.0), -12.0) if m['input_i'] not in ('-inf', 'inf') else 0.0
 af = 'volume=%.2fdB,alimiter=limit=0.84:attack=4:release=60:level=false,aresample=48000' % gain
-af += ',afade=t=in:st=0:d=0.04,afade=t=out:st=%.3f:d=1.2' % (dur - 1.2)
+# Truncated recordings can be shorter than the 1.2 s outro fade; clamp start/duration to the
+# actual audio length instead of emitting a negative afade 'st' (which makes ffmpeg fail).
+fade_out_d = min(1.2, max(dur, 1e-6))
+fade_out_st = max(0.0, dur - fade_out_d)
+af += ',afade=t=in:st=0:d=0.04,afade=t=out:st=%.3f:d=%.3f' % (fade_out_st, fade_out_d)
 norm = os.path.join(rec, 'audio.norm.wav')
 r = run(['-y', '-i', raw, '-af', af, '-c:a', 'pcm_s24le', norm])
 if r.returncode:
     print(r.stderr[-1500:]); sys.exit('audio failed')
 r = run(['-i', norm, '-af', LN + ':print_format=json', '-f', 'null', '-'])
-m2 = json.loads(re.search(r'\{[^{}]*"input_i"[^{}]*\}', r.stderr).group(0))
+m2 = loudnorm_report(r.stderr)
 print('sound after:  %s LUFS, %s dBTP, LRA %s (gain %+.2f dB)' % (m2['input_i'], m2['input_tp'], m2['input_lra'], gain))
 
 os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
