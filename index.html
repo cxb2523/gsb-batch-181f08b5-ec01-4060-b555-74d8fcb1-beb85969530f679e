@@ -100,6 +100,28 @@
     .key.black[data-note="G4sos"] { margin-left: 5px; }
     .key.black[data-note="A4sos"] { margin-left: 5px; }
 
+    /* Aviso visible cuando una nota no puede reproducirse */
+    .audio-error {
+      position: fixed;
+      top: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      max-width: min(640px, 90vw);
+      padding: 12px 20px;
+      border-radius: 10px;
+      background: #b00020;
+      color: #fff;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 15px;
+      line-height: 1.4;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.6);
+      z-index: 100;
+    }
+
+    .audio-error[hidden] {
+      display: none;
+    }
+
   </style>
 
   <link rel="manifest" href="manifest.json">
@@ -112,6 +134,8 @@
     <div class="piano-title">Digital Piano</div>
     <div class="piano" id="piano"></div>
   </div>
+
+  <div id="audio-error" class="audio-error" role="alert" hidden></div>
 
   <script>
     const piano = document.getElementById("piano");
@@ -143,45 +167,220 @@
       keys.push(key);
     });
 
-    function playSound(note, keyElement) {
-      const audio = new Audio(`${note}.mp3`);
-      audio.currentTime = 0;
-      audio.play();
-      keyElement.classList.add("active");
-      audio.addEventListener("ended", () => {
-        keyElement.classList.remove("active");
+    // ------------------------------------------------------------------
+    // Gestión de notas: una sesión por nota.
+    // Cada sesión tiene un conjunto de "fuentes" que la mantienen pulsada
+    // (mouse, kbd, touch:<id>) y como máximo un Audio en reproducción.
+    // El resaltado y el sonido dependen de ese conjunto, no de cada ruta
+    // de entrada por separado.
+    // ------------------------------------------------------------------
+    const noteSessions = new Map();
+
+    const errorBanner = document.getElementById("audio-error");
+    let errorBannerTimer = null;
+
+    function getSession(note) {
+      let session = noteSessions.get(note);
+      if (!session) {
+        session = {
+          note,
+          element: document.querySelector(`.key[data-note="${note}"]`),
+          sources: new Set(),
+          audio: null
+        };
+        noteSessions.set(note, session);
+      }
+      return session;
+    }
+
+    function displayName(note) {
+      if (!note) return "";
+      return note.replace("sos", "#");
+    }
+
+    function showAudioError(message) {
+      if (!errorBanner) return;
+      errorBanner.textContent = message;
+      errorBanner.hidden = false;
+      if (errorBannerTimer) clearTimeout(errorBannerTimer);
+      errorBannerTimer = setTimeout(() => {
+        errorBanner.hidden = true;
+        errorBannerTimer = null;
+      }, 6000);
+    }
+
+    function render(session) {
+      if (!session.element) return;
+      const active = session.sources.size > 0;
+      session.element.classList.toggle("active", active);
+    }
+
+    // Detiene y libera la instancia de audio actual, si existe.
+    function stopAudio(session) {
+      const instance = session.audio;
+      if (!instance) return;
+      session.audio = null;
+      instance.active = false;
+
+      const element = instance.element;
+      element.removeEventListener("error", instance.onError);
+      try { element.pause(); } catch (e) { /* noop */ }
+      try { element.currentTime = 0; } catch (e) { /* noop */ }
+      // Liberar el recurso para que no quede ninguna descarga en curso.
+      try { element.removeAttribute("src"); } catch (e) { /* noop */ }
+      try { element.load(); } catch (e) { /* noop */ }
+    }
+
+    // Falla de reproducción: limpiar el estado de la nota para que el
+    // resaltado no quede bloqueado y mostrar un aviso visible.
+    function failNote(session, reason) {
+      stopAudio(session);
+      session.sources.clear();
+      render(session);
+      showAudioError(
+        `No se pudo reproducir la nota ${displayName(session.note)}. ${reason || ""}`.trim()
+      );
+      console.error(`[Digital Piano] audio error for ${session.note}: ${reason || "unknown"}`);
+    }
+
+    // Arranca siempre una instancia nueva desde el principio. La anterior
+    // se detiene antes, de modo que nunca hay dos audios sonando a la vez
+    // para la misma nota.
+    function startAudio(session) {
+      stopAudio(session);
+
+      const element = new Audio(`${session.note}.mp3`);
+      element.preload = "auto";
+
+      const instance = {
+        element,
+        active: true,
+        onError: () => {
+          if (!instance.active || session.audio !== instance) return;
+          failNote(session, "El archivo de audio no está disponible.");
+        }
+      };
+
+      element.addEventListener("error", instance.onError);
+      session.audio = instance;
+
+      let playPromise;
+      try {
+        playPromise = element.play();
+      } catch (error) {
+        if (instance.active && session.audio === instance) {
+          failNote(session, "El navegador rechazó la reproducción.");
+        }
+        return;
+      }
+
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          if (instance.active && session.audio === instance) {
+            failNote(session, "El navegador rechazó la reproducción automática.");
+          }
+        });
+      }
+    }
+
+    // Pulsar una fuente nueva sobre una nota: si es la primera, arranca;
+    // si ya estaba sonando, reinicia desde el principio (máximo un audio).
+    function pressNote(note, source) {
+      const session = getSession(note);
+      if (!session.element) return;
+      session.sources.add(source);
+      startAudio(session);
+      render(session);
+    }
+
+    // Soltar una fuente: si quedan otras fuentes, el resaltado y el sonido
+    // se mantienen; solo al soltar la última se paran ambos.
+    function releaseNote(note, source) {
+      const session = noteSessions.get(note);
+      if (!session) return;
+      if (!session.sources.delete(source)) return;
+      if (session.sources.size === 0) {
+        stopAudio(session);
+      }
+      render(session);
+    }
+
+    function releaseMatching(predicate) {
+      noteSessions.forEach((session) => {
+        let changed = false;
+        session.sources.forEach((source) => {
+          if (predicate(source)) {
+            session.sources.delete(source);
+            changed = true;
+          }
+        });
+        if (!changed) return;
+        if (session.sources.size === 0) stopAudio(session);
+        render(session);
       });
     }
 
-    // EVENTOS PC + MÓVIL
-    keys.forEach(key => {
-      // PC
-      key.addEventListener("mousedown", () => {
-        playSound(key.dataset.note, key);
-      });
+    function releaseTouch(identifier) {
+      releaseMatching((source) => source === `touch:${identifier}`);
+    }
 
-      key.addEventListener("mouseup", () => {
-        key.classList.remove("active");
+    // Nota bajo un punto de la pantalla (las teclas negras quedan encima).
+    function noteAtPoint(x, y) {
+      const element = document.elementFromPoint(x, y);
+      const key = element && element.closest ? element.closest(".key") : null;
+      return key ? key.dataset.note : null;
+    }
+
+    // ------------------------------------------------------------------
+    // MOUSE
+    // ------------------------------------------------------------------
+    keys.forEach((key) => {
+      key.addEventListener("mousedown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        pressNote(key.dataset.note, "mouse");
       });
 
       key.addEventListener("mouseleave", () => {
-        key.classList.remove("active");
+        releaseNote(key.dataset.note, "mouse");
       });
-
-      // MOVIL
-      key.addEventListener("touchstart", (e) => {
-        e.preventDefault();
-        playSound(key.dataset.note, key);
-      }, { passive: false });
-
-      key.addEventListener("touchend", (e) => {
-        e.preventDefault();
-        key.classList.remove("active");
-      }, { passive: false });
     });
-  </script>
 
-  <script>
+    // Soltar en cualquier sitio (aunque el puntero salga de la ventana).
+    document.addEventListener("mouseup", () => {
+      releaseMatching((source) => source === "mouse");
+    });
+
+    // ------------------------------------------------------------------
+    // TÁCTIL (varios dedos a la vez, cada uno con su identificador)
+    // ------------------------------------------------------------------
+    document.addEventListener("touchstart", (event) => {
+      let handled = false;
+      Array.from(event.changedTouches).forEach((touch) => {
+        const note = noteAtPoint(touch.clientX, touch.clientY);
+        if (!note) return;
+        handled = true;
+        pressNote(note, `touch:${touch.identifier}`);
+      });
+      // Evita scroll/zoom y el mousedown emulado cuando se toca una tecla.
+      if (handled) event.preventDefault();
+    }, { passive: false });
+
+    document.addEventListener("touchend", (event) => {
+      Array.from(event.changedTouches).forEach((touch) => {
+        releaseTouch(touch.identifier);
+      });
+    }, { passive: true });
+
+    document.addEventListener("touchcancel", (event) => {
+      Array.from(event.changedTouches).forEach((touch) => {
+        releaseTouch(touch.identifier);
+      });
+    }, { passive: true });
+
+    // ------------------------------------------------------------------
+    // TECLADO FÍSICO
+    // ------------------------------------------------------------------
     const keyMap = {
       'a': 'C4', 'w': 'C4sos', 's': 'D4', 'e': 'D4sos', 'd': 'E4',
       'f': 'F4', 't': 'F4sos', 'g': 'G4', 'y': 'G4sos', 'h': 'A4',
@@ -190,30 +389,30 @@
       'c': 'G5sos', 'v': 'A5', 'b': 'A5sos', 'n': 'B5'
     };
 
-    const activeKeys = new Set();
-
-    document.addEventListener('keydown', (e) => {
-      if (e.repeat) return;
-
-      const note = keyMap[e.key.toLowerCase()];
+    document.addEventListener("keydown", (event) => {
+      if (event.repeat) return;              // ignorar autorrepetición
+      const note = keyMap[event.key.toLowerCase()];
       if (!note) return;
-
-      const keyElement = document.querySelector(`.key[data-note="${note}"]`);
-      if (keyElement && !activeKeys.has(note)) {
-        activeKeys.add(note);
-        playSound(note, keyElement);
-      }
+      pressNote(note, "kbd");
     });
 
-    document.addEventListener('keyup', (e) => {
-      const note = keyMap[e.key.toLowerCase()];
+    document.addEventListener("keyup", (event) => {
+      const note = keyMap[event.key.toLowerCase()];
       if (!note) return;
+      releaseNote(note, "kbd");
+    });
 
-      const keyElement = document.querySelector(`.key[data-note="${note}"]`);
-      if (keyElement) {
-        keyElement.classList.remove("active");
-        activeKeys.delete(note);
-      }
+    // ------------------------------------------------------------------
+    // PÉRDIDA DE FOCO: soltar todo para que no queden sonidos ni
+    // resaltados colgados cuando el usuario cambia de ventana.
+    // ------------------------------------------------------------------
+    window.addEventListener("blur", () => {
+      noteSessions.forEach((session) => {
+        if (session.sources.size === 0 && !session.audio) return;
+        session.sources.clear();
+        stopAudio(session);
+        render(session);
+      });
     });
   </script>
 
