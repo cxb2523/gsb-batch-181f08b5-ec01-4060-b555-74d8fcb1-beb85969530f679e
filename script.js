@@ -58,6 +58,9 @@ class SubtitleParser {
     }
 }
 
+// Exposed for consumers/tests that load this file as a classic page script
+window.SubtitleParser = SubtitleParser;
+
 class SubtitleCarousel {
     constructor(container, subtitles) {
         this.container = container;
@@ -66,6 +69,9 @@ class SubtitleCarousel {
         this.currentLinesObjects = [];
         this.currentIndex = -1;
         this.currentPlainText = "";
+        // Session-scoped resources, all released by destroy()
+        this.pendingTimers = new Set();
+        this.resizeObservers = new Set();
         this.uniqueSubtitleGroups = this.generateUniqueSubtitleGroups(
             subtitles,
         );
@@ -74,6 +80,46 @@ class SubtitleCarousel {
 
     get lineHeight() {
         return this.container.clientHeight / 5;
+    }
+
+    /**
+     * Tracked setTimeout: every pending transition timer is registered so a
+     * session teardown can cancel it instead of letting it mutate a rebuilt
+     * carousel (or touch detached DOM).
+     */
+    schedule(callback, ms) {
+        const timerId = setTimeout(() => {
+            this.pendingTimers.delete(timerId);
+            callback();
+        }, ms);
+        this.pendingTimers.add(timerId);
+    }
+
+    /**
+     * End this carousel session: cancel pending timers, disconnect every
+     * ResizeObserver and remove all rendered lines (including lines mid
+     * transition whose removal timer has not fired yet).
+     */
+    destroy() {
+        for (const timerId of this.pendingTimers) {
+            clearTimeout(timerId);
+        }
+        this.pendingTimers.clear();
+
+        for (const observer of this.resizeObservers) {
+            observer.disconnect();
+        }
+        this.resizeObservers.clear();
+
+        for (const line of this.currentLines) {
+            line.remove();
+        }
+        this.currentLines = [];
+        this.currentLinesObjects = [];
+        // Also drops any shifted-out line still waiting on its removal timer
+        this.container.innerHTML = "";
+        this.currentIndex = -1;
+        this.currentPlainText = "";
     }
 
     generateUniqueSubtitleGroups(subtitles) {
@@ -124,6 +170,17 @@ class SubtitleCarousel {
         )[0];
 
         return this.uniqueSubtitleGroups.indexOf(closestMatch);
+    }
+
+    /**
+     * Resolve which unique group is active at an arbitrary time. Returns -1
+     * when no subtitle covers the time (gaps, before first / after last).
+     */
+    resolveGroupIndexAtTime(time) {
+        const currentSubtitle = this.subtitles.find(
+            (sub) => time >= sub.start && time <= sub.end,
+        );
+        return currentSubtitle ? this.getUniqueGroupIndex(currentSubtitle) : -1;
     }
 
     getAdjacentGroups(currentGroupIndex, offset = 0) {
@@ -220,9 +277,10 @@ class SubtitleCarousel {
         });
 
         observer.observe(container);
+        this.resizeObservers.add(observer);
 
         // Initial size adjustment
-        setTimeout(() => {
+        this.schedule(() => {
             this.adjustTextSize(container, contentWrapper);
         }, 0);
     }
@@ -293,6 +351,39 @@ class SubtitleCarousel {
         }
     }
 
+    /**
+     * Immediate, animation-free re-render centered on the subtitle active at
+     * the given time. Used after any seek (2.5s skip / Shift subtitle jump /
+     * session rebuild) so the view is correct even while playback is paused.
+     * With no matching subtitle every line is rendered empty, so no stale
+     * group content survives the jump.
+     */
+    renderAtTime(time) {
+        const groupIndex = this.resolveGroupIndexAtTime(time);
+        this.currentIndex = groupIndex;
+        this.currentPlainText = groupIndex >= 0
+            ? this.uniqueSubtitleGroups[groupIndex].plainText
+            : "";
+
+        const groups = groupIndex >= 0
+            ? this.getAdjacentGroups(groupIndex)
+            : [null, null, null, null, null];
+
+        this.currentLines.forEach((line, index) => {
+            line.classList.remove("hidden-top", "hidden-bottom");
+            line.style.translate = `0px ${this.getLinePosition(index)}px`;
+            this.updateLineStyle(line, index);
+            line.innerHTML = "";
+
+            const group = groups[index];
+            if (group) {
+                line.appendChild(
+                    this.createSubtitleElement(group.subtitles[0]),
+                );
+            }
+        });
+    }
+
     advanceCarousel(currentGroupIndex) {
         function setTranslateY(element, scale) {
             element.style.translate = "0px " + scale;
@@ -301,7 +392,7 @@ class SubtitleCarousel {
         // Remove the top line with animation
         const topLine = this.currentLines.shift();
         topLine.classList.add("hidden-top");
-        setTimeout(() => topLine.remove(), 500);
+        this.schedule(() => topLine.remove(), 500);
 
         // Move existing lines up
         this.currentLines.forEach((line, index) => {
@@ -365,10 +456,23 @@ class TitleManager {
         this.isPlaying = false;
     }
 
-    async setAudioTitle(file) {
+    /**
+     * Clear all session-derived title state (media title, subtitle, play
+     * state) when a new media session begins.
+     */
+    resetSession() {
+        this.audioTitle = "";
+        this.currentSubtitle = "";
+        this.isPlaying = false;
+        this.updateTitle();
+    }
+
+    async setAudioTitle(file, sessionToken) {
         // First try to get metadata from the audio file
         try {
             const metadata = await this.getAudioMetadata(file);
+            // A newer media session may have started while metadata loaded
+            if (sessionToken !== activeSessionToken) return;
             if (metadata && metadata.title) {
                 this.audioTitle = metadata.title.substring(0, 10);
             } else {
@@ -377,9 +481,12 @@ class TitleManager {
             }
         } catch (error) {
             console.warn("Could not extract metadata:", error);
+            if (sessionToken !== activeSessionToken) return;
             this.audioTitle = file.name.split(".")[0].substring(0, 10);
         }
-        this.updateTitle();
+        if (sessionToken === activeSessionToken) {
+            this.updateTitle();
+        }
     }
 
     async getAudioMetadata(file) {
@@ -415,15 +522,24 @@ class TitleManager {
         });
     }
 
+    /**
+     * Set or clear (pass null / undefined) the subtitle portion of the title.
+     * Clearing is required after seeking to a time with no matching subtitle
+     * so the previous text does not linger in the title bar.
+     */
     setCurrentSubtitle(subtitle) {
-        if (subtitle) {
-            const plainText = subtitle.plainText || subtitle;
-            this.currentSubtitle = plainText;
-            this.updateTitle();
-        }
+        const plainText = subtitle
+            ? (subtitle.plainText || subtitle)
+            : "";
+
+        if (plainText === this.currentSubtitle) return;
+
+        this.currentSubtitle = plainText;
+        this.updateTitle();
     }
 
     setPlayState(isPlaying) {
+        if (this.isPlaying === isPlaying) return;
         this.isPlaying = isPlaying;
         this.updateTitle();
     }
@@ -435,11 +551,27 @@ class TitleManager {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Session state
+//
+// A session is the chain formed by: media source + subtitle data + carousel
+// view + title bar. Selecting a new media file or a new SRT file ends the
+// previous session first: old media is stopped, animation frames and pending
+// transition timers are cancelled, the carousel DOM and ResizeObservers are
+// torn down, and object URLs are revoked before anything is rebuilt.
+// ---------------------------------------------------------------------------
 let subtitleCarousel;
+let currentSubtitles = [];
+let mediaObjectUrl = null;
+let activeSessionToken = 0;
+
 const audioPlayer = document.getElementById("audioPlayer");
 const videoPlayer = document.getElementById("videoPlayer");
 const fileInputs = document.getElementById("fileInputs");
 const speedControl = document.getElementById("speedControl");
+const carouselContainer = document.getElementById("subtitleCarousel");
+const mediaInput = document.getElementById("mediaFile");
+const srtInput = document.getElementById("srtFile");
 let animationFrameId = null;
 const titleManager = new TitleManager();
 
@@ -448,33 +580,110 @@ function currentPlayer() {
     return audioPlayer;
 }
 
+function startTick() {
+    if (animationFrameId !== null) return;
+
+    const tick = () => {
+        syncViewToTime(currentPlayer().currentTime);
+        animationFrameId = requestAnimationFrame(tick);
+    };
+    animationFrameId = requestAnimationFrame(tick);
+}
+
+function stopTick() {
+    if (animationFrameId !== null) {
+        cancelAnimationFrame(animationFrameId);
+        animationFrameId = null;
+    }
+}
+
+/**
+ * Push the subtitle carousel and title bar to the state for the given time.
+ * - normal ticks (seek = false): incremental carousel updates, title tracks
+ *   the active subtitle and clears when nothing matches
+ * - seek = true: forced immediate re-render so jumps are reflected while
+ *   paused, without waiting for playback to resume
+ */
+function syncViewToTime(time, { seek = false } = {}) {
+    if (!subtitleCarousel) {
+        titleManager.setCurrentSubtitle(null);
+        return;
+    }
+
+    if (seek) {
+        subtitleCarousel.renderAtTime(time);
+    } else {
+        subtitleCarousel.updateSubtitle(time);
+    }
+
+    const currentSubtitle = subtitleCarousel.subtitles.find(
+        (sub) => time >= sub.start && time <= sub.end,
+    );
+    titleManager.setCurrentSubtitle(currentSubtitle ?? null);
+}
+
+/**
+ * Tear down the media half of a session: stop both players, release their
+ * sources, cancel the subtitle tick and revoke the object URL so nothing
+ * from the previous media lingers.
+ */
+function teardownMediaSession() {
+    stopTick();
+
+    for (const player of [audioPlayer, videoPlayer]) {
+        player.pause();
+        player.removeAttribute("src");
+        // load() with no src makes the element release the previous resource
+        player.load();
+    }
+
+    if (mediaObjectUrl) {
+        URL.revokeObjectURL(mediaObjectUrl);
+        mediaObjectUrl = null;
+    }
+}
+
+function destroyCarousel() {
+    if (subtitleCarousel) {
+        subtitleCarousel.destroy();
+        subtitleCarousel = null;
+    }
+}
+
+function buildCarousel(time) {
+    destroyCarousel();
+    if (currentSubtitles.length > 0) {
+        subtitleCarousel = new SubtitleCarousel(
+            carouselContainer,
+            currentSubtitles,
+        );
+        subtitleCarousel.renderAtTime(time);
+    }
+}
+
 // New keyboard control functions
 function findNextSubtitleTime(currentTime, direction) {
-    let subtitles = subtitleCarousel.subtitles;
-    if (direction === "forward") {
-        const nextLine = JSON.parse(
-            subtitleCarousel.currentLines[3]?.firstChild?.getAttribute(
-                "data-subtitleData",
-            ) ?? "undefined",
-        );
-        if (nextLine) {
-            return nextLine.start;
-        }
+    const groups = subtitleCarousel.uniqueSubtitleGroups;
+    const currentGroupIndex =
+        subtitleCarousel.resolveGroupIndexAtTime(currentTime);
 
-        return subtitles.find((sub) => sub.start > currentTime)?.start;
-    } else {
-        const prevLine = JSON.parse(
-            subtitleCarousel.currentLines[1]?.firstChild?.getAttribute(
-                "data-subtitleData",
-            ) ?? "undefined",
-        );
-        if (prevLine) {
-            return prevLine.start;
+    if (currentGroupIndex === -1) {
+        // No subtitle is active at this time: jump to the nearest group
+        if (direction === "forward") {
+            return groups.find(
+                (group) => group.timeStampStart > currentTime,
+            )?.subtitles[0].start;
         }
-
-        return subtitles.reverse().find((sub) => sub.start < currentTime)
-            ?.start;
+        return [...groups].reverse().find(
+            (group) => group.timeStampStart < currentTime,
+        )?.subtitles[0].start;
     }
+
+    // Otherwise mirror the carousel window: the adjacent group above/below
+    const targetIndex = direction === "forward"
+        ? currentGroupIndex + 1
+        : currentGroupIndex - 1;
+    return groups[targetIndex]?.subtitles[0].start;
 }
 
 function handleKeyboardControls(e) {
@@ -482,24 +691,27 @@ function handleKeyboardControls(e) {
 
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault(); // Prevent default scrolling behavior
+        const player = currentPlayer();
 
         if (e.shiftKey) {
             // Jump to next/previous subtitle
             const direction = e.key === "ArrowRight" ? "forward" : "backward";
             const nextTime = findNextSubtitleTime(
-                currentPlayer().currentTime,
+                player.currentTime,
                 direction,
             );
             if (nextTime !== undefined) {
-                currentPlayer().currentTime = nextTime;
+                player.currentTime = nextTime;
+                // Reflect the jump immediately, even while paused
+                syncViewToTime(nextTime, { seek: true });
             }
         } else {
             // Jump 2.5 seconds
             const offset = e.key === "ArrowRight" ? 2.5 : -2.5;
-            currentPlayer().currentTime = Math.max(
-                0,
-                currentPlayer().currentTime + offset,
-            );
+            const nextTime = Math.max(0, player.currentTime + offset);
+            player.currentTime = nextTime;
+            // Reflect the jump immediately, even while paused
+            syncViewToTime(nextTime, { seek: true });
         }
     } else if (e.code === "Space") {
         e.preventDefault();
@@ -556,56 +768,113 @@ speedControl.addEventListener("click", (e) => {
     }
 });
 
+/**
+ * Wire one media element. Every handler ignores events from the other
+ * (non-current) player, so playback of the previously selected media can
+ * never drive the title bar or the subtitle tick of the current session.
+ */
+function bindPlayerEvents(player) {
+    player.addEventListener("play", () => {
+        if (currentPlayer() !== player) return;
+        titleManager.setPlayState(true);
+        startTick();
+    });
+
+    player.addEventListener("pause", () => {
+        if (currentPlayer() !== player) return;
+        titleManager.setPlayState(false);
+        stopTick();
+    });
+
+    player.addEventListener("seeked", () => {
+        if (currentPlayer() !== player) return;
+        // Seeks must update the view immediately, including while paused
+        syncViewToTime(player.currentTime, { seek: true });
+    });
+
+    player.addEventListener("timeupdate", () => {
+        if (currentPlayer() !== player) return;
+        syncViewToTime(player.currentTime);
+    });
+}
+
+bindPlayerEvents(videoPlayer);
+bindPlayerEvents(audioPlayer);
+
 // Modified file input handler for media
-document.getElementById("mediaFile").addEventListener("change", async (e) => {
+mediaInput.addEventListener("change", async (e) => {
     const file = e.target.files[0];
-    if (file) {
-        const url = URL.createObjectURL(file);
-        const isVideo = file.type.startsWith("video/");
+    if (!file) return;
 
-        // Show/hide appropriate player
-        if (isVideo) {
-            videoPlayer.classList.add("active");
-            audioPlayer.classList.remove("active");
-            container.classList.add("video-active");
-            container.classList.remove("audio-active");
-        } else {
-            audioPlayer.classList.add("active");
-            videoPlayer.classList.remove("active");
-            container.classList.add("audio-active");
-            container.classList.remove("video-active");
-        }
+    // End the previous session before building the new one:
+    // stop old media, cancel its animation frame, revoke its object URL,
+    // tear down carousel timers/observers/DOM and reset title state.
+    teardownMediaSession();
+    destroyCarousel();
+    titleManager.resetSession();
 
-        // Set the source
-        filesSelected.media = true;
-        filesSelected.audio = !isVideo;
-        filesSelected.video = isVideo;
-        if (isVideo) {
-            videoPlayer.src = url;
-        } else {
-            audioPlayer.src = url;
-        }
+    const sessionToken = ++activeSessionToken;
+    const isVideo = file.type.startsWith("video/");
 
-        await titleManager.setAudioTitle(file);
-        checkHideInputs();
+    // Show/hide appropriate player
+    if (isVideo) {
+        videoPlayer.classList.add("active");
+        audioPlayer.classList.remove("active");
+        container.classList.add("video-active");
+        container.classList.remove("audio-active");
+    } else {
+        audioPlayer.classList.add("active");
+        videoPlayer.classList.remove("active");
+        container.classList.add("audio-active");
+        container.classList.remove("video-active");
     }
+
+    // Set the source
+    filesSelected.media = true;
+    filesSelected.audio = !isVideo;
+    filesSelected.video = isVideo;
+
+    const url = URL.createObjectURL(file);
+    mediaObjectUrl = url;
+
+    if (isVideo) {
+        videoPlayer.src = url;
+    } else {
+        audioPlayer.src = url;
+    }
+
+    await titleManager.setAudioTitle(file, sessionToken);
+
+    // Rebuild the carousel from the currently loaded subtitle data (if any),
+    // positioned at the start of the new media
+    buildCarousel(0);
+
+    checkHideInputs();
 });
 
-document.getElementById("srtFile").addEventListener("change", (e) => {
+srtInput.addEventListener("change", (e) => {
     const file = e.target.files[0];
-    if (file) {
-        const reader = new FileReader();
-        reader.onload = (e) => {
-            const subtitles = SubtitleParser.parseSRT(e.target.result);
-            subtitleCarousel = new SubtitleCarousel(
-                document.getElementById("subtitleCarousel"),
-                subtitles,
-            );
-            filesSelected.srt = true;
-            checkHideInputs();
-        };
-        reader.readAsText(file);
-    }
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+        // End the previous subtitle session: cancel transition timers,
+        // disconnect ResizeObservers and clear leftover carousel lines
+        destroyCarousel();
+        titleManager.setCurrentSubtitle(null);
+
+        currentSubtitles = SubtitleParser.parseSRT(event.target.result);
+        filesSelected.srt = true;
+
+        // Rebuild around the media's current position (0 when no media yet)
+        const time = (audioPlayer.src || videoPlayer.src)
+            ? currentPlayer().currentTime
+            : 0;
+        buildCarousel(time);
+
+        checkHideInputs();
+    };
+    reader.readAsText(file);
 });
 
 function checkHideInputs() {
@@ -614,68 +883,9 @@ function checkHideInputs() {
     }
 }
 
-// Improved performance for subtitle updates using requestAnimationFrame
-function updateSubtitles() {
-    if (subtitleCarousel) {
-        const currentTime = currentPlayer().currentTime;
-        subtitleCarousel.updateSubtitle(currentTime);
-
-        // Update title with current subtitle
-        const currentSubtitle = subtitleCarousel.subtitles.find(
-            (sub) => currentTime >= sub.start && currentTime <= sub.end,
-        );
-        if (currentSubtitle) {
-            titleManager.setCurrentSubtitle(currentSubtitle);
-        }
-    }
-    animationFrameId = requestAnimationFrame(updateSubtitles);
-}
-
-videoPlayer.addEventListener("play", () => {
-    titleManager.setPlayState(true);
-    // Start updating subtitles when audio plays
-    animationFrameId = requestAnimationFrame(updateSubtitles);
-});
-
-videoPlayer.addEventListener("pause", () => {
-    titleManager.setPlayState(false);
-    // Stop updating subtitles when audio is paused
-    if (animationFrameId) {
-        cancelAnimationFrame(animationFrameId);
-        animationFrameId = null;
-    }
-});
-
-videoPlayer.addEventListener("timeupdate", () => {
-    if (subtitleCarousel) {
-        subtitleCarousel.updateSubtitle(videoPlayer.currentTime);
-    }
-});
-
-audioPlayer.addEventListener("play", () => {
-    titleManager.setPlayState(true);
-    // Start updating subtitles when audio plays
-    animationFrameId = requestAnimationFrame(updateSubtitles);
-});
-
-audioPlayer.addEventListener("pause", () => {
-    titleManager.setPlayState(false);
-    // Stop updating subtitles when audio is paused
-    if (animationFrameId) {
-        cancelAnimationFrame(animationFrameId);
-        animationFrameId = null;
-    }
-});
-
-audioPlayer.addEventListener("timeupdate", () => {
-    if (subtitleCarousel) {
-        subtitleCarousel.updateSubtitle(audioPlayer.currentTime);
-    }
-});
-
 // Clean up on page unload
 window.addEventListener("unload", () => {
-    if (animationFrameId) {
-        cancelAnimationFrame(animationFrameId);
-    }
+    stopTick();
+    destroyCarousel();
+    teardownMediaSession();
 });
