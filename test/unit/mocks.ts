@@ -18,6 +18,7 @@ export function createRuntimeMock(overrides?: Record<string, unknown>) {
   return {
     claimSound: vi.fn().mockResolvedValue(createMockHowl()),
     freeSound: vi.fn().mockReturnValue(null),
+    getSoundGeneration: vi.fn().mockReturnValue(0),
     isSoundEnabled: vi.fn().mockReturnValue(true),
     preloadSounds: vi.fn().mockResolvedValue([]),
     unlockAudioContext: vi.fn().mockResolvedValue(undefined),

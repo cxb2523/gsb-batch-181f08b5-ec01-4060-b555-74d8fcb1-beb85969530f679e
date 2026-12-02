@@ -49,12 +49,33 @@ export function getCDNUrl(): string {
 }
 
 /**
- * Cache of preloaded sound blobs to avoid HTML5 audio pool exhaustion
+ * Cache of preloaded sound blobs to avoid HTML5 audio pool exhaustion.
+ * Each entry remembers the registration generation it was downloaded for, so a download that was
+ * still in flight when a pack was updated can never be stored as if it belonged to the new pack.
  */
-const soundBlobCache: Record<string, Promise<Blob>> = {};
+interface BlobCacheEntry {
+  generation: number;
+  promise: Promise<Blob>;
+}
+
+const soundBlobCache: Record<string, BlobCacheEntry> = {};
+
+/**
+ * Monotonic generation per sound name. It is bumped whenever a registered pack changes the URL of
+ * a sound, invalidating every cache entry (and any download) created for the previous generation.
+ */
+const soundGenerations: Record<string, number> = {};
+
+/**
+ * Outstanding claims per cache key, recorded in claim order together with the generation of the
+ * player that was claimed. When a pack update invalidates a player, its remaining claims stay in
+ * this log; releasing them later is a no-op, so the releases can never fall through to (and free)
+ * the player that replaced it.
+ */
+const claimGenerations: Record<string, number[]> = {};
 
 // TODO: turn "subscriptions" into a list of ids for better lock tracking
-export type HowlEntry = { instance: Howl; subscriptions: number };
+export type HowlEntry = { instance: Howl; subscriptions: number; generation: number; objectUrl: string };
 
 /**
  * Cache of created Howl instances (only created when actually played)
@@ -73,29 +94,90 @@ export interface PlayerOptions {
 const cacheKey = (name: SoundName, { loop = false }: PlayerOptions = {}) => (loop ? `${name}\u0000loop` : name);
 
 /**
+ * Current registration generation of a sound. Changes when its pack URL changes.
+ */
+function getGeneration(name: SoundName): number {
+  return soundGenerations[name] ?? 0;
+}
+
+/**
+ * Registration generation of a sound. Players obtained before a pack update are stale and must be
+ * claimed again; hooks use this to notice that their player was invalidated.
+ * @internal
+ */
+export function getSoundGeneration(name: SoundName): number {
+  return getGeneration(name);
+}
+
+/**
+ * Fetch (or reuse) the blob for a sound. The promise only resolves while the sound's registration
+ * generation is still the one that started the download; if the pack changes mid-download the
+ * promise rejects (and nothing is cached), so callers never receive stale audio.
+ */
+function getSoundBlob(name: SoundName, generation: number): Promise<Blob> {
+  const cached = soundBlobCache[name];
+  if (cached && cached.generation === generation) return cached.promise;
+
+  const promise = fetchSoundBlob(name).then(
+    (blob) => {
+      if (getGeneration(name) !== generation) {
+        if (soundBlobCache[name]?.promise === promise) delete soundBlobCache[name];
+        throw new Error(`Sound "${name}" was updated while it was loading`);
+      }
+      return blob;
+    },
+    (error) => {
+      // A failed download must not poison the cache; the next play retries.
+      if (soundBlobCache[name]?.promise === promise) delete soundBlobCache[name];
+      throw error;
+    }
+  );
+
+  soundBlobCache[name] = { generation, promise };
+  return promise;
+}
+
+/**
  * Make a sound loader function that first tries local files then falls back to CDN
  */
 export function makeRemoteSound(name: SoundName, options?: PlayerOptions): () => Promise<HowlEntry> {
-  return async () => {
-    // First fetch the blob data if not already in cache
-    if (!soundBlobCache[name]) {
-      soundBlobCache[name] = fetchSoundBlob(name);
-    }
-
-    // Create or return the Howl instance
-    return createOrGetHowlInstance(name, options);
-  };
+  return async () => createOrGetHowlInstance(name, options);
 }
 
 export async function claimSound(name: SoundName, options?: PlayerOptions): Promise<Howl> {
   const entry = await makeRemoteSound(name, options)();
   entry.subscriptions += 1;
 
+  // Remember which generation this claim belongs to, so freeSound can tell a claim on the current
+  // player from one on a player that a pack update has since replaced.
+  const key = cacheKey(name, options);
+  (claimGenerations[key] ??= []).push(entry.generation);
+
   return entry.instance;
 }
 
 export function freeSound(name: SoundName, options?: PlayerOptions) {
   const key = cacheKey(name, options);
+
+  // Claims are recorded in claim order with the generation of the player they were made on.
+  // A claim whose player was replaced by a pack update is orphaned: releasing it is a no-op and
+  // must not fall through to free the replacement player.
+  const claims = claimGenerations[key];
+  if (claims && claims.length > 0) {
+    const generation = claims.shift() as number;
+    if (claims.length === 0) delete claimGenerations[key];
+
+    const entry = howlInstanceCache[key];
+    if (entry && entry.generation === generation) {
+      if (entry.subscriptions > 0) {
+        entry.subscriptions -= 1;
+        cleanupUnusedSound(key);
+      }
+    }
+    return null;
+  }
+
+  // No tracked claim (e.g. a caller freeing a sound it never claimed); keep the old behaviour.
   const entry = howlInstanceCache[key];
   if (entry && entry.subscriptions > 0) entry.subscriptions -= 1;
 
@@ -151,9 +233,33 @@ export async function fetchSoundBlob(name: SoundName): Promise<Blob> {
  */
 export function registerSounds(pack: SoundPack, options?: RegisterSoundsOptions): void {
   for (const name of addPack(pack, options)) {
-    // Drop stale data for sounds whose URL changed
+    // A sound whose URL changed gets a new generation. Everything cached under the old URL (blob,
+    // downloaded data, players) is now stale.
+    soundGenerations[name] = getGeneration(name) + 1;
     delete soundBlobCache[name];
-    cleanupUnusedSound(name);
+    invalidatePlayers(name);
+  }
+}
+
+/**
+ * Stop and release every player (normal and looped) cached for a sound. This is what makes audio
+ * that is already playing switch to silence rather than keep playing the old blob, and lets the
+ * object URL be revoked exactly once.
+ */
+function invalidatePlayers(name: SoundName): void {
+  for (const loop of [false, true]) {
+    const key = cacheKey(name, { loop });
+    const entry = howlInstanceCache[key];
+    if (!entry) continue;
+
+    delete howlInstanceCache[key];
+
+    // Outstanding claims for this player stay in the claim log; freeing them later won't match the
+    // replacement's generation and is therefore ignored.
+    const { instance, objectUrl } = entry;
+    instance.stop();
+    URL.revokeObjectURL(objectUrl);
+    instance.unload();
   }
 }
 
@@ -171,26 +277,25 @@ export function resolveSoundUrl(name: SoundName): string {
 async function createOrGetHowlInstance(name: SoundName, options?: PlayerOptions): Promise<HowlEntry> {
   const key = cacheKey(name, options);
   // Return existing instance if available
-  if (howlInstanceCache[key]) {
-    return howlInstanceCache[key];
-  }
+  const existing = howlInstanceCache[key];
+  if (existing) return existing;
 
-  // Fetch the blob if not already in progress
-  if (!soundBlobCache[name]) {
-    soundBlobCache[name] = fetchSoundBlob(name);
-  }
+  // The generation observed before the download. If the pack changes while we wait, this request
+  // fails instead of caching a player for the old URL.
+  const generation = getGeneration(name);
+  const blob = await getSoundBlob(name, generation);
 
-  // Wait for the blob to be fetched
-  const blob = await soundBlobCache[name];
+  // Return the player if another call created it while the blob was loading
+  const created = howlInstanceCache[key];
+  if (created) return created;
+
+  // Another registration may have replaced the sound (and its generation) while we waited.
+  if (getGeneration(name) !== generation) {
+    throw new Error(`Sound "${name}" was updated while it was loading`);
+  }
 
   // Create object URL from blob
   const objectUrl = URL.createObjectURL(blob);
-
-  // Another call may have created it while the blob was loading
-  if (howlInstanceCache[key]) {
-    URL.revokeObjectURL(objectUrl);
-    return howlInstanceCache[key];
-  }
 
   // Create new Howl instance
   const howl = new Howl({
@@ -199,14 +304,11 @@ async function createOrGetHowlInstance(name: SoundName, options?: PlayerOptions)
     // <audio> streams and keeps memory low; Web Audio (for loops) decodes the whole sound, so it can
     // repeat it without a gap
     html5: !options?.loop,
-    onload: () => {
-      // Store object URL reference to revoke later
-      (howl as any)._objectUrl = objectUrl;
-    },
   });
 
-  // Store in cache
-  howlInstanceCache[key] = { instance: howl, subscriptions: 0 };
+  // Store in cache. The object URL is tracked on the entry (not via Howler's `onload`) so it can be
+  // revoked even if the player never loads.
+  howlInstanceCache[key] = { instance: howl, subscriptions: 0, generation, objectUrl };
 
   return howlInstanceCache[key];
 }
@@ -217,11 +319,9 @@ async function createOrGetHowlInstance(name: SoundName, options?: PlayerOptions)
 export function preloadSounds(names: SoundName[]): Promise<void[]> {
   return Promise.all(
     names.map(async (name) => {
-      if (!soundBlobCache[name]) {
-        soundBlobCache[name] = fetchSoundBlob(name);
-      }
-      // Just ensure the blob is fetched but don't create Howl instance yet
-      await soundBlobCache[name];
+      // Just ensure the blob is fetched but don't create a Howl instance yet
+      const generation = getGeneration(name);
+      await getSoundBlob(name, generation);
     })
   );
 }
@@ -233,6 +333,7 @@ export async function playSound(name: SoundName, options?: SoundOptions): Promis
   if (!isSoundEnabled()) return;
 
   const player = options?.loop ? { loop: true } : undefined;
+  const generation = getGeneration(name);
   const sound = await claimSound(name, player);
   let freed = false;
 
@@ -244,11 +345,16 @@ export async function playSound(name: SoundName, options?: SoundOptions): Promis
 
   sound.on("end", () => {
     if (freed || options?.loop) return;
-    freeSound(name, player);
     freed = true;
+    // Freeing a claim on a player that a pack update has since replaced is a no-op, so this is safe
+    // even for an outdated player.
+    freeSound(name, player);
   });
 
   sound.play();
+  // A pack update may have replaced this player while it was being claimed. In that case the
+  // player was stopped/unloaded by the update, so nothing stale is playing; release our claim.
+  if (getGeneration(name) !== generation) freeSound(name, player);
 }
 
 /**
@@ -334,9 +440,8 @@ export function cleanupUnusedSound(name: string): void {
   const entry = howlInstanceCache[name];
   if (!entry || entry.instance.playing() || entry.subscriptions > 0) return;
 
-  const { instance } = entry;
-  if ((instance as any)._objectUrl) URL.revokeObjectURL((instance as any)._objectUrl);
-  instance.unload();
+  URL.revokeObjectURL(entry.objectUrl);
+  entry.instance.unload();
   delete howlInstanceCache[name];
 }
 
@@ -423,6 +528,8 @@ export function __resetForTesting(): void {
   audioUnlockInitialized = false;
   for (const key of Object.keys(soundBlobCache)) delete soundBlobCache[key];
   for (const key of Object.keys(howlInstanceCache)) delete howlInstanceCache[key];
+  for (const key of Object.keys(soundGenerations)) delete soundGenerations[key];
+  for (const key of Object.keys(claimGenerations)) delete claimGenerations[key];
   __resetPacksForTesting();
 }
 

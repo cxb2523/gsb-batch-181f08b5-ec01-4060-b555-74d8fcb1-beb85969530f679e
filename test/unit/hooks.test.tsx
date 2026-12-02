@@ -8,7 +8,7 @@ vi.mock('../../src/runtime', async () => {
 });
 
 import { useSound, useSoundEnabled, useSoundOnChange } from '../../src/hooks';
-import { claimSound, freeSound, isSoundEnabled } from '../../src/runtime';
+import { claimSound, freeSound, getSoundGeneration, isSoundEnabled } from '../../src/runtime';
 
 let mockHowl: ReturnType<typeof createMockHowl>;
 
@@ -144,6 +144,30 @@ describe('useSound', () => {
 
     expect(mockHowl.stop).toHaveBeenCalled();
     expect(freeSound).toHaveBeenCalled();
+  });
+
+  it('claims a fresh player after a pack update', async () => {
+    let generation = 0;
+    vi.mocked(getSoundGeneration).mockImplementation(() => generation);
+    let currentHowl = mockHowl;
+    vi.mocked(claimSound).mockImplementation(async () => currentHowl);
+
+    const { result } = await renderUseSound();
+    await triggerPlay(result);
+    expect(currentHowl.play).toHaveBeenCalled();
+
+    // A pack update bumps the generation and replaces the cached player.
+    generation = 1;
+    currentHowl = createMockHowl();
+    const oldPlayer = mockHowl;
+    vi.mocked(claimSound).mockClear();
+
+    await triggerPlay(result);
+
+    // The stale player must not be reused; a new claim is made and the new player plays.
+    expect(claimSound).toHaveBeenCalledWith('ui/toggle_on');
+    expect(currentHowl.play).toHaveBeenCalled();
+    expect(oldPlayer.play).toHaveBeenCalledTimes(1);
   });
 });
 

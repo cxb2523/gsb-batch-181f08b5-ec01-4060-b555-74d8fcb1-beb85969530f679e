@@ -1,6 +1,6 @@
 import { Howl } from "howler";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
-import { checkAudioPermission, claimSound, freeSound, isSoundEnabled, preloadSounds, SoundName, unlockAudioContext } from "./runtime";
+import { checkAudioPermission, claimSound, freeSound, getSoundGeneration, isSoundEnabled, preloadSounds, SoundName, unlockAudioContext } from "./runtime";
 import { SoundHookReturn, SoundOptions } from "./types";
 
 interface SoundContextType {
@@ -28,7 +28,17 @@ export function useSound(soundName: SoundName, defaultOptions: SoundOptions = {}
   const [isPlaying, setIsPlaying] = useState(false);
   // One player for normal plays, one for looped plays (see PlayerOptions in runtime)
   const playersRef = useRef<Record<PlayerKind, Howl | null>>({ once: null, loop: null });
+  // Which registration generation each player was claimed for. `registerSounds` releases cached
+  // players when a pack URL changes, so a player from an older generation must not be reused.
+  const generationsRef = useRef<Record<PlayerKind, number | null>>({ once: null, loop: null });
   const activeSoundsRef = useRef<Array<{ id: number; loop: boolean; howl: Howl; resolver?: () => void }>>([]);
+
+  /** The cached player for `kind`, unless a pack update has invalidated it */
+  function currentPlayer(kind: PlayerKind): Howl | null {
+    const howl = playersRef.current[kind];
+    if (!howl || generationsRef.current[kind] !== getSoundGeneration(soundName)) return null;
+    return howl;
+  }
 
   // Get sound enabled state from context if available, fall back to global state
   let enabled = isSoundEnabled();
@@ -39,11 +49,27 @@ export function useSound(soundName: SoundName, defaultOptions: SoundOptions = {}
 
   // Lazy loading approach - only load the sound when needed
   const ensureLoaded = useCallback(async (kind: PlayerKind): Promise<Howl> => {
-    const existing = playersRef.current[kind];
+    const existing = currentPlayer(kind);
     if (existing) return existing;
 
+    // Drop a player whose pack was updated: release our claim on it first (the runtime swallows
+    // releases of invalidated players) so the replacement starts with a clean subscription count.
+    if (playersRef.current[kind]) {
+      playersRef.current[kind] = null;
+      generationsRef.current[kind] = null;
+      release(soundName, kind);
+    }
+
+    const generation = getSoundGeneration(soundName);
     try {
       const howl = await (kind === "loop" ? claimSound(soundName, { loop: true }) : claimSound(soundName));
+
+      // The pack may have changed while the player was being claimed; the runtime should have
+      // rejected, but never keep a stale player if it did not.
+      if (getSoundGeneration(soundName) !== generation) {
+        release(soundName, kind);
+        throw new Error(`Sound "${soundName}" was updated while it was loading`);
+      }
 
       // Set up event listeners
       howl.on("end", (id) => {
@@ -63,6 +89,7 @@ export function useSound(soundName: SoundName, defaultOptions: SoundOptions = {}
       });
 
       playersRef.current[kind] = howl;
+      generationsRef.current[kind] = generation;
       setIsLoaded(true);
       return howl;
     } catch (error) {
@@ -82,6 +109,12 @@ export function useSound(soundName: SoundName, defaultOptions: SoundOptions = {}
         const loop = options.loop !== undefined ? options.loop : false;
         // Ensure the sound is loaded
         const howl = await ensureLoaded(loop ? "loop" : "once");
+        // A pack update may have landed while we were claiming the player; if so, release the
+        // now-stale claim and don't play outdated audio.
+        if (generationsRef.current[loop ? "loop" : "once"] !== getSoundGeneration(soundName)) {
+          release(soundName, loop ? "loop" : "once");
+          return;
+        }
 
         if (options.volume !== undefined) howl.volume(options.volume);
         if (options.rate !== undefined) howl.rate(options.rate);
@@ -120,7 +153,9 @@ export function useSound(soundName: SoundName, defaultOptions: SoundOptions = {}
       const howl = playersRef.current[kind];
       if (!howl) continue;
       howl.stop();
-      playersRef.current[kind] = release(soundName, kind);
+      playersRef.current[kind] = null;
+      generationsRef.current[kind] = null;
+      release(soundName, kind);
     }
   }, [soundName]);
 
@@ -150,7 +185,10 @@ export function useSound(soundName: SoundName, defaultOptions: SoundOptions = {}
 
   // Cleanup on unmount
   useEffect(() => {
-    preloadSounds([soundName]).then(() => setIsLoaded(true));
+    preloadSounds([soundName]).then(
+      () => setIsLoaded(true),
+      () => { /* a failed (or superseded) preload is retried when the sound is played */ }
+    );
 
     return () => {
       setIsLoaded(false);
