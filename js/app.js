@@ -536,6 +536,11 @@
   let reconnectTimer = null, stallTimer = null, stableTimer = null;
   let actx = null, analyser = null, eqNodes = [], freqData = null;
 
+  // A "preview" is the temporary session started by “▶ Test it” in the add/edit dialog.
+  // Exactly one can exist at a time. Its station is never recorded as a listen; ending it
+  // either restores the station that was tuned before, or leaves the player to the user's next action.
+  let preview = null;
+
   function ensureGraph(){
     if(actx) return true;
     try{
@@ -588,7 +593,7 @@
     if(a.hasAttribute('src')){ a.removeAttribute('src'); try{ a.load(); }catch(e){} }
   }
   function stopAll(){
-    clearTimeout(reconnectTimer); clearTimeout(stallTimer);
+    clearTimeout(reconnectTimer); clearTimeout(stallTimer); clearTimeout(stableTimer);
     destroyHls(); stopEl(plainEl); stopEl(fxEl);
   }
   function loadHlsLib(){
@@ -605,6 +610,57 @@
     return hlsLibPromise;
   }
   function isHls(st, url){ return Number(st.hls) === 1 || /\.m3u8($|\?)/i.test(url); }
+
+  // ---- preview (“▶ Test it”) session -------------------------------------
+  // Snapshot the player before a test so it can be restored exactly if the test is cancelled,
+  // superseded, saved, deleted or fails. The draft station itself is never written to history.
+  function beginPreview(draft){
+    // Re-testing replaces the session but keeps the original “before” snapshot, so cancelling
+    // after several checks still returns to the station that was tuned before the first one.
+    const base = preview
+      ? { prevStation: preview.prevStation, prevState: preview.prevState, prevStatus: preview.prevStatus,
+          prevQueue: preview.prevQueue, prevPausedAt: preview.prevPausedAt }
+      : { prevStation: currentStation, prevState: playState, prevStatus: statusMsg,
+          prevQueue: queue, prevPausedAt: pausedAt };
+    if(preview) endPreview({ restore: false });
+    preview = Object.assign({ draft }, base);
+    return preview;
+  }
+  // Stops the test stream, releases its HLS instance/timers and (optionally) puts the player
+  // back on the station that was tuned before. Bumping playToken means any in-flight connect,
+  // reconnect timer or pending promise for the test can no longer act on the player.
+  function endPreview(opts = {}){
+    if(!preview) return;
+    const p = preview;
+    preview = null;
+    playToken++;
+    stopAll();
+    if(!opts.restore) return;
+    const prev = p.prevStation;
+    queue = p.prevQueue || queue;
+    if(!prev){
+      currentStation = null;
+      setState('idle', p.prevStatus);
+      return;
+    }
+    currentStation = prev;
+    stationCache.set(prev.stationuuid, prev);
+    if(opts.forcePaused){
+      pausedAt = p.prevPausedAt || Date.now();
+      // Keep the prior paused/error explanation; a station that was live has nothing to explain.
+      const keepMsg = p.prevState === 'paused' || p.prevState === 'error';
+      setState('paused', keepMsg ? p.prevStatus : '');
+      return;
+    }
+    if(p.prevState === 'playing' || p.prevState === 'connecting'){
+      // Restore the previous station live. When it was already playing its listen is already
+      // recorded, so a restore is marked to avoid counting it twice; a station that was still
+      // connecting had not been recorded yet and should be recorded normally.
+      tune(prev, { restore: p.prevState === 'playing' });
+      return;
+    }
+    setState(p.prevState, p.prevStatus);
+  }
 
   // Resolves 'ok' | 'error' | 'timeout' | 'blocked' | 'stale'
   function tryElement(a, url, token, useHls){
@@ -649,14 +705,22 @@
 
   async function tune(st, opts = {}){
     if(!st) return false;
-    if(!opts.random && !opts.reconnect) randomRun++;
+    // A preview of a draft station is a temporary session: it must not be recorded as a listen,
+    // and any other tune (user picking a station) ends it without restoring the old one.
+    const previewTune = !!(opts.preview || (preview && preview.draft && preview.draft.stationuuid === st.stationuuid));
+    if(preview && !previewTune && !opts.restore){
+      // Any other station supersedes the test: stop its stream and timers without restoring.
+      endPreview({ restore: false });
+    }
+    const tuneOpts = previewTune ? Object.assign({}, opts, { preview: true }) : opts;
+    if(!tuneOpts.random && !tuneOpts.reconnect) randomRun++;
     const token = ++playToken;
     const fxPromise = graphReady(); // first, while we're still inside the click handler
     stopAll();
-    if(!opts.reconnect) reconnects = 0;
+    if(!tuneOpts.reconnect) reconnects = 0;
     currentStation = st;
     stationCache.set(st.stationuuid, st);
-    setState('connecting', opts.reconnect ? `Reconnecting… (${reconnects}/3)` : 'Tuning in…');
+    setState('connecting', tuneOpts.reconnect ? `Reconnecting… (${reconnects}/3)` : 'Tuning in…');
 
     const url = streamUrl(st);
     if(!url){ setState('error', 'This station has no stream address'); return false; }
@@ -676,7 +740,7 @@
     for(const at of attempts){
       const r = await tryElement(at.a, url, token, at.hls);
       if(r === 'stale' || token !== playToken) return false;
-      if(r === 'ok'){ audio = at.a; onConnected(st, opts); return true; }
+      if(r === 'ok'){ audio = at.a; onConnected(st, tuneOpts); return true; }
       if(r === 'blocked'){
         audio = at.a; stopAll();
         setState('paused', 'Press play to start listening');
@@ -686,7 +750,7 @@
       if(r === 'timeout' && at.a !== fxEl) break;
       if(r === 'error' && at.a === fxEl && !at.hls){ corsBlocked.add(host); store.set('corsBlocked', [...corsBlocked].slice(-300)); }
     }
-    if(opts.reconnect && reconnects < 3 && settings.reconnect){ scheduleReconnect(); return false; }
+    if(tuneOpts.reconnect && reconnects < 3 && settings.reconnect){ scheduleReconnect(); return false; }
     const hint = !navigator.onLine ? "You're offline" : (PAGE_SECURE && /^http:/i.test(st.url_resolved || st.url || '') ? 'Stream not available over HTTPS' : 'Stream unavailable — try another station');
     setState('error', hint);
     return false;
@@ -696,8 +760,8 @@
     setState('playing');
     clearTimeout(stableTimer);
     stableTimer = setTimeout(() => { reconnects = 0; }, 30000);
-    if(!opts.reconnect){ if(!isCustom(st)) registerClick(st.stationuuid); addRecent(st); }
-    else toast('Reconnected ✓');
+    if(opts.reconnect) toast('Reconnected ✓');
+    else if(!opts.preview && !opts.restore){ if(!isCustom(st)) registerClick(st.stationuuid); addRecent(st); }
   }
   function scheduleReconnect(){
     reconnects++;
@@ -735,6 +799,13 @@
 
   function pause(){
     randomRun++;
+    if(preview){
+      // The user took over the player: end the test session and roll back to the previous station.
+      // If that station was on air, honour the pause: restore it paused rather than resuming it.
+      const wasLive = preview.prevState === 'playing' || preview.prevState === 'connecting';
+      endPreview({ restore: true, forcePaused: wasLive });
+      return;
+    }
     if(playState === 'connecting'){ playToken++; stopAll(); setState(currentStation ? 'paused' : 'idle'); return; }
     audio.pause(); pausedAt = Date.now(); setState('paused');
   }
@@ -761,6 +832,12 @@
   }
   function stop(){
     randomRun++; playToken++; stopAll();
+    if(preview){
+      // Explicit stop also discards an unsaved test draft, so the browser player cannot show a
+      // station that is not in the library.
+      preview = null;
+      forgetPreviewDraft();
+    }
     currentStation = null; queue = [];
     setState('idle');
   }
@@ -787,6 +864,7 @@
     const run = ++randomRun;
     const btns = [el.ctaSurprise, el.btnSurprise2];
     btns.forEach(b => { b.disabled = true; });
+    if(preview){ preview = null; testedId && forgetPreviewDraft(); }   // random scan supersedes any test session
     graphReady(); // unlock audio while we're still inside the click
     playToken++; stopAll();
     currentStation = null;
@@ -1177,7 +1255,7 @@
   // ---------------------------------------------------------------- my stations (custom stream URLs)
   const customDlg = $('#customDlg');
   const cNote = $('#cNote');
-  let draftId = null, editingId = null;
+  let draftId = null, editingId = null, testedId = null;
   function newCustomId(){
     const rnd = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
     return 'custom-' + rnd;
@@ -1186,6 +1264,10 @@
   function openCustomEditor(st){
     editingId = st && st.stationuuid && isCustom(st) ? st.stationuuid : null;
     draftId = editingId || newCustomId();
+    // One editor at a time: a station we tested but never saved a change to must not keep its
+    // draft version once the dialog is reopened.
+    if(customDlg.open){ if(preview) endPreview({ restore: true }); discardUnsavedPreview(); }
+    else forgetPreviewDraft();
     $('#customTitle').textContent = editingId ? 'Edit station' : 'Add a station';
     $('#cSave').textContent = editingId ? 'Save changes' : 'Save station';
     $('#cUrl').value = (st && st.url) || '';
@@ -1194,9 +1276,39 @@
     $('#cTags').value = (st && st.tags) || '';
     setCNote('');
     closePops();
+    $('#cTest').disabled = false;
     if(!customDlg.open) customDlg.showModal();
     ($('#cUrl').value ? $('#cName') : $('#cUrl')).focus();
   }
+  // Forgets a draft station that was tested but never saved. An unsaved draft disappears from the
+  // station cache entirely; an edit of a saved station gets its saved data put back.
+  function forgetPreviewDraft(){
+    if(!testedId) return;
+    const id = testedId;
+    testedId = null;
+    const saved = myStations.find(s => s.stationuuid === id) || favorites.find(s => s.stationuuid === id) || recent.find(s => s.stationuuid === id);
+    if(saved){
+      stationCache.set(id, saved);
+      if(currentStation && currentStation.stationuuid === id){ currentStation = saved; lastArt = null; }
+    } else {
+      stationCache.delete(id);
+      if(lastArt === id) lastArt = null;
+    }
+  }
+  function discardUnsavedPreview(){
+    // endPreview() (called before this on every close/reopen path) already restores the player,
+    // so this only has to forget the temporary cache entry — never touch the tuned station.
+    forgetPreviewDraft();
+    renderPlayer();
+  }
+  // Leaving the dialog (✕, Esc, backdrop click) ends the test session and puts the player back.
+  // endPreview() clears `preview`, so a still-pending “Test it” handler sees the mismatch and
+  // stays silent instead of reporting a result for a session that no longer exists.
+  function closeCustomEditor(){
+    if(preview) endPreview({ restore: true });
+    discardUnsavedPreview();
+  }
+  customDlg.addEventListener('close', closeCustomEditor);
   // .pls / .m3u files are playlists that point at the real stream: read the first link out of them.
   async function resolvePlaylist(url){
     const ctrl = new AbortController();
@@ -1239,26 +1351,64 @@
   $('#cTest').addEventListener('click', async () => {
     const btn = $('#cTest');
     const d = await readDraft(); if(!d) return;
+    const session = beginPreview(d);   // newest test replaces any older one
+    testedId = null;
     btn.disabled = true;
     setCNote('Connecting…', true);
-    queue = [];
-    const ok = await tune(d);
+    // Leave `queue` alone: the test must not change the current queue.
+    const ok = await tune(d, { preview: true });
     btn.disabled = false;
+    // Cancelled, superseded or the dialog closed while connecting: report nothing.
+    if(preview !== session) return;
+    if(ok){
+      // A temporary station that is playing exists only in the cache until it is saved.
+      testedId = d.stationuuid;
+      setCNote('✓ It works! Save it to keep it.', true);
+      return;
+    }
+    if(playState === 'paused' && currentStation && currentStation.stationuuid === d.stationuuid){
+      // Autoplay was blocked: the draft is parked in the player, paused. Keep the test session so
+      // the user can press play on it, and clean it up when the dialog closes.
+      testedId = d.stationuuid;
+      setCNote('Press play in the player to start it.', true);
+      return;
+    }
+    // Failed or timed out: put the player back the way it was and report in the dialog.
+    endPreview({ restore: true });
     if(!customDlg.open) return;
-    if(ok) setCNote('✓ It works! Save it to keep it.', true);
-    else if(playState === 'paused') setCNote('Press play in the player to start it.', true);
-    else setCNote(PAGE_SECURE && /^http:/i.test(d.url)
+    setCNote(PAGE_SECURE && /^http:/i.test(d.url)
       ? "Couldn't play it. This is an http:// link, and secure sites can only play https:// streams."
       : "Couldn't play this link. Check that it's a direct audio stream and that it's online.");
   });
   $('#customForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const d = await readDraft(); if(!d) return;
+    // Saving promotes the station the user has been testing to the real current station.
+    // If that exact stream (same link) is still live, keep it playing and only drop the temporary
+    // flag; otherwise stop the test session and start the saved station the normal way.
+    const livePreview = !!(preview && currentStation && currentStation.stationuuid === d.stationuuid
+      && streamUrl(currentStation) === streamUrl(d)
+      && (playState === 'playing' || playState === 'connecting'));
+    const tested = testedId === d.stationuuid;
+    if(preview) { if(livePreview) preview = null; else endPreview({ restore: false }); }
+    testedId = null;
     const i = myStations.findIndex(s => s.stationuuid === d.stationuuid);
     if(i >= 0) myStations[i] = d; else myStations.unshift(d);
     store.set('custom', myStations);
     replaceEverywhere(d);
     customDlg.close();
+    if(livePreview){
+      // The tested stream is already on air: it is now the current station and is recorded.
+      queue = myStations.slice();
+      addRecent(d);
+      renderPlayer();
+    } else if(tested){
+      // Tested successfully but not playing right now: make the saved station current normally.
+      queue = myStations.slice();
+      tune(d);
+    }
+    // Otherwise (never tested, or an edit of an already-current station updated in place by
+    // replaceEverywhere) the station is just saved and the player is left alone, as before.
     toast(i >= 0 ? 'Station updated' : `📻 Added “${d.name}” to My stations`);
     clearFilters();
     showMine();
@@ -1266,6 +1416,10 @@
   function deleteCustom(st){
     if(!window.confirm(`Delete “${stationName(st)}” from My stations?`)) return false;
     const id = st.stationuuid;
+    // A test session for this draft must not survive its deletion.
+    if(preview && preview.draft.stationuuid === id) endPreview({ restore: true });
+    if(testedId === id) testedId = null;
+    const wasCurrent = currentStation && currentStation.stationuuid === id;
     myStations = myStations.filter(s => s.stationuuid !== id);
     favorites = favorites.filter(s => s.stationuuid !== id);
     recent = recent.filter(s => s.stationuuid !== id);
@@ -1273,6 +1427,13 @@
     const last = store.get('last', null);
     if(last && last.stationuuid === id) store.set('last', null);
     queue = queue.filter(s => s.stationuuid !== id);
+    // The deleted station can no longer be tuned: clear the player rather than leave a dead one.
+    if(wasCurrent){
+      playToken++; stopAll();
+      currentStation = null;
+      if(lastArt === id) lastArt = null;
+      setState('idle');
+    }
     el.statFavs.textContent = favorites.length;
     renderTabs(); refreshLibraryView(); renderPlayer();
     toast('Station deleted');
@@ -1469,6 +1630,7 @@
       try{ st = cacheStations(await apiGet(`/json/stations/byuuid/${uuid}`))[0]; }catch(e){}
     }
     if(!st){ toast('That shared station could not be found'); return; }
+    if(preview){ preview = null; testedId && forgetPreviewDraft(); }
     playToken++; stopAll();
     currentStation = st; queue = [];
     setState('paused', 'Shared with you — press play ▶');
