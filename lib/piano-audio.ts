@@ -23,6 +23,35 @@ type Voice = {
   startAt?: number;
   releaseAt?: number;
 };
+/** One convolution bus. A replacement environment gets a brand-new chain so
+ * the outgoing convolver can keep ringing out its own impulse response instead
+ * of having its buffer swapped underneath the still-decaying tail. */
+type ReverbChain = {
+  environment: number;
+  seconds: number;
+  convolver: ConvolverNode;
+  gain: GainNode;
+  timer: ReturnType<typeof setTimeout> | null;
+  disposed: boolean;
+  retiring: boolean;
+  /** Scheduled for a fast cut when the live-bus ceiling is exceeded. */
+  evicted: boolean;
+  /** Switch generation that ordered the cut, so it is never released in the
+   * same tick before its short fade has had any time to run. */
+  evictedIn: number;
+};
+const REVERB_SECONDS = [2.8, 1.1, 1.65];
+/** Crossfade between convolution buses. Long enough to hide the seam, short
+ * enough that a live score or held key is never audibly interrupted. */
+const REVERB_FADE = 0.35;
+/** At most this many outgoing buses may ring out at once. Beyond that the
+ * oldest tail is cut short, so pathological switching cannot grow the graph. */
+const MAX_RETIRING_REVERBS = 3;
+/** Total live convolution buses: one active room plus its fading predecessors. */
+const MAX_LIVE_REVERBS = MAX_RETIRING_REVERBS + 1;
+/** A single switch can evict a bus whose fade has not started yet, so one extra
+ * slot absorbs it for a tick; the hard cap keeps the graph strictly bounded. */
+const MAX_TOTAL_REVERBS = MAX_LIVE_REVERBS + 1;
 export class GrandAudio implements PianoAudio {
   context: AudioContext | null = null;
   status: AudioStatus = 'idle';
@@ -38,6 +67,9 @@ export class GrandAudio implements PianoAudio {
   private dry: GainNode | null = null;
   private wet: GainNode | null = null;
   private convolver: ConvolverNode | null = null;
+  private reverbChains: ReverbChain[] = [];
+  private appliedEnvironment: number | null = null;
+  private switchGeneration = 0;
   private input: GainNode | null = null;
   private volume = 0.65;
   private reverb = 0.28;
@@ -120,7 +152,6 @@ export class GrandAudio implements PianoAudio {
     this.master = c.createGain();
     this.dry = c.createGain();
     this.wet = c.createGain();
-    this.convolver = c.createConvolver();
     this.analyser = c.createAnalyser();
     this.analyser.fftSize = 512;
     const limiter = c.createDynamicsCompressor();
@@ -131,15 +162,16 @@ export class GrandAudio implements PianoAudio {
     limiter.release.value = 0.18;
     this.input.connect(this.dry);
     this.dry.connect(this.master);
-    this.input.connect(this.convolver);
-    this.convolver.connect(this.wet);
     this.wet.connect(this.master);
     this.master.connect(limiter);
     limiter.connect(this.analyser);
     this.analyser.connect(c.destination);
     this.setVolume(this.volume);
     this.setReverb(this.reverb);
-    this.setEnvironment(this.environment);
+    // Rebuild the room chain for whatever environment the user last chose,
+    // including one picked while audio was still locked or loading.
+    this.appliedEnvironment = null;
+    this.applyEnvironment(this.environment);
   }
   setVolume(value: number) {
     this.volume = Math.max(0, Math.min(1, value));
@@ -165,12 +197,101 @@ export class GrandAudio implements PianoAudio {
       );
     }
   }
+  /** Choose a room. This only re-routes the reverb bus: live voices keep their
+   * scheduled start/release times and are never cancelled or re-triggered.
+   * Before audio is unlocked the choice is remembered and applied by the next
+   * graph build, and an unknown index is ignored instead of throwing. */
   setEnvironment(index: number) {
+    if (!Number.isInteger(index) || index < 0 || index >= REVERB_SECONDS.length)
+      return;
     this.environment = index;
-    if (!this.context || !this.convolver) return;
-    const seconds = [2.8, 1.1, 1.65][index];
-    const len = Math.floor(this.context.sampleRate * seconds);
-    const ir = this.context.createBuffer(2, len, this.context.sampleRate);
+    if (this.disposed || !this.context) return;
+    this.applyEnvironment(index);
+  }
+  private activeChain() {
+    return (
+      this.reverbChains.find(
+        (chain) =>
+          !chain.disposed &&
+          !chain.retiring &&
+          chain.environment === this.appliedEnvironment,
+      ) ?? null
+    );
+  }
+  private applyEnvironment(index: number) {
+    const c = this.context;
+    if (!c || !this.input || !this.wet || this.disposed) return;
+    if (this.appliedEnvironment === index && this.activeChain()) return;
+    const previous = this.activeChain();
+    this.switchGeneration++;
+    const chain = this.createReverbChain(c, index);
+    this.input.connect(chain.convolver);
+    chain.convolver.connect(chain.gain);
+    chain.gain.connect(this.wet);
+    // Fade the incoming room in rather than jumping its reverberation level.
+    chain.gain.gain.setValueAtTime(0, c.currentTime);
+    chain.gain.gain.linearRampToValueAtTime(
+      1,
+      c.currentTime + Math.min(REVERB_FADE, chain.seconds),
+    );
+    this.reverbChains.push(chain);
+    this.convolver = chain.convolver;
+    this.appliedEnvironment = index;
+    if (previous) this.retireChain(previous);
+    this.enforceLiveLimit(chain);
+  }
+  /** Hard ceiling on buses, independent of how quickly the user switches.
+   * Audible tails are faded out first; if a burst is fast enough that even the
+   * fading buses pile up, the oldest bus whose fade was ordered in an earlier
+   * switch is released outright, so the node graph has a strict upper bound
+   * without ever cutting a tail in the same tick it was told to fade. */
+  private enforceLiveLimit(active: ReverbChain) {
+    const audible = this.reverbChains.filter(
+      (chain) => !chain.disposed && !chain.evicted,
+    );
+    let excess = audible.length - MAX_LIVE_REVERBS;
+    for (const chain of audible) {
+      if (excess <= 0) break;
+      if (chain === active) continue;
+      this.evictChain(chain);
+      excess--;
+    }
+    let total = this.reverbChains.filter((chain) => !chain.disposed).length;
+    for (const chain of this.reverbChains) {
+      if (total <= MAX_TOTAL_REVERBS) break;
+      if (
+        chain === active ||
+        chain.disposed ||
+        !chain.evicted ||
+        chain.evictedIn === this.switchGeneration
+      )
+        continue;
+      this.disposeChain(chain);
+      total--;
+    }
+  }
+  /** Cut a tail short with a fast fade. Used only to keep a burst of switches
+   * from growing the node graph; its nodes are released shortly afterwards. */
+  private evictChain(chain: ReverbChain) {
+    if (chain.disposed || chain.evicted) return;
+    chain.evicted = true;
+    chain.evictedIn = this.switchGeneration;
+    chain.retiring = true;
+    const c = this.context!;
+    try {
+      this.input?.disconnect(chain.convolver);
+    } catch {}
+    const gain = chain.gain.gain;
+    const now = c.currentTime;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(gain.value, now);
+    gain.linearRampToValueAtTime(0, now + 0.06);
+    this.scheduleDispose(chain, 0.09);
+  }
+  private createReverbChain(c: AudioContext, index: number): ReverbChain {
+    const seconds = REVERB_SECONDS[index];
+    const len = Math.floor(c.sampleRate * seconds);
+    const ir = c.createBuffer(2, len, c.sampleRate);
     let seed = 77;
     for (let ch = 0; ch < 2; ch++) {
       const data = ir.getChannelData(ch);
@@ -180,7 +301,74 @@ export class GrandAudio implements PianoAudio {
           ((seed / 4294967296) * 2 - 1) * Math.pow(1 - i / len, 3.4) * 0.3;
       }
     }
-    this.convolver.buffer = ir;
+    const convolver = c.createConvolver();
+    convolver.buffer = ir;
+    const gain = c.createGain();
+    return {
+      environment: index,
+      seconds,
+      convolver,
+      gain,
+      timer: null,
+      disposed: false,
+      retiring: false,
+      evicted: false,
+      evictedIn: 0,
+    };
+  }
+  /** Let the outgoing impulse response decay on its own instead of snapping
+   * the bus off, then release its nodes once the tail can no longer be heard. */
+  private retireChain(chain: ReverbChain) {
+    if (chain.disposed || chain.retiring) return;
+    chain.retiring = true;
+    const c = this.context!;
+    // Stop feeding the old room with new notes; only its existing tail remains.
+    try {
+      this.input?.disconnect(chain.convolver);
+    } catch {}
+    const now = c.currentTime;
+    const gain = chain.gain.gain;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(gain.value, now);
+    gain.linearRampToValueAtTime(0, now + chain.seconds);
+    this.enforceRetiringLimit();
+    this.scheduleDispose(chain, chain.seconds + 0.1);
+  }
+  /** Under a burst of switches, keep the count of ringing-out buses bounded so
+   * nodes and buffers cannot accumulate without limit. */
+  private enforceRetiringLimit() {
+    const retiring = this.reverbChains.filter(
+      (chain) => chain.retiring && !chain.disposed,
+    );
+    for (
+      let i = 0;
+      i < retiring.length - MAX_RETIRING_REVERBS;
+      i++
+    ) {
+      const chain = retiring[i];
+      this.evictChain(chain);
+    }
+  }
+  private scheduleDispose(chain: ReverbChain, seconds: number) {
+    if (chain.timer) clearTimeout(chain.timer);
+    chain.timer = setTimeout(() => this.disposeChain(chain), seconds * 1000);
+  }
+  private disposeChain(chain: ReverbChain) {
+    if (chain.disposed) return;
+    chain.disposed = true;
+    if (chain.timer) clearTimeout(chain.timer);
+    chain.timer = null;
+    try {
+      chain.gain.disconnect();
+    } catch {}
+    try {
+      chain.convolver.disconnect();
+    } catch {}
+    chain.convolver.buffer = null;
+    const index = this.reverbChains.indexOf(chain);
+    if (index >= 0) this.reverbChains.splice(index, 1);
+    if (this.convolver === chain.convolver)
+      this.convolver = this.activeChain()?.convolver ?? null;
   }
   attack(midi: number, velocity: number, soft: boolean) {
     for (const voice of this.voices.values())
@@ -329,16 +517,23 @@ export class GrandAudio implements PianoAudio {
     for (const v of this.voices.values()) if (!v.score) this.stopVoice(v, 0.025);
   }
   metrics() {
+    const now = this.context?.currentTime ?? 0;
+    const chains = this.reverbChains.filter((c) => !c.disposed);
     return {
       status: this.status,
       context: this.context?.state ?? 'none',
+      environment: this.environment,
+      appliedEnvironment: this.appliedEnvironment,
       samples: this.buffers.size,
       voices: [...this.voices.values()].filter(
         (v) =>
           !v.released &&
-          (v.startAt ?? 0) <= (this.context?.currentTime ?? 0) &&
-          (v.releaseAt ?? Infinity) > (this.context?.currentTime ?? 0),
+          (v.startAt ?? 0) <= now &&
+          (v.releaseAt ?? Infinity) > now,
       ).length,
+      reverbChains: chains.length,
+      reverbNodes: chains.length * 2,
+      latentVoices: this.voices.size,
       latency: this.context?.baseLatency ?? null,
     };
   }
@@ -346,6 +541,9 @@ export class GrandAudio implements PianoAudio {
     this.disposed = true;
     this.abort.abort();
     this.silence();
+    // disposeChain removes itself from the list, so drain from the front.
+    while (this.reverbChains.length) this.disposeChain(this.reverbChains[0]);
+    this.convolver = null;
     void this.context?.close();
     this.raw.clear();
     this.buffers.clear();

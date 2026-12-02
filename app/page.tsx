@@ -179,6 +179,9 @@ export default function Home() {
     setDemo(false);
   };
   const changeScene = (i: number) => {
+    // Keep the visible scene and the room acoustics on the same choice: an
+    // invalid index is ignored rather than leaving the UI out of sync.
+    if (!Number.isInteger(i) || i < 0 || i >= SCENES.length) return;
     config.current.scene = i;
     setScene(i);
     world.current?.setEnvironment(i);
@@ -239,6 +242,8 @@ export default function Home() {
     const sound = new GrandAudio();
     audio.current = sound;
     sound.onStatus = setStatus;
+    // Carry the selection made before the audio graph existed into the new one.
+    sound.setEnvironment(config.current.scene);
     const state = new PianoState({
       attack: (m, v, soft) => {
         sound.attack(m, v, soft);
