@@ -13,10 +13,12 @@ declare class Plot {
     point(points: any, opts: any): any;
     rectangle(center: any, side: any, rotation: any, opts: any, ...args: any[]): any;
     resize(): any;
+    replayLastRender(): any;
     sample(f: any, x0: any, x1: any, opts: any): any;
     sector(center: any, radius: any, startAngle: any, endAngle: any, opts: any, ...args: any[]): any;
     text(pos: any, text: any, opts: any): any;
     width(): any;
+    lastRender: any;
     static VERSION: string;
 }
 
@@ -57,6 +59,7 @@ declare namespace Plot {
         init(): void;
         objAt(): void;
         resize(): any;
+        resetHitTable(): any;
         width(): any;
         static handler(evt: any): void;
     }

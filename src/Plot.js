@@ -209,6 +209,16 @@ Renderer[PROTO] = {
     ,hitDict: null
     ,hitTarget: null
     ,handler: null
+    // Reset the hit table for a fresh render pass: drop every previously
+    // registered hit item, restart the color/id sequence and clear the
+    // currently hovered target so old elements can never be resolved again.
+    ,resetHitTable: function() {
+        var self = this;
+        self.nextColor = [0,0,0];
+        self.hitDict = {};
+        self.hitTarget = null;
+        return self;
+    }
     ,dispose: function() {
         var self = this;
         if (self.container && self.drawLayer)
@@ -415,9 +425,7 @@ Renderer.Html[PROTO] = extend(Object.create(Renderer[PROTO]), {
         var self = this;
         if (!self.drawLayer)
         {
-            self.nextColor = [0,0,0];
-            self.hitDict = {};
-            self.hitTarget = null;
+            self.resetHitTable();
             self.drawLayer = document.createElement('div');
             self.drawLayer.className = '--plot-html';
             self.drawLayer.style.position = 'absolute';
@@ -445,10 +453,8 @@ Renderer.Html[PROTO] = extend(Object.create(Renderer[PROTO]), {
     }
     ,clear: function() {
         var self = this;
-        self.drawLayer.innerHTML = ''; // empty
-        self.nextColor = [0,0,0];
-        self.hitDict = {};
-        self.hitTarget = null;
+        self.drawLayer.innerHTML = ''; // empty: removes every old hit element
+        self.resetHitTable(); // drop old hit entries before new ones are registered
         return self;
     }
     ,background: function(background) {
@@ -800,9 +806,7 @@ Renderer.Canvas[PROTO] = extend(Object.create(Renderer[PROTO]), {
         var self = this;
         if (!self.drawLayer)
         {
-            self.nextColor = [0,0,0];
-            self.hitDict = {};
-            self.hitTarget = null;
+            self.resetHitTable();
             self.hitCanvas = document.createElement('canvas');
             self.hitCanvas.style.position = 'absolute';
             self.hitCanvas.style.left = '0px';
@@ -850,25 +854,47 @@ Renderer.Canvas[PROTO] = extend(Object.create(Renderer[PROTO]), {
         return null;
     }
     ,resize: function() {
-        var self = this;
+        var self = this, w, h;
         if (self.drawLayer)
         {
-            self.hitCanvas.width = self.width();
-            self.hitCanvas.height = self.height();
-            self.drawLayer.width = self.width();
-            self.drawLayer.height = self.height();
+            // Re-read the current CSS layout size and rebuild BOTH bitmaps
+            // (visible layer + color hit layer) at exactly that size so the
+            // pixel->hit-table coordinate space matches the new viewport.
+            w = self.width();
+            h = self.height();
+            self.hitCanvas.width = w;
+            self.hitCanvas.height = h;
+            self.drawLayer.width = w;
+            self.drawLayer.height = h;
+            // Resizing a canvas resets its context state; make sure no stale
+            // transform/state can offset the next drawings or hit sampling.
+            self.drawLayer.getContext('2d').resetTransform();
+            self.hitCanvas.getContext('2d').resetTransform();
         }
         return self;
     }
     ,clear: function() {
-        var self = this, ctx = self.drawLayer.getContext("2d");
+        var self = this, ctx, w, h;
+        // Self-heal the surface size: if the CSS box changed (window/container
+        // resize) without an explicit resize(), rebuild both bitmaps now so the
+        // drawing coordinate space and the hit-pixel space match the layout.
+        w = self.width();
+        h = self.height();
+        if (self.drawLayer.width !== w || self.drawLayer.height !== h ||
+            self.hitCanvas.width !== w || self.hitCanvas.height !== h)
+        {
+            self.resize();
+        }
+        ctx = self.drawLayer.getContext("2d");
+        ctx.resetTransform();
         ctx.fillStyle = String(self.opts.background.color);
         ctx.fillRect(0, 0, self.drawLayer.width, self.drawLayer.height);
         ctx = self.hitCanvas.getContext("2d");
+        ctx.resetTransform();
         ctx.clearRect(0, 0, self.hitCanvas.width, self.hitCanvas.height);
-        self.nextColor = [0,0,0];
-        self.hitDict = {};
-        self.hitTarget = null;
+        // Clear the hit table only AFTER the hit bitmap is blanked; the next
+        // render pass registers fresh color->element entries from id 000001.
+        self.resetHitTable();
         return self;
     }
     ,background: function(background) {
@@ -1192,9 +1218,7 @@ Renderer.Svg[PROTO] = extend(Object.create(Renderer[PROTO]), {
         var self = this;
         if (!self.drawLayer)
         {
-            self.nextColor = [0,0,0];
-            self.hitDict = {};
-            self.hitTarget = null;
+            self.resetHitTable();
             self.drawLayer = document.createElementNS(self.NS, 'svg');
             self.drawLayer.setAttribute('class', '--plot-svg');
             self.drawLayer.style.position = 'absolute';
@@ -1222,19 +1246,30 @@ Renderer.Svg[PROTO] = extend(Object.create(Renderer[PROTO]), {
         return hitId && HAS.call(self.hitDict, hitId) ? self.hitDict[hitId] : null;
     }
     ,resize: function() {
-        var self = this;
+        var self = this, w, h;
         if (self.drawLayer)
         {
-            self.drawLayer.setAttribute('viewBox', '0 0 '+String(self.width())+' '+String(self.height()));
+            // Keep the SVG user-coordinate system aligned with the current CSS
+            // box (1 user unit == 1 CSS px). The Plot layer replays the last
+            // render afterwards so existing elements are recreated at the new
+            // coordinates instead of staying at the old size.
+            w = self.width();
+            h = self.height();
+            self.drawLayer.setAttribute('viewBox', '0 0 '+String(w)+' '+String(h));
         }
         return self;
     }
     ,clear: function() {
-        var self = this;
-        self.drawLayer.innerHTML = ''; // empty
-        self.nextColor = [0,0,0];
-        self.hitDict = {};
-        self.hitTarget = null;
+        var self = this, w, h, vb;
+        self.drawLayer.innerHTML = ''; // empty: removes every old SVG hit element
+        // Keep the viewBox aligned with the current CSS box even if a resize
+        // happened without an explicit renderer.resize() call.
+        w = self.width();
+        h = self.height();
+        vb = '0 0 '+String(w)+' '+String(h);
+        if (self.drawLayer.getAttribute('viewBox') !== vb)
+            self.drawLayer.setAttribute('viewBox', vb);
+        self.resetHitTable(); // drop old hit entries before new ones are registered
         return self;
     }
     ,background: function(background) {
@@ -1494,6 +1529,9 @@ Plot[PROTO] = {
 
     ,renderer: null
     ,opts: null
+    // Descriptor of the last chart()/graph() render, used to rebuild the
+    // picture and the hit table at the new size after a resize.
+    ,lastRender: null
 
     ,dispose: function() {
         var self = this;
@@ -1502,6 +1540,7 @@ Plot[PROTO] = {
         self.renderer = null;
         self.tooltip = null;
         self.opts = null;
+        self.lastRender = null;
         return self;
     }
 
@@ -1665,8 +1704,32 @@ Plot[PROTO] = {
     }
 
     ,resize: function() {
-        this.renderer.init().resize();
-        return this;
+        var self = this;
+        // 1) re-sync the renderer surface (Canvas bitmaps incl. the hit layer,
+        //    SVG viewBox, DOM layer size) to the current layout dimensions.
+        self.renderer.init().resize();
+        // 2) the hit coordinates are laid out in pixel space at render time
+        //    (including legend/padding offsets), so a surface resize alone
+        //    leaves the hit table pointing at the old geometry. Replay the
+        //    last render through the normal clear->draw path: old hit items
+        //    are discarded and every entry is re-registered against the new
+        //    size and the same legend/padding offsets.
+        self.replayLastRender();
+        return self;
+    }
+
+    // Re-run the most recent chart()/graph() call against the current surface.
+    // Called by resize(); also usable by tests/hosts that want to force a
+    // full hit-table rebuild without keeping the original arguments around.
+    ,replayLastRender: function() {
+        var self = this, rec = self.lastRender;
+        if (!rec) return self;
+        self.clear();
+        if ('chart' === rec.kind)
+            self.chart(rec.type, rec.data, rec.opts);
+        else if ('graph' === rec.kind)
+            self.graph(rec.f, rec.x0, rec.x1, rec.opts);
+        return self;
     }
 
     ,clear: function() {
@@ -1795,6 +1858,10 @@ Plot[PROTO] = {
         ;
 
         opts = extend(true, clone(self.opts), opts||{});
+
+        // Remember the render so resize() can rebuild drawing + hit table at
+        // the new surface size with identical data/options.
+        self.lastRender = {kind:'graph', f:f, x0:x0, x1:x1, opts:opts};
 
         scx = opts.axes && opts.axes.x && opts.axes.x.ticks && ('log' === opts.axes.x.ticks.scale) ? /*log*/lin : lin;
         scy = opts.axes && opts.axes.y && opts.axes.y.ticks && ('log' === opts.axes.y.ticks.scale) ? /*log*/lin : lin;
@@ -2013,6 +2080,12 @@ Plot[PROTO] = {
 
         opts.colors = opts.colors || palette(data.length);
         opts.labels = opts.labels || labels(data.length);
+
+        // Remember the render (normalized type + resolved options) so
+        // resize() can replay it: the legend/padding offsets are recomputed
+        // for the new size and every hit entry is re-registered.
+        self.lastRender = {kind:'chart', type:type, data:data, opts:opts};
+
         padl = stdMath.max(0, opts.padding ? opts.padding.left||0 : 0);
         padr = stdMath.max(0, opts.padding ? opts.padding.right||0 : 0);
         padt = stdMath.max(0, opts.padding ? opts.padding.top||0 : 0);

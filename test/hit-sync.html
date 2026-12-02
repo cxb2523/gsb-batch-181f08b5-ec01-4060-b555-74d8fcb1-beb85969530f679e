@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta http-equiv="content-type" content="text/html; charset=UTF-8">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plot.js Hit-Table Sync Test</title>
+<!--
+  Self-contained local verification page for the hit-table / visible-scene
+  synchronization fix in src/Plot.js.
+  - No external network resources: only ../src/Plot.js is loaded.
+  - Deterministic data; asserts hit-table resolution for Html/Canvas/Svg across
+    chart types, legend positions and data counts, repeated clear/redraw and
+    container resize (public Plot.resize() path).
+  - Results are exposed at window.HitSync and rendered into #report.
+-->
+<style type="text/css">
+    html, body { margin: 0; padding: 0; }
+    body {
+        font-family: Arial, Helvetica, sans-serif;
+        background: #15171c;
+        color: #d7dae0;
+        font-size: 14px;
+        padding: 14px;
+    }
+    h1 { font-size: 18px; margin: 0 0 6px; }
+    p.note { color: #9aa3b2; margin: 4px 0 12px; max-width: 1100px; }
+    .row { display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; }
+    .cell { width: 548px; }
+    .cell h3 { font-size: 13px; margin: 0 0 6px; color: #8fb4ff; font-weight: 600; }
+    /* outline (not border) so clientWidth/Height stay exactly the inline size */
+    .box {
+        position: relative;
+        width: 520px;
+        height: 520px;
+        outline: 2px solid #3f7bff;
+        outline-offset: -2px;
+        background: #ffffff;
+        overflow: hidden;
+    }
+    /* The library appends one tooltip per Plot to <body>; keep it out of
+       elementFromPoint / real hover hit-testing in this test page. */
+    .--plot-tooltip {
+        pointer-events: none !important;
+        box-sizing: border-box;
+        padding: 8px 10px;
+        margin: 0;
+        border: 1px dotted #333;
+        background: rgba(255,255,255,0.92);
+        color: #121212;
+        text-align: left;
+        font-size: 12px;
+        line-height: 1.3;
+        border-radius: 4px;
+        z-index: 9999;
+    }
+    .--plot-tooltip.--plot-hide-tooltip { display: none; }
+    .--plot-tooltip.--plot-show-tooltip { display: block; }
+    .toolbar { margin: 14px 0 8px; }
+    button {
+        font-size: 14px; padding: 8px 14px; margin-right: 8px;
+        background: #2b3345; color: #e6e9f0; border: 1px solid #46536e;
+        border-radius: 6px; cursor: pointer;
+    }
+    button:hover { background: #36405a; }
+    #summary { font-weight: 700; margin-left: 8px; }
+    #summary.ok { color: #7CFC00; }
+    #summary.bad { color: #ff6b6b; }
+    #report {
+        white-space: pre-wrap;
+        word-break: break-word;
+        font: 12px/1.5 Consolas, Menlo, monospace;
+        background: #0c0e13;
+        border: 1px solid #2a3142;
+        border-radius: 6px;
+        padding: 10px 12px;
+        max-height: 460px;
+        overflow: auto;
+        margin: 10px 0 0;
+    }
+    .pass { color: #7CFC00; }
+    .fail { color: #ff7676; font-weight: 700; }
+    .section { color: #8fb4ff; font-weight: 700; margin-top: 6px; }
+</style>
+<script src="../src/Plot.js"></script>
+</head>
+<body>
+<h1>Plot.js hit-table synchronization — local self-test</h1>
+<p class="note">
+    Verifies that the Html, Canvas and Svg hit tables stay in sync with the visible
+    scene: correct item after switching chart type / legend position / data count,
+    no stale hits after repeated clear+redraw, and correct coordinates after resize
+    (Plot.resize() rebuilds size + hit coordinates via the last render).
+    Deterministic data, no external resources.
+</p>
+
+<div class="row">
+    <div class="cell"><h3>Html renderer</h3><div id="box-html" class="box"></div></div>
+    <div class="cell"><h3>Canvas renderer</h3><div id="box-canvas" class="box"></div></div>
+    <div class="cell"><h3>Svg renderer</h3><div id="box-svg" class="box"></div></div>
+</div>
+
+<div class="toolbar">
+    <button id="btn-rerun" type="button">Re-run suite</button>
+    <button id="btn-resize" type="button">Resize boxes (380×440) / restore (520×520)</button>
+    <span id="summary">running…</span>
+</div>
+<pre id="report"></pre>
+
+<script>
+//<![CDATA[
+(function () {
+"use strict";
+
+var results = [];
+function check(name, cond, detail) {
+    var rec = { name: name, ok: !!cond, detail: detail == null ? "" : String(detail) };
+    results.push(rec);
+    return rec;
+}
+function section(name) { results.push({ section: true, name: name, ok: true, detail: "" }); }
+
+function withinBounds(p, w, h, margin) {
+    margin = margin == null ? 3 : margin;
+    return p.x >= margin && p.x <= w - margin && p.y >= margin && p.y <= h - margin;
+}
+
+var BOX_W = 520, BOX_H = 520;
+var SMALL_W = 380, SMALL_H = 440;
+
+function baseOptions() {
+    return {
+        background: { color: "#ffffff" },
+        line: { size: 3, color: "#ff0000" },
+        text: { size: 14 },
+        axes: {
+            x: { color: "#000000", ticks: { color: "rgba(0,0,0,0.25)", step: 10, text: { size: 14 } } },
+            y: { color: "#000000", ticks: { color: "rgba(0,0,0,0.25)", step: 10, text: { size: 14 } } }
+        }
+    };
+}
+
+var plots = {
+    html:   Plot(Plot.Renderer.Html(document.getElementById("box-html")),   baseOptions()),
+    canvas: Plot(Plot.Renderer.Canvas(document.getElementById("box-canvas")), baseOptions()),
+    svg:    Plot(Plot.Renderer.Svg(document.getElementById("box-svg")),        baseOptions())
+};
+var R = {
+    html: plots.html.renderer,
+    canvas: plots.canvas.renderer,
+    svg: plots.svg.renderer
+};
+var NAMES = { html: "Html", canvas: "Canvas", svg: "Svg" };
+
+function genData(n, seed) {
+    seed = seed || 1;
+    var values = [], labels = [], colors = Plot.Util.palette(n), i, v;
+    // Well-conditioned deterministic data: mostly positive with occasional
+    // negatives (exercises the zero-baseline offset) without the upstream
+    // all-negative layout edge that can push bars outside the layer.
+    for (i = 0; i < n; ++i) {
+        v = Math.round(45 + 55 * Math.sin((i + 1) * 1.31 + seed * 0.7));
+        if (!isFinite(v) || 0 === v) v = 12;
+        values.push(v);
+        labels.push("Entry: " + (i + 1));
+    }
+    return { values: values, labels: labels, colors: colors };
+}
+
+function chartOpts(legend) {
+    return { colors: null, labels: null, legend: { position: legend || "none" } };
+}
+
+function renderAll(type, data, legend) {
+    var opts = { colors: data.colors, labels: data.labels, legend: { position: legend } };
+    plots.html.clear().chart(type, data.values, opts);
+    plots.canvas.clear().chart(type, data.values, opts);
+    plots.svg.clear().chart(type, data.values, opts);
+}
+
+// ---- geometry oracles -----------------------------------------------------
+
+function localCenter(el, renderer) {
+    var lr = renderer.drawLayer.getBoundingClientRect();
+    var r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2 - lr.left, y: r.top + r.height / 2 - lr.top };
+}
+
+function isSwatch(el) {
+    var w = parseFloat(el.getAttribute && el.getAttribute("width") != null ? el.getAttribute("width") : el.style.width) || 0;
+    var h = parseFloat(el.getAttribute && el.getAttribute("height") != null ? el.getAttribute("height") : el.style.height) || 0;
+    // HTML uses style.width ("10px"); SVG uses width attribute ("10").
+    var sw = (parseFloat(el.style.width) || 0);
+    var sh = (parseFloat(el.style.height) || 0);
+    return (Math.abs(w - 10) < 0.7 && Math.abs(h - 10) < 0.7) ||
+           (Math.abs(sw - 10) < 0.7 && Math.abs(sh - 10) < 0.7);
+}
+
+// Ordered data-item probe points in the shared local coordinate space, derived
+// from the visible HTML renderer DOM (same layout inputs/sizes for all three).
+function barOraclePoints() {
+    var root = R.html.drawLayer, out = [], els = root.querySelectorAll(".--plot-rectangle"), i, el;
+    for (i = 0; i < els.length; ++i) {
+        el = els[i];
+        if (isSwatch(el)) continue; // legend color squares
+        out.push(localCenter(el, R.html));
+    }
+    return out;
+}
+function pointOraclePoints() {
+    var els = R.html.drawLayer.querySelectorAll(".--plot-point"), out = [], i;
+    for (i = 0; i < els.length; ++i) out.push(localCenter(els[i], R.html));
+    return out;
+}
+function pieOraclePoints(data, legend) {
+    // Mirror chart()'s pie layout math (deterministic data + known options).
+    var lr = R.html.drawLayer.getBoundingClientRect();
+    var vw = lr.width, vh = lr.height;
+    var lsize = 10, st = 1.2 * lsize;
+    var padl = 10, padr = 10, padt = 10, padb = 10;
+    // chart() adds labelsTxt[0].height (0 for one-line labels) + st + 20
+    // to the top/bottom padding after drawing a horizontal legend.
+    if ("top" === legend) padt += st + 20;
+    if ("bottom" === legend) padb += st + 20;
+    var total = 0, i;
+    for (i = 0; i < data.values.length; ++i) total += Math.abs(data.values[i]);
+    var bar = 0.4 * Math.min(vw - padl - padr, vh - padt - padb);
+    var cx = vw / 2, cy = vh / 2, ts = 0, out = [];
+    for (i = 0; i < data.values.length; ++i) {
+        var sv = Math.abs(data.values[i]);
+        var mid = (360 * (ts + sv / 2) / total - 90) * Math.PI / 180;
+        var rr = 0.6 * bar;
+        out.push({ x: cx + rr * Math.cos(mid), y: cy + rr * Math.sin(mid), idx: i });
+        ts += sv;
+    }
+    return out;
+}
+
+// Resolve a hit through a renderer exactly like the event handler does.
+function hitAt(rendererName, localX, localY, targetEl) {
+    var r = R[rendererName];
+    var pos = { localX: localX, localY: localY };
+    var evt = { target: targetEl || r.drawLayer, type: "mousemove" };
+    return r.objAt(evt, pos);
+}
+
+function labeledCount(rendererName) {
+    var dict = R[rendererName].hitDict, n = 0, k, rec;
+    for (k in dict) {
+        if (Object.prototype.hasOwnProperty.call(dict, k)) {
+            rec = dict[k];
+            if (rec && rec.extra && rec.extra.label) ++n;
+        }
+    }
+    return n;
+}
+
+// ---- assertions ------------------------------------------------------------
+
+function assertChartItems(type, legend, n, data) {
+    var tag = type + "/" + legend + "/n=" + n;
+    renderAll(type, data, legend);
+
+    // Every renderer must register exactly n labeled data records (no leftovers
+    // from previous renders once clear() reset the table).
+    ["html", "canvas", "svg"].forEach(function (rn) {
+        check("[" + tag + "] " + NAMES[rn] + " labeled hit count == " + n,
+              labeledCount(rn) === n, "got " + labeledCount(rn));
+    });
+
+    if ("pie" === type || "doughnut" === type) {
+        var pts = pieOraclePoints(data, legend);
+        pts.forEach(function (p) {
+            var expected = data.labels[p.idx];
+            var ch = hitAt("canvas", p.x, p.y);
+            check("[" + tag + "] Canvas slice#" + p.idx + " -> " + expected,
+                  !!(ch && ch.extra && ch.extra.label === expected),
+                  ch && ch.extra ? ch.extra.label : "null");
+            // Svg: resolve the corresponding visible sector element's hitId.
+            var secs = R.svg.drawLayer.querySelectorAll(".--plot-sector");
+            var sel = secs[p.idx];
+            var rs = sel ? hitAt("svg", p.x, p.y, sel) : null;
+            check("[" + tag + "] Svg slice#" + p.idx + " -> " + expected,
+                  !!(rs && rs.extra && rs.extra.label === expected),
+                  rs && rs.extra ? rs.extra.label : (sel ? "no-record" : "no-element"));
+            // Html: same via the visible sector element.
+            var hsecs = R.html.drawLayer.querySelectorAll(".--plot-sector");
+            var hsel = hsecs[p.idx];
+            var rh = hsel ? hitAt("html", p.x, p.y, hsel) : null;
+            check("[" + tag + "] Html slice#" + p.idx + " -> " + expected,
+                  !!(rh && rh.extra && rh.extra.label === expected),
+                  rh && rh.extra ? rh.extra.label : (hsel ? "no-record" : "no-element"));
+        });
+        if ("doughnut" === type) {
+            // the center hole is a non-data hit (extra == null); probing the
+            // exact center must not resolve to a data label.
+            var c0 = hitAt("canvas", R.canvas.drawLayer.clientWidth / 2, R.canvas.drawLayer.clientHeight / 2);
+            check("[" + tag + "] Canvas doughnut hole is not a data item",
+                  !c0 || !(c0.extra && c0.extra.label), c0 && c0.extra && c0.extra.label);
+        }
+        return;
+    }
+
+    if ("line" === type) {
+        var ppts = pointOraclePoints();
+        check("[" + tag + "] Html point oracle count == " + n, ppts.length === n, "got " + ppts.length);
+        ppts.forEach(function (p, i) {
+            var expected = data.labels[i];
+            var c = hitAt("canvas", p.x, p.y);
+            check("[" + tag + "] Canvas point#" + i + " -> " + expected,
+                  !!(c && c.extra && c.extra.label === expected), c && c.extra ? c.extra.label : "null");
+            var svgPts = R.svg.drawLayer.querySelectorAll(".--plot-point");
+            var s = svgPts[i] ? hitAt("svg", p.x, p.y, svgPts[i]) : null;
+            check("[" + tag + "] Svg point#" + i + " -> " + expected,
+                  !!(s && s.extra && s.extra.label === expected), s && s.extra ? s.extra.label : "null");
+            var htmlPts = R.html.drawLayer.querySelectorAll(".--plot-point");
+            var h = htmlPts[i] ? hitAt("html", p.x, p.y, htmlPts[i]) : null;
+            check("[" + tag + "] Html point#" + i + " -> " + expected,
+                  !!(h && h.extra && h.extra.label === expected), h && h.extra ? h.extra.label : "null");
+        });
+        return;
+    }
+
+    // vbar / hbar
+    var bpts = barOraclePoints();
+    check("[" + tag + "] Html bar oracle count == " + n, bpts.length === n, "got " + bpts.length);
+    bpts.forEach(function (p, i) {
+        var expected = data.labels[i];
+        // Canvas: pixel color -> hitDict at the shared geometry point.
+        var c = hitAt("canvas", p.x, p.y);
+        check("[" + tag + "] Canvas bar#" + i + " -> " + expected,
+              !!(c && c.extra && c.extra.label === expected),
+              c && c.extra ? c.extra.label : ("null at " + Math.round(p.x) + "," + Math.round(p.y)));
+        // Svg: the i-th visible bar rect carries the matching hitId/record.
+        var svgBars = [];
+        Array.prototype.forEach.call(R.svg.drawLayer.querySelectorAll(".--plot-rectangle"), function (el) {
+            if (!isSwatch(el)) svgBars.push(el);
+        });
+        var s = svgBars[i] ? hitAt("svg", p.x, p.y, svgBars[i]) : null;
+        check("[" + tag + "] Svg bar#" + i + " -> " + expected,
+              !!(s && s.extra && s.extra.label === expected),
+              s && s.extra ? s.extra.label : (svgBars[i] ? "no-record" : "no-element"));
+        // Html: the i-th visible bar element itself.
+        var htmlBars = [];
+        Array.prototype.forEach.call(R.html.drawLayer.querySelectorAll(".--plot-rectangle"), function (el) {
+            if (!isSwatch(el)) htmlBars.push(el);
+        });
+        var h = htmlBars[i] ? hitAt("html", p.x, p.y, htmlBars[i]) : null;
+        check("[" + tag + "] Html bar#" + i + " -> " + expected,
+              !!(h && h.extra && h.extra.label === expected),
+              h && h.extra ? h.extra.label : (htmlBars[i] ? "no-record" : "no-element"));
+    });
+}
+
+function assertGraph(tag) {
+    section("Graph (" + tag + ")");
+    var f = function (x) { return Math.sin(3 * x) / (1 + Math.abs(x) * 0.25); };
+    var points = plots.html.sample(f, -3, 3);
+    // Graph-appropriate tick step (the shared chart options use step 10 which
+    // is only sensible for the chart data ranges). Deep-merged over defaults.
+    var graphOpts = {
+        line: { size: 3, color: "#ff0000" },
+        axes: {
+            x: { ticks: { step: 0.5 } },
+            y: { ticks: { step: 0.5 } }
+        }
+    };
+    plots.html.clear().graph(points, null, null, graphOpts);
+    plots.canvas.clear().graph(points, null, null, graphOpts);
+    plots.svg.clear().graph(points, null, null, graphOpts);
+
+    // Data line records are exactly the line hit entries carrying listener+p1.
+    function dataLineRecords(rn) {
+        var dict = R[rn].hitDict, out = [], k, rec;
+        for (k in dict) {
+            if (Object.prototype.hasOwnProperty.call(dict, k)) {
+                rec = dict[k];
+                if (rec && rec.extra && rec.extra.listener && rec.extra.p1) out.push(rec);
+            }
+        }
+        return out;
+    }
+    ["html", "canvas", "svg"].forEach(function (rn) {
+        var n = dataLineRecords(rn).length;
+        check("[" + tag + "] " + NAMES[rn] + " graph data segments registered (>=30)", n >= 30, "n=" + n);
+    });
+
+    // Oracle: HTML data-line DOM elements (identified via their hit record).
+    // The record's stored pos is the exact shared draw coordinate used by all
+    // renderers; the DOM AABB center is an independent visible-geometry check.
+    var oracle = [];
+    Array.prototype.forEach.call(R.html.drawLayer.querySelectorAll(".--plot-line"), function (el) {
+        var rec = R.html.hitDict[el.hitId];
+        if (rec && rec.extra && rec.extra.listener && rec.extra.p1 && rec.pos && rec.pos[0] && rec.pos[1]) {
+            var mid = { x: (rec.pos[0].x + rec.pos[1].x) / 2, y: (rec.pos[0].y + rec.pos[1].y) / 2 };
+            oracle.push({ mid: mid, dom: localCenter(el, R.html), el: el });
+        }
+    });
+    check("[" + tag + "] Html graph data-line oracle segments (>=30)", oracle.length >= 30, "n=" + oracle.length);
+
+    function svgDataLines() {
+        var out = [];
+        Array.prototype.forEach.call(R.svg.drawLayer.querySelectorAll(".--plot-line"), function (el) {
+            var rec = R.svg.hitDict[el.hitId];
+            if (rec && rec.extra && rec.extra.listener && rec.extra.p1) out.push(el);
+        });
+        return out;
+    }
+
+    // Probe midpoints of healthy interior segments on Canvas (pixel hit table)
+    // and Svg (element hitId); each must resolve to a listener-bearing segment.
+    // Avoid the degenerate first/last refinement leaves and the ~50% index
+    // where this function crosses the origin axes (dense overlapping strokes
+    // there are covered by the real-page E2E grid hover checks).
+    var pick = [Math.floor(oracle.length * 0.12), Math.floor(oracle.length * 0.3),
+                Math.floor(oracle.length * 0.7), Math.floor(oracle.length * 0.88)];
+    var svgLines = svgDataLines();
+    pick.forEach(function (idx, k) {
+        var o = oracle[Math.min(idx, oracle.length - 1)];
+        var agree = Math.hypot(o.dom.x - o.mid.x, o.dom.y - o.mid.y) <= 4;
+        check("[" + tag + "] Html visible line center agrees with hit geometry #" + k,
+              agree, "dom=(" + Math.round(o.dom.x) + "," + Math.round(o.dom.y) +
+              ") mid=(" + Math.round(o.mid.x) + "," + Math.round(o.mid.y) + ")");
+        var c = hitAt("canvas", o.mid.x, o.mid.y);
+        check("[" + tag + "] Canvas graph segment midpoint #" + k + " hits data line",
+              !!(c && c.extra && c.extra.listener && c.extra.p1),
+              c ? "record-with-extra" : "null at " + Math.round(o.mid.x) + "," + Math.round(o.mid.y));
+        var sel = svgLines[Math.min(idx, svgLines.length - 1)];
+        var s = sel ? hitAt("svg", o.mid.x, o.mid.y, sel) : null;
+        check("[" + tag + "] Svg graph segment #" + k + " hitId maps to data line",
+              !!(s && s.extra && s.extra.listener && s.extra.p1),
+              s ? "record" : "null");
+    });
+    return points;
+}
+
+function setBoxSize(w, h) {
+    ["box-html", "box-canvas", "box-svg"].forEach(function (id) {
+        var el = document.getElementById(id);
+        el.style.width = w + "px";
+        el.style.height = h + "px";
+    });
+}
+
+function assertSurfaceSync(tag) {
+    var cw = R.canvas.drawLayer.clientWidth, ch = R.canvas.drawLayer.clientHeight;
+    check("[" + tag + "] Canvas visible bitmap width == clientWidth",
+          R.canvas.drawLayer.width === cw && cw > 0,
+          "bitmap=" + R.canvas.drawLayer.width + " client=" + cw);
+    check("[" + tag + "] Canvas hit bitmap width == clientWidth (hit layer rebuilt)",
+          R.canvas.hitCanvas.width === cw && R.canvas.hitCanvas.height === ch,
+          "hit=" + R.canvas.hitCanvas.width + "x" + R.canvas.hitCanvas.height + " client=" + cw + "x" + ch);
+    var vb = R.svg.drawLayer.getAttribute("viewBox");
+    check("[" + tag + "] Svg viewBox synced to client size",
+          vb === "0 0 " + R.svg.width() + " " + R.svg.height(),
+          "viewBox=" + vb + " client=" + R.svg.width() + "x" + R.svg.height());
+}
+
+function runAll() {
+    results = [];
+    setBoxSize(BOX_W, BOX_H);
+
+    section("1. Type / legend / data-count matrix (520x520)");
+    var matrix = [
+        ["vbar", "bottom", 4], ["vbar", "top", 4], ["vbar", "top", 3],
+        ["vbar", "bottom", 10], ["vbar", "none", 4], ["vbar", "left", 4], ["vbar", "right", 4],
+        ["hbar", "top", 4], ["hbar", "bottom", 4],
+        ["line", "bottom", 8],
+        ["pie", "top", 4], ["pie", "bottom", 5], ["doughnut", "none", 4]
+    ];
+    matrix.forEach(function (m, i) {
+        assertChartItems(m[0], m[1], m[2], genData(m[2], i + 1));
+    });
+
+    section("2. Repeated clear+redraw with changing data counts (A1)");
+    var cycle = [2, 4, 3, 10, 5, 10];
+    cycle.forEach(function (n, k) {
+        var d = genData(n, 100 + k);
+        renderAll("vbar", d, "bottom");
+    });
+    // Last cycle iteration was n=10 with seed 105; regenerate the same data
+    // so the DOM oracle labels/order are unambiguous.
+    var finalData = genData(10, 105);
+    ["html", "canvas", "svg"].forEach(function (rn) {
+        check("[stale] " + NAMES[rn] + " labeled records == final n=10 after 6 redraws",
+              labeledCount(rn) === 10, "count=" + labeledCount(rn));
+    });
+    var bpts = barOraclePoints();
+    bpts.forEach(function (p, i) {
+        var expected = "Entry: " + (i + 1);
+        var c = hitAt("canvas", p.x, p.y);
+        check("[stale] Canvas final bar#" + i + " -> " + expected + " (no old entry)",
+              !!(c && c.extra && c.extra.label === expected), c && c.extra ? c.extra.label : "null");
+    });
+
+    section("3. Resize via public Plot.resize() — replay rebuilds size + hit coords (A2/A3/A4)");
+    // Render each focus config at the old size, shrink boxes, call the PUBLIC
+    // Plot.resize() (the same entry the test pages call), then verify hits at
+    // the NEW geometry. This is the path that was broken before the fix:
+    // renderer resize alone blanked the Canvas hit bitmap / left SVG elements
+    // at old coordinates while Plot.resize() now replays the last render.
+    var resizeCases = [
+        ["vbar", "top", 4, genData(4, 201)],
+        ["vbar", "bottom", 4, genData(4, 202)],
+        ["vbar", "bottom", 10, genData(10, 203)],
+        ["hbar", "top", 4, genData(4, 204)],
+        ["pie", "top", 4, genData(4, 205)],
+        ["line", "bottom", 8, genData(8, 206)]
+    ];
+    resizeCases.forEach(function (rc) {
+        var type = rc[0], legend = rc[1], n = rc[2], data = rc[3];
+        setBoxSize(BOX_W, BOX_H);
+        renderAll(type, data, legend);
+        setBoxSize(SMALL_W, SMALL_H);
+        plots.html.resize(); plots.canvas.resize(); plots.svg.resize();
+        assertSurfaceSync("resize " + type + "/" + legend + "/n=" + n);
+        if ("pie" === type) {
+            var pts = pieOraclePoints(data, legend);
+            check("[resize] " + type + " slices laid out within new 380x440 bounds",
+                  pts.every(function (p) { return withinBounds(p, SMALL_W, SMALL_H); }),
+                  pts.map(function (p) { return Math.round(p.x) + "," + Math.round(p.y); }).join(" "));
+            pts.forEach(function (p) {
+                var expected = data.labels[p.idx];
+                var c = hitAt("canvas", p.x, p.y);
+                check("[resize] Canvas " + type + " slice#" + p.idx + " @380x440 -> " + expected,
+                      !!(c && c.extra && c.extra.label === expected), c && c.extra ? c.extra.label : "null");
+                var secs = R.svg.drawLayer.querySelectorAll(".--plot-sector");
+                var rs = secs[p.idx] ? hitAt("svg", p.x, p.y, secs[p.idx]) : null;
+                check("[resize] Svg " + type + " slice#" + p.idx + " @380x440 -> " + expected,
+                      !!(rs && rs.extra && rs.extra.label === expected), rs && rs.extra ? rs.extra.label : "null");
+            });
+        } else if ("line" === type) {
+            var pp = pointOraclePoints();
+            check("[resize] line points laid out within new 380x440 bounds",
+                  pp.every(function (p) { return withinBounds(p, SMALL_W, SMALL_H); }),
+                  pp.map(function (p) { return Math.round(p.x) + "," + Math.round(p.y); }).join(" "));
+            pp.forEach(function (p, i) {
+                var expected = data.labels[i];
+                var c = hitAt("canvas", p.x, p.y);
+                check("[resize] Canvas line point#" + i + " @380x440 -> " + expected,
+                      !!(c && c.extra && c.extra.label === expected), c && c.extra ? c.extra.label : "null");
+            });
+        } else {
+            var bp = barOraclePoints();
+            check("[resize] " + type + " oracle bars == " + n + " @new size", bp.length === n, "got " + bp.length);
+            check("[resize] " + type + " bars laid out within new 380x440 bounds",
+                  bp.every(function (p) { return withinBounds(p, SMALL_W, SMALL_H); }),
+                  bp.map(function (p) { return Math.round(p.x) + "," + Math.round(p.y); }).join(" "));
+            bp.forEach(function (p, i) {
+                var expected = data.labels[i];
+                var c = hitAt("canvas", p.x, p.y);
+                check("[resize] Canvas " + type + " bar#" + i + " @380x440 -> " + expected,
+                      !!(c && c.extra && c.extra.label === expected),
+                      c && c.extra ? c.extra.label : "null at " + Math.round(p.x) + "," + Math.round(p.y));
+                var svgBars = [];
+                Array.prototype.forEach.call(R.svg.drawLayer.querySelectorAll(".--plot-rectangle"), function (el) {
+                    if (!isSwatch(el)) svgBars.push(el);
+                });
+                var s = svgBars[i] ? hitAt("svg", p.x, p.y, svgBars[i]) : null;
+                check("[resize] Svg " + type + " bar#" + i + " @380x440 -> " + expected,
+                      !!(s && s.extra && s.extra.label === expected), s && s.extra ? s.extra.label : "null");
+            });
+        }
+    });
+
+    section("4. Function graph + resize replay (A5 graphs.html parity)");
+    setBoxSize(BOX_W, BOX_H);
+    // Restore the full-size surface explicitly (the resize loop left the boxes
+    // at 380x440); Plot.resize syncs bitmaps/viewBox and replays the last chart.
+    plots.html.resize(); plots.canvas.resize(); plots.svg.resize();
+    var graphPoints = assertGraph("520x520");
+    setBoxSize(SMALL_W, SMALL_H);
+    plots.html.resize(); plots.canvas.resize(); plots.svg.resize();
+    assertSurfaceSync("graph resize");
+    // After resize replay the cached sampled points are re-plotted at new size;
+    // probe a few segment midpoints from the rebuilt hit records.
+    var oracle2 = [];
+    Array.prototype.forEach.call(R.html.drawLayer.querySelectorAll(".--plot-line"), function (el) {
+        var rec = R.html.hitDict[el.hitId];
+        if (rec && rec.extra && rec.extra.listener && rec.extra.p1 && rec.pos && rec.pos[0] && rec.pos[1]) {
+            oracle2.push({ x: (rec.pos[0].x + rec.pos[1].x) / 2, y: (rec.pos[0].y + rec.pos[1].y) / 2 });
+        }
+    });
+    check("[graph-resize] HTML data-line oracle rebuilt after resize (>=30)", oracle2.length >= 30, "n=" + oracle2.length);
+    [Math.floor(oracle2.length * 0.18), Math.floor(oracle2.length * 0.38), Math.floor(oracle2.length * 0.82)].forEach(function (idx, k) {
+        var p = oracle2[Math.min(idx, oracle2.length - 1)];
+        var c = hitAt("canvas", p.x, p.y);
+        check("[graph-resize] Canvas segment midpoint#" + k + " hits data line",
+              !!(c && c.extra && c.extra.listener && c.extra.p1), c ? "record" : "null at " + Math.round(p.x) + "," + Math.round(p.y));
+    });
+
+    // Leave the page in a clean, human-checkable state.
+    setBoxSize(BOX_W, BOX_H);
+    renderAll("vbar", genData(4, 999), "bottom");
+
+    // ---- report ----
+    var fails = results.filter(function (r) { return !r.ok && !r.section; });
+    var passes = results.filter(function (r) { return r.ok && !r.section; });
+    var lines = [];
+    results.forEach(function (r) {
+        if (r.section) { lines.push("\n== " + r.name + " =="); return; }
+        lines.push((r.ok ? "PASS " : "FAIL ") + r.name + (r.ok ? "" : ("   <<< " + r.detail)));
+    });
+    lines.push("\n==== HIT-SYNC RESULT: " + passes.length + " passed, " + fails.length + " failed ====");
+    var pre = document.getElementById("report");
+    pre.textContent = lines.join("\n");
+    pre.className = fails.length ? "fail" : "pass";
+    var sum = document.getElementById("summary");
+    sum.textContent = fails.length ? ("FAILED: " + fails.length + " / " + (passes.length + fails.length))
+                                  : ("ALL PASS: " + passes.length + " checks");
+    sum.className = fails.length ? "bad" : "ok";
+    document.title = (fails.length ? "HITSYNC FAIL " : "HITSYNC PASS ") + passes.length + "/" + (passes.length + fails.length);
+    window.HitSync = {
+        done: true,
+        passed: passes.length,
+        failed: fails.length,
+        total: passes.length + fails.length,
+        results: results,
+        graphPoints: graphPoints,
+        internals: { plots: plots, R: R }
+    };
+}
+
+document.getElementById("btn-rerun").addEventListener("click", function () { runAll(); });
+document.getElementById("btn-resize").addEventListener("click", function () {
+    var sum = document.getElementById("summary");
+    var small = document.getElementById("box-html").style.width === SMALL_W + "px";
+    setBoxSize(small ? BOX_W : SMALL_W, small ? BOX_H : SMALL_H);
+    plots.html.resize(); plots.canvas.resize(); plots.svg.resize();
+});
+
+// Auto-run once Plot.js is ready (it is loaded synchronously in <head>).
+try {
+    runAll();
+} catch (e) {
+    var pre = document.getElementById("report");
+    pre.textContent = "SUITE EXCEPTION: " + (e && e.stack ? e.stack : String(e));
+    document.getElementById("summary").textContent = "SUITE ERROR";
+    document.getElementById("summary").className = "bad";
+    window.HitSync = { done: true, failed: 1, fatal: String(e), results: [] };
+}
+})();
+//]]>
+</script>
+</body>
+</html>
