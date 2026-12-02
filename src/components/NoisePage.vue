@@ -49,7 +49,7 @@
             return-object
             label="Profiles"
             class="mx-3 mb-5"
-            :disabled="playDisabled"
+            :disabled="playDisabled || isRecording"
             @change="loadProfile(true)"
           />
         </v-row>
@@ -352,12 +352,14 @@
               <v-spacer />
               <v-btn
                 text
+                :disabled="isStoppingRecording"
                 @click="cancelRecording"
               >
                 Cancel
               </v-btn>
               <v-btn
                 text
+                :disabled="isStoppingRecording"
                 @click="stopRecording"
               >
                 Stop and Save

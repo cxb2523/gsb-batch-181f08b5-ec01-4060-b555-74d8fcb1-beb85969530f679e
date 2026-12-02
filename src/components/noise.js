@@ -66,6 +66,9 @@ export default {
     previewSampleLength: 0,
     startRecordingDialog: false,
     recordingDialog: false,
+    isRecording: false,
+    isStartingRecording: false,
+    isStoppingRecording: false,
     recordingTimeElapsed: 0,
     recordedProfile: {},
     recordingFileName: '',
@@ -146,13 +149,23 @@ export default {
     this.samplePreviewPlayer.loop = true
     this.recorder = new Tone.Recorder()
 
+    // Non-reactive bookkeeping for a recording session
+    this.profileBeforeRecording = null
+    this.recordingSamples = []
+    this.recordingNodes = []
+    this.recordingStartedAt = null
+
     this.populateProfileItems(0)
     this.populatePreviewSampleItems()
     this.getSamples()
     this.getCurrentUser()
   },
   beforeDestroy () {
-    this.stop()
+    if (this.isRecording) {
+      this.cancelRecording()
+    } else {
+      this.stop()
+    }
   },
   methods: {
     async play () {
@@ -257,19 +270,30 @@ export default {
       sample.sporadicInterval = setInterval(() => this.playSporadicSample(id), sample.playNextTime * 1000)
     },
     stop () {
-      clearInterval(this.transportInterval)
-      Tone.Transport.stop()
-      this.playDisabled = false
+      // If a recording is in progress, the dedicated teardown owns the audio
+      // graph and transport. Stopping here would leak recording nodes/timers.
+      if (this.isRecording) {
+        return this.cancelRecording()
+      }
 
+      clearInterval(this.transportInterval)
       clearInterval(this.timeRemainingInterval)
+
+      Tone.Transport.stop()
+      Tone.Transport.cancel()
+
+      this.playDisabled = false
       this.timeRemaining = 0
       this.duration = 0
 
-      this.loadedSamples.forEach(s => {
-        if (s.playbackMode === 'sporadic') {
-          clearInterval(s.initialSporadicPlayInterval)
-          clearInterval(s.sporadicInterval)
-        }
+      this.clearSporadicTimers(this.loadedSamples)
+    },
+    clearSporadicTimers (samples) {
+      (samples || []).forEach(s => {
+        clearInterval(s.initialSporadicPlayInterval)
+        clearInterval(s.sporadicInterval)
+        s.initialSporadicPlayInterval = null
+        s.sporadicInterval = null
       })
     },
     startTimer () {
@@ -392,7 +416,7 @@ export default {
         })
     },
     updateProfile () {
-      this.$http.put('/profiles/'.concat(this.selectedProfile.id), {
+      return this.$http.put('/profiles/'.concat(this.selectedProfile.id), {
         isTimerEnabled: this.isTimerEnabled,
         duration: this.duration,
         volume: this.volume,
@@ -421,47 +445,53 @@ export default {
         })
     },
     loadProfile (checkForUnsavedWork) {
+      // Never rebuild the audio settings while a recording owns the graph
+      if (this.isRecording) {
+        return Promise.resolve()
+      }
+
       if (checkForUnsavedWork && this.unsavedWork) {
         this.confirmSwitchProfileDialog = true
-      } else {
-        this.$http.get('/profiles/'.concat(this.selectedProfile.id))
-          .then(response => {
-            if (response.status === 200) {
-              const profile = response.data.profile
-
-              this.isTimerEnabled = profile.isTimerEnabled
-              this.duration = profile.duration
-              this.volume = profile.volume
-              this.noiseColor = profile.noiseColor
-              this.isFilterEnabled = profile.isFilterEnabled
-              this.filterType = profile.filterType
-              this.filterCutoff = profile.filterCutoff
-              this.isLFOFilterCutoffEnabled = profile.isLFOFilterCutoffEnabled
-              this.lfoFilterCutoffFrequency = profile.lfoFilterCutoffFrequency
-              this.lfoFilterCutoffRange[0] = profile.lfoFilterCutoffLow
-              this.lfoFilterCutoffRange[1] = profile.lfoFilterCutoffHigh
-              this.isTremoloEnabled = profile.isTremoloEnabled
-              this.tremoloFrequency = profile.tremoloFrequency
-              this.tremoloDepth = profile.tremoloDepth
-
-              this.loadedSamples = profile.samples
-
-              this.activeProfile = profile
-
-              if (this.unwatch) {
-                this.unwatch()
-              }
-
-              this.unwatch = this.$watch('changeableSettings', function () {
-                this.unsavedWork = true
-              })
-            }
-          })
-          .catch(() => {
-            this.errorSnackbarText = 'Error Loading Profile'
-            this.errorSnackbar = true
-          })
+        return Promise.resolve()
       }
+
+      return this.$http.get('/profiles/'.concat(this.selectedProfile.id))
+        .then(response => {
+          if (response.status === 200) {
+            const profile = response.data.profile
+
+            this.isTimerEnabled = profile.isTimerEnabled
+            this.duration = profile.duration
+            this.volume = profile.volume
+            this.noiseColor = profile.noiseColor
+            this.isFilterEnabled = profile.isFilterEnabled
+            this.filterType = profile.filterType
+            this.filterCutoff = profile.filterCutoff
+            this.isLFOFilterCutoffEnabled = profile.isLFOFilterCutoffEnabled
+            this.lfoFilterCutoffFrequency = profile.lfoFilterCutoffFrequency
+            this.lfoFilterCutoffRange[0] = profile.lfoFilterCutoffLow
+            this.lfoFilterCutoffRange[1] = profile.lfoFilterCutoffHigh
+            this.isTremoloEnabled = profile.isTremoloEnabled
+            this.tremoloFrequency = profile.tremoloFrequency
+            this.tremoloDepth = profile.tremoloDepth
+
+            this.loadedSamples = profile.samples
+
+            this.activeProfile = profile
+
+            if (this.unwatch) {
+              this.unwatch()
+            }
+
+            this.unwatch = this.$watch('changeableSettings', function () {
+              this.unsavedWork = true
+            })
+          }
+        })
+        .catch(() => {
+          this.errorSnackbarText = 'Error Loading Profile'
+          this.errorSnackbar = true
+        })
     },
     deleteProfile () {
       this.$http.delete('/profiles/'.concat(this.selectedProfile.id))
@@ -765,59 +795,122 @@ export default {
       }
     },
     openStartRecordingDialog () {
+      if (this.isRecording) {
+        return
+      }
       this.startRecordingDialog = true
       this.profileMoreDialog = false
     },
-    startRecording () {
-      // Save current profile before recording
-      this.updateProfile()
+    async startRecording () {
+      // Guard against double clicks or re-entry while a session is active or
+      // while the async startup (profile save/fetch, graph build) is in flight.
+      if (this.isRecording || this.isStartingRecording) {
+        return
+      }
+      this.isStartingRecording = true
 
-      this.$http.get('/profiles/'.concat(this.recordedProfile.id))
-        .then(async response => {
-          if (response.status === 200) {
-            const profile = response.data.profile
+      // Save current profile before recording and wait for it to persist,
+      // so the recording never races an in-flight profile update.
+      try {
+        await this.updateProfile()
+      } catch (err) {
+        this.startRecordingDialog = false
+        this.isStartingRecording = false
+        this.errorSnackbarText = 'Error Recording Profile'
+        this.errorSnackbar = true
+        return
+      }
 
-            this.isTimerEnabled = profile.isTimerEnabled
-            this.duration = profile.duration
-            this.volume = profile.volume
-            this.noiseColor = profile.noiseColor
-            this.isFilterEnabled = profile.isFilterEnabled
-            this.filterType = profile.filterType
-            this.filterCutoff = profile.filterCutoff
-            this.isLFOFilterCutoffEnabled = profile.isLFOFilterCutoffEnabled
-            this.lfoFilterCutoffFrequency = profile.lfoFilterCutoffFrequency
-            this.lfoFilterCutoffRange[0] = profile.lfoFilterCutoffLow
-            this.lfoFilterCutoffRange[1] = profile.lfoFilterCutoffHigh
-            this.isTremoloEnabled = profile.isTremoloEnabled
-            this.tremoloFrequency = profile.tremoloFrequency
-            this.tremoloDepth = profile.tremoloDepth
+      // Remember the profile the user actually had selected so the UI can be
+      // restored to it once the recording ends.
+      this.profileBeforeRecording = this.selectedProfile
 
-            this.loadedSamples = profile.samples
+      let profile
+      try {
+        const response = await this.$http.get('/profiles/'.concat(this.recordedProfile.id))
+        if (response.status !== 200) {
+          throw new Error('Unexpected response status ' + response.status)
+        }
+        profile = response.data.profile
+      } catch (err) {
+        this.startRecordingDialog = false
+        this.isStartingRecording = false
+        this.errorSnackbarText = 'Error Recording Profile'
+        this.errorSnackbar = true
+        return
+      }
 
-            this.startRecordingDialog = false
-            this.recordingDialog = true
-            this.recordingTimeElapsed = 0
+      this.isTimerEnabled = profile.isTimerEnabled
+      this.duration = profile.duration
+      this.volume = profile.volume
+      this.noiseColor = profile.noiseColor
+      this.isFilterEnabled = profile.isFilterEnabled
+      this.filterType = profile.filterType
+      this.filterCutoff = profile.filterCutoff
+      this.isLFOFilterCutoffEnabled = profile.isLFOFilterCutoffEnabled
+      this.lfoFilterCutoffFrequency = profile.lfoFilterCutoffFrequency
+      this.lfoFilterCutoffRange[0] = profile.lfoFilterCutoffLow
+      this.lfoFilterCutoffRange[1] = profile.lfoFilterCutoffHigh
+      this.isTremoloEnabled = profile.isTremoloEnabled
+      this.tremoloFrequency = profile.tremoloFrequency
+      this.tremoloDepth = profile.tremoloDepth
 
-            this.playProfileForRecording()
+      this.loadedSamples = profile.samples
+      // Keep a separate snapshot so teardown still finds the sporadic timers
+      // even if loadedSamples is swapped back before cleanup runs.
+      this.recordingSamples = profile.samples.slice()
+      this.recordingNodes = []
 
-            // Wait until Transport is actually running before starting recorder
-            await new Promise(resolve => {
-              const check = setInterval(() => {
-                if (Tone.Transport.state === 'started') {
-                  clearInterval(check)
-                  resolve()
-                }
-              }, 10)
-            })
+      this.startRecordingDialog = false
+      this.recordingDialog = true
+      this.recordingTimeElapsed = 0
+      this.isRecording = true
+      this.isStartingRecording = false
+      this.isStoppingRecording = false
 
-            await this.recorder.start()
-            this.recordingInterval = setInterval(() => this.recordingTimeElapsed++, 1000)
+      try {
+        await this.playProfileForRecording()
+
+        // Wait until Transport is actually running before starting recorder
+        await this.waitForTransportStarted()
+
+        await this.recorder.start()
+        this.recordingStartedAt = Date.now()
+        this.recordingInterval = setInterval(() => this.updateRecordingTimeElapsed(), 1000)
+      } catch (err) {
+        // If anything fails while bringing the graph up, tear everything back
+        // down instead of leaving an unusable half-started recording.
+        this.teardownRecording()
+        await this.restoreProfileAfterRecording()
+        this.recordingDialog = false
+        this.startRecordingDialog = false
+        this.errorSnackbarText = 'Error Recording Profile'
+        this.errorSnackbar = true
+      }
+    },
+    waitForTransportStarted () {
+      return new Promise((resolve, reject) => {
+        const startedAt = Date.now()
+        const check = setInterval(() => {
+          if (Tone.Transport.state === 'started') {
+            clearInterval(check)
+            resolve()
+          } else if (Date.now() - startedAt > 5000) {
+            clearInterval(check)
+            reject(new Error('Timed out waiting for Transport to start'))
           }
-        })
-        .catch(() => {
-          this.errorSnackbarText = 'Error Recording Profile'
-          this.errorSnackbar = true
-        })
+        }, 10)
+      })
+    },
+    updateRecordingTimeElapsed () {
+      if (!this.recordingStartedAt) {
+        return
+      }
+      this.recordingTimeElapsed = Math.floor((Date.now() - this.recordingStartedAt) / 1000)
+    },
+    trackRecordingNode (node) {
+      this.recordingNodes.push(node)
+      return node
     },
     async playProfileForRecording () {
       await Tone.start()
@@ -826,25 +919,25 @@ export default {
       Tone.Transport.cancel()
 
       if (!this.isFilterEnabled && !this.isTremoloEnabled) {
-        this.noise = new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.recorder).toDestination()
+        this.noise = this.trackRecordingNode(new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.recorder).toDestination())
       } else if (!this.isFilterEnabled && this.isTremoloEnabled) {
-        this.tremolo = new Tone.Tremolo({ frequency: this.tremoloFrequency, depth: this.tremoloDepth }).connect(this.recorder).toDestination().start()
-        this.noise = new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.tremolo)
+        this.tremolo = this.trackRecordingNode(new Tone.Tremolo({ frequency: this.tremoloFrequency, depth: this.tremoloDepth }).connect(this.recorder).toDestination().start())
+        this.noise = this.trackRecordingNode(new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.tremolo))
       } else if (this.isFilterEnabled && !this.isTremoloEnabled) {
-        this.filter = new Tone.Filter(this.filterCutoff, this.filterType).connect(this.recorder).toDestination()
-        this.noise = new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.filter)
+        this.filter = this.trackRecordingNode(new Tone.Filter(this.filterCutoff, this.filterType).connect(this.recorder).toDestination())
+        this.noise = this.trackRecordingNode(new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.filter))
       } else if (this.isFilterEnabled && this.isTremoloEnabled) {
-        this.tremolo = new Tone.Tremolo({ frequency: this.tremoloFrequency, depth: this.tremoloDepth }).connect(this.recorder).toDestination().start()
-        this.filter = new Tone.Filter(this.filterCutoff, this.filterType).connect(this.tremolo)
-        this.noise = new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.filter)
+        this.tremolo = this.trackRecordingNode(new Tone.Tremolo({ frequency: this.tremoloFrequency, depth: this.tremoloDepth }).connect(this.recorder).toDestination().start())
+        this.filter = this.trackRecordingNode(new Tone.Filter(this.filterCutoff, this.filterType).connect(this.tremolo))
+        this.noise = this.trackRecordingNode(new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.filter))
       } else {
-        this.tremolo = new Tone.Tremolo({ frequency: this.tremoloFrequency, depth: this.tremoloDepth }).connect(this.recorder).toDestination().start()
-        this.filter = new Tone.Filter(this.filterCutoff, this.filterType).connect(this.tremolo)
-        this.noise = new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.filter)
+        this.tremolo = this.trackRecordingNode(new Tone.Tremolo({ frequency: this.tremoloFrequency, depth: this.tremoloDepth }).connect(this.recorder).toDestination().start())
+        this.filter = this.trackRecordingNode(new Tone.Filter(this.filterCutoff, this.filterType).connect(this.tremolo))
+        this.noise = this.trackRecordingNode(new Tone.Noise({ volume: this.volume, type: this.noiseColor }).connect(this.filter))
       }
 
       if (this.isLFOFilterCutoffEnabled) {
-        this.lfo = new Tone.LFO({ frequency: this.lfoFilterCutoffFrequency, min: this.lfoFilterCutoffRange[0], max: this.lfoFilterCutoffRange[1] })
+        this.lfo = this.trackRecordingNode(new Tone.LFO({ frequency: this.lfoFilterCutoffFrequency, min: this.lfoFilterCutoffRange[0], max: this.lfoFilterCutoffRange[1] }))
         this.lfo.connect(this.filter.frequency).start()
       }
 
@@ -860,7 +953,7 @@ export default {
 
         this.players.player(s.id).disconnect()
         if (s.reverbEnabled) {
-          const reverb = new Tone.Reverb(s.reverbDecay).connect(this.recorder).toDestination()
+          const reverb = this.trackRecordingNode(new Tone.Reverb(s.reverbDecay).connect(this.recorder).toDestination())
           reverb.set({ preDelay: s.reverbPreDelay, wet: s.reverbWet })
           this.players.player(s.id).connect(reverb)
         } else {
@@ -887,39 +980,135 @@ export default {
 
       Tone.Transport.start('+0.1')
     },
-    async stopRecording () {
-      const recording = await this.recorder.stop()
-
-      // Set active profile back to the selected one
-      this.loadProfile(false)
-
-      const url = URL.createObjectURL(recording)
-      const anchor = document.createElement('a')
-      anchor.download = this.recordingFileName + '.webm'
-      anchor.href = url
-      anchor.click()
-
+    teardownRecording () {
+      // 1. Stop the elapsed-time display timer and freeze the final value
       clearInterval(this.recordingInterval)
+      this.recordingInterval = null
+      if (this.recordingStartedAt) {
+        this.updateRecordingTimeElapsed()
+        this.recordingStartedAt = null
+      }
 
-      this.loadedSamples.forEach(s => {
-        if (s.playbackMode === 'sporadic') {
-          clearInterval(s.initialSporadicPlayInterval)
-          clearInterval(s.sporadicInterval)
+      // 2. Stop the Transport and drop every scheduled source event so no
+      //    synced noise/player can start again after the graph is torn down.
+      Tone.Transport.stop()
+      Tone.Transport.cancel()
+
+      // 3. Clear all sporadic timers against the snapshot taken at record start
+      this.clearSporadicTimers(this.recordingSamples)
+
+      // 4. Stop and detach the sample players from this recording's graph
+      this.recordingSamples.forEach(s => {
+        if (!this.players.has(s.id)) {
+          return
         }
+        const player = this.players.player(s.id)
+        try {
+          player.unsync()
+          player.stop()
+        } catch (err) {
+          // Player may already be stopped; ignore.
+        }
+        player.disconnect()
+        // Restore the default routing used by normal playback
+        player.toDestination()
       })
 
+      // 5. Dispose of every noise / filter / LFO / tremolo / reverb node that
+      //    was created specifically for this recording session.
+      this.recordingNodes.slice().reverse().forEach(node => {
+        try {
+          if (node && typeof node.stop === 'function') {
+            node.stop()
+          }
+          if (node && typeof node.disconnect === 'function') {
+            node.disconnect()
+          }
+          if (node && typeof node.dispose === 'function') {
+            node.dispose()
+          }
+        } catch (err) {
+          // Node may already be disposed; ignore.
+        }
+      })
+      this.recordingNodes = []
+      this.recordingSamples = []
+
+      // 6. Re-enable the play button and normal controls
+      this.playDisabled = false
+      this.isStoppingRecording = false
+      this.isRecording = false
+    },
+    restoreProfileAfterRecording () {
+      if (this.profileBeforeRecording) {
+        this.selectedProfile = this.profileBeforeRecording
+      }
+      this.profileBeforeRecording = null
+      return this.loadProfile(false)
+    },
+    async stopRecording () {
+      // Idempotent: repeated Stop and Save clicks (or Stop after Cancel) only
+      // perform one teardown and at most one download.
+      if (!this.isRecording || this.isStoppingRecording) {
+        return
+      }
+      this.isStoppingRecording = true
+
+      let recording = null
+      try {
+        if (this.recorder.state === 'started') {
+          recording = await this.recorder.stop()
+        }
+      } catch (err) {
+        recording = null
+      }
+
+      // Freeze the timer at the actual elapsed duration before tearing down
+      clearInterval(this.recordingInterval)
+      this.recordingInterval = null
+      if (this.recordingStartedAt) {
+        this.updateRecordingTimeElapsed()
+        this.recordingStartedAt = null
+      }
+
+      this.teardownRecording()
+      await this.restoreProfileAfterRecording()
       this.recordingDialog = false
-      this.stop()
+
+      if (recording && recording.size > 0) {
+        const url = URL.createObjectURL(recording)
+        const anchor = document.createElement('a')
+        anchor.download = this.recordingFileName + '.webm'
+        anchor.href = url
+        document.body.appendChild(anchor)
+        anchor.click()
+        anchor.remove()
+        // Revoke on the next tick so the browser has time to start the download
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+      } else {
+        this.errorSnackbarText = 'Recording was empty and was not downloaded'
+        this.errorSnackbar = true
+      }
     },
     async cancelRecording () {
-      await this.recorder.stop()
+      // Idempotent: a second Cancel, or Cancel after Stop, is a no-op and never
+      // triggers a download.
+      if (!this.isRecording || this.isStoppingRecording) {
+        return
+      }
+      this.isStoppingRecording = true
 
-      // Set active profile back to the selected one
-      this.loadProfile(false)
+      try {
+        if (this.recorder.state === 'started') {
+          await this.recorder.stop()
+        }
+      } catch (err) {
+        // Recorder already stopped; nothing to do.
+      }
 
-      clearInterval(this.recordingInterval)
+      this.teardownRecording()
+      await this.restoreProfileAfterRecording()
       this.recordingDialog = false
-      this.stop()
     },
     discardChanges () {
       this.unsavedWork = false
