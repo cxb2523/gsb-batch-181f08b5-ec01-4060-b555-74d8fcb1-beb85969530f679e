@@ -1,7 +1,7 @@
 import Player from "@/audio/play";
 import { SampleTrack } from "@/audio/track";
 import { defineStore } from "pinia";
-import { reactive, ref } from "vue";
+import { computed, reactive, ref } from "vue";
 
 class Audio {
   private _context?: AudioContext;
@@ -22,6 +22,13 @@ class Audio {
     }
     return this._gainNode;
   }
+
+  /** Detach the gain node from the destination until playback restarts. */
+  disconnectOutput(): void {
+    if (this._gainNode !== undefined) {
+      this._gainNode.disconnect();
+    }
+  }
 }
 
 export const useSongStore = defineStore("song", () => {
@@ -36,6 +43,14 @@ export const useSongStore = defineStore("song", () => {
     new SampleTrack("Hi-Hat", "data/hi_hat.wav", player.value.length),
   ]);
   const volume = ref(100.0);
+  /** Whether every track's sample has decoded and playback is possible. */
+  const samplesReady = ref(false);
+  /**
+   * Playback requested before the samples finished decoding. Once loading
+   * completes the store starts playing automatically when this is set.
+   */
+  const playRequested = ref(false);
+  const isPlaying = computed(() => player.value.loop || playRequested.value);
 
   function resetAlert(): void {
     alert.message = "";
@@ -43,6 +58,12 @@ export const useSongStore = defineStore("song", () => {
 
   async function loadSamples(): Promise<void> {
     await Promise.all(tracks.map((track) => track.loadSample(audio.context())));
+    samplesReady.value = true;
+    // The user may have pressed play while the samples were still decoding.
+    if (playRequested.value) {
+      playRequested.value = false;
+      startPlaying();
+    }
   }
 
   function setTempo(value: number): void {
@@ -69,32 +90,56 @@ export const useSongStore = defineStore("song", () => {
     track.notes[noteIndex].active = !track.notes[noteIndex].active;
   }
 
+  function startPlaying(): void {
+    if (!samplesReady.value) {
+      // Remember the intent; loadSamples starts playback once decoding ends.
+      playRequested.value = true;
+      return;
+    }
+
+    const context = audio.context();
+    context.resume();
+    const gainNode = audio.gainNode();
+    // Re-establish the audio graph on every start so a stop/disconnect cycle
+    // never leaves playback routed into a detached node.
+    gainNode.connect(context.destination);
+    player.value.start(context, gainNode, tracks);
+  }
+
+  function stopPlaying(): void {
+    // Remove the scheduler and invalidate any in-flight callbacks first...
+    player.value.stop();
+    // ...then release every source scheduled ahead of the playhead so no
+    // sound survives the pause, and detach the graph until the next start.
+    tracks.forEach((track) => track.stop?.());
+    audio.disconnectOutput();
+  }
+
   function togglePlaying(): void {
-    if (!player.value.loop && tempo.value <= 0) {
+    if (!isPlaying.value && tempo.value <= 0) {
       alert.message = "Tempo must be a postive number";
       alert.type = "error";
       return;
     }
 
-    player.value.loop = !player.value.loop;
-    if (player.value.loop) {
-      const context = audio.context();
-      context.resume();
-      const gainNode = audio.gainNode();
-
-      gainNode.connect(context.destination);
-      player.value.timer = context.currentTime;
-      player.value.playTick(context, gainNode, tracks);
+    if (isPlaying.value) {
+      playRequested.value = false;
+      stopPlaying();
+    } else {
+      startPlaying();
     }
   }
 
   return {
     alert,
     audio,
+    isPlaying,
     loadSamples,
-    player,
     playNote,
+    playRequested,
+    player,
     resetAlert,
+    samplesReady,
     setTempo,
     setVolume,
     tempo,

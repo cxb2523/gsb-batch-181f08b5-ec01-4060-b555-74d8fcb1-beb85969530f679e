@@ -18,9 +18,19 @@ export default class Player {
 
   tempo: number;
 
+  /** Audio-context time of the next scheduled step. */
   timer: number;
 
   tick: number;
+
+  /** Handle of the pending scheduler timeout, or null when none is queued. */
+  private timeoutHandle: ReturnType<typeof setTimeout> | null;
+
+  /**
+   * Identifies the active scheduling run. Each start increments it, which
+   * lets callbacks scheduled by a previous run detect that they are stale.
+   */
+  private runId: number;
 
   constructor(
     length: number,
@@ -37,6 +47,8 @@ export default class Player {
     this.tempo = tempo;
     this.tick = tick;
     this.timer = 0;
+    this.timeoutHandle = null;
+    this.runId = 0;
   }
 
   /**
@@ -57,16 +69,62 @@ export default class Player {
   }
 
   /**
-   * Schedules audio playback for tracks.
+   * Start a fresh scheduling run. Any state left over from a previous run is
+   * discarded first so rapid start/stop toggles can never stack schedulers.
    *
    * @param context  Associated audio context.
+   * @param destination  Node the tracks play through.
    * @param tracks  Tracks to play.
    */
-  playTick(
+  start(
     context: AudioContext,
     destination: AudioNode,
     tracks: Array<Track>
   ): void {
+    this.stop();
+    this.loop = true;
+    this.index = -1;
+    this.timer = context.currentTime;
+    const runId = ++this.runId;
+    this.playTick(context, destination, tracks, runId);
+  }
+
+  /**
+   * Terminate the active scheduling run: cancel the pending scheduler timer,
+   * rewind to the first beat and invalidate in-flight callbacks. Safe to call
+   * when the player is already stopped.
+   */
+  stop(): void {
+    this.loop = false;
+    this.index = -1;
+    if (this.timeoutHandle !== null) {
+      clearTimeout(this.timeoutHandle);
+      this.timeoutHandle = null;
+    }
+    this.runId += 1;
+  }
+
+  /**
+   * Schedules audio playback for tracks.
+   *
+   * @param context  Associated audio context.
+   * @param destination  Node the tracks play through.
+   * @param tracks  Tracks to play.
+   * @param activeRunId  Run this callback belongs to. Callbacks from a run
+   *   that has since been stopped exit without scheduling or re-arming.
+   */
+  playTick(
+    context: AudioContext,
+    destination: AudioNode,
+    tracks: Array<Track>,
+    activeRunId: number = this.runId
+  ): void {
+    // Callbacks from a run that has since been stopped must not schedule
+    // notes or arm another timer.
+    if (activeRunId !== this.runId) {
+      return;
+    }
+
     const stepDuration = durationToSeconds(this.tempo, this.step);
     const lookaheadStop = context.currentTime + this.lookahead;
 
@@ -77,10 +135,10 @@ export default class Player {
     }
 
     if (this.loop) {
-      setTimeout(
-        () => this.playTick(context, destination, tracks),
-        1000 * this.tick
-      );
+      this.timeoutHandle = setTimeout(() => {
+        this.timeoutHandle = null;
+        this.playTick(context, destination, tracks, activeRunId);
+      }, 1000 * this.tick);
     }
   }
 }
