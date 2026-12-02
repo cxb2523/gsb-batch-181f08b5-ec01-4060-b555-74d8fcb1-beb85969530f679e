@@ -10,6 +10,12 @@ export type EventDetailMap = {
   end: {
     path: fabric.Path;
     targets: fabric.FabricObject[];
+    /**
+     * identifies the gesture that produced this event.
+     * Pass it to {@link EraserBrush.isBatchStale} before acting on
+     * asynchronous results (e.g. transparency detection).
+     */
+    batch: ErasingBatch;
   };
   redraw: { type: 'start' | 'render' };
   cancel: never;
@@ -20,6 +26,20 @@ export type ErasingEventType = keyof EventDetailMap;
 export type ErasingEvent<T extends ErasingEventType> = CustomEvent<
   EventDetailMap[T]
 >;
+
+/**
+ * Identifies a single erasing gesture (one pointer down → up cycle).
+ *
+ * Every {@link EraserBrush.commit} is stamped with the batch of the gesture it belongs to.
+ * Asynchronous work spawned by a commit (e.g. transparency detection for
+ * "remove fully erased objects") must check {@link EraserBrush.isBatchStale}
+ * before acting on its results: a newer gesture or {@link EraserBrush.dispose}
+ * invalidates the batch, so stale results have to be discarded.
+ */
+export type ErasingBatch = {
+  /** monotonically increasing, unique per brush instance */
+  readonly id: number;
+};
 
 function walk(objects: FabricObject[], path: Path): FabricObject[] {
   return objects.flatMap((object) => {
@@ -180,11 +200,38 @@ export class EraserBrush extends fabric.PencilBrush {
    */
   inverted = false;
 
-  effectContext: CanvasRenderingContext2D;
+  /**
+   * context of the offscreen effect canvas.
+   * Released (set to `undefined`) by {@link dispose}; all render paths guard
+   * against it so a disposed brush never throws.
+   */
+  effectContext: CanvasRenderingContext2D | undefined;
 
   private eventEmitter: EventTarget;
+  /**
+   * user listeners registered through {@link on}, tracked so {@link dispose}
+   * can remove them all (EventTarget exposes no enumeration API)
+   */
+  private listeners = new Map<
+    ErasingEventType,
+    Set<{ cb: EventListener; options?: boolean | AddEventListenerOptions }>
+  >();
   private active = false;
   private _disposer?: VoidFunction;
+  /**
+   * `true` once {@link dispose} ran.
+   * A disposed brush no longer reacts to pointer events or `after:render`
+   * and its effect canvas is released.
+   */
+  private disposed = false;
+  /**
+   * the batch of the ongoing gesture, if any
+   */
+  private activeBatch?: ErasingBatch;
+  /**
+   * the last batch handed out, used to mint unique batch ids
+   */
+  private lastBatchId = 0;
   /**
    * number of points drawn by the last render, see {@link _getDirtyRegion}
    */
@@ -210,12 +257,25 @@ export class EraserBrush extends fabric.PencilBrush {
     cb: (evt: ErasingEvent<T>) => any,
     options?: boolean | AddEventListenerOptions
   ) {
-    this.eventEmitter.addEventListener(type, cb as EventListener, options);
-    return () =>
-      this.eventEmitter.removeEventListener(type, cb as EventListener, options);
+    const listener = cb as EventListener;
+    this.eventEmitter.addEventListener(type, listener, options);
+    const entry = { cb: listener, options };
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(entry);
+    return () => {
+      this.eventEmitter.removeEventListener(type, listener, options);
+      this.listeners.get(type)?.delete(entry);
+    };
   }
 
   drawEffect() {
+    if (this.disposed || !this.effectContext) {
+      return;
+    }
     draw(
       this.effectContext,
       {
@@ -249,6 +309,9 @@ export class EraserBrush extends fabric.PencilBrush {
    * Pointer moves render through {@link _renderMove} instead.
    */
   _render(ctx: CanvasRenderingContext2D = this.canvas.getTopContext()): void {
+    if (this.disposed || !this.effectContext) {
+      return;
+    }
     super._render(ctx);
     erase(this.canvas.getContext(), ctx, this.effectContext);
     this._renderedPoints = this['_points'].length;
@@ -314,6 +377,9 @@ export class EraserBrush extends fabric.PencilBrush {
    * and the rest of the main context is already erased by it.
    */
   private _renderRegion(region: Region) {
+    if (this.disposed || !this.effectContext) {
+      return;
+    }
     const ctx = this.canvas.getTopContext();
     ctx.save();
     const transform = ctx.getTransform();
@@ -351,6 +417,10 @@ export class EraserBrush extends fabric.PencilBrush {
     pointer: fabric.Point,
     context: fabric.TEvent<fabric.TPointerEvent>
   ): void {
+    // a disposed brush must not react to pointer events nor register listeners
+    if (this.disposed) {
+      return;
+    }
     if (
       !this.eventEmitter.dispatchEvent(
         new CustomEvent('start', { detail: context, cancelable: true })
@@ -360,6 +430,8 @@ export class EraserBrush extends fabric.PencilBrush {
     }
 
     this.active = true;
+    // every gesture gets its own batch so async results can be expired
+    this.activeBatch = { id: ++this.lastBatchId };
 
     this.eventEmitter.dispatchEvent(
       new CustomEvent('redraw', {
@@ -370,7 +442,13 @@ export class EraserBrush extends fabric.PencilBrush {
 
     // consider a different approach
     this._disposer = this.canvas.on('after:render', ({ ctx }) => {
-      if (ctx !== this.canvas.getContext()) {
+      // stop compositing once the gesture ended, the tool switched
+      // (listener disposed) or the brush was released
+      if (
+        this.disposed ||
+        !this.active ||
+        ctx !== this.canvas.getContext()
+      ) {
         return;
       }
       this.eventEmitter.dispatchEvent(
@@ -395,6 +473,7 @@ export class EraserBrush extends fabric.PencilBrush {
     context: fabric.TEvent<fabric.TPointerEvent>
   ): void {
     if (
+      this.disposed ||
       !this.active ||
       !this.eventEmitter.dispatchEvent(
         new CustomEvent('move', { detail: context, cancelable: true })
@@ -419,8 +498,14 @@ export class EraserBrush extends fabric.PencilBrush {
    * @override run if active, dispose of {@link drawEffect} listener
    */
   onMouseUp(context: fabric.TEvent<fabric.TPointerEvent>): boolean {
+    if (this.disposed) {
+      return false;
+    }
     this.active && super.onMouseUp(context);
     this.active = false;
+    // keep `activeBatch` around: the gesture's commit (and any asynchronous
+    // work it spawned) still identifies through it. It is replaced on the
+    // next pointer down and invalidated by {@link dispose}.
     this._disposer?.();
     delete this._disposer;
     return false;
@@ -455,13 +540,56 @@ export class EraserBrush extends fabric.PencilBrush {
     return path;
   }
 
-  async commit({
-    path,
-    targets,
-  }: EventDetailMap['end']): Promise<Map<fabric.FabricObject, fabric.Path>> {
+  /**
+   * The batch of the gesture currently in progress, if any.
+   * The same instance is exposed on the {@link EventDetailMap.end} event.
+   */
+  getCurrentBatch(): ErasingBatch | undefined {
+    return this.activeBatch;
+  }
+
+  /**
+   * @returns `true` when `batch` no longer represents the latest state:
+   * a newer gesture started, the brush was disposed, or the batch is unknown.
+   *
+   * Asynchronous work spawned by a commit (e.g. transparency detection) must
+   * discard its results when this returns `true`, otherwise an old round could
+   * remove an object that a newer round already redrew.
+   */
+  isBatchStale(batch: ErasingBatch): boolean {
+    return this.disposed || batch.id !== this.lastBatchId;
+  }
+
+  /**
+   * Whether the brush was released via {@link dispose}.
+   */
+  isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  async commit(
+    {
+      path,
+      targets,
+    }: Pick<EventDetailMap['end'], 'path' | 'targets'>,
+    batch: ErasingBatch = this.activeBatch ?? { id: ++this.lastBatchId }
+  ): Promise<Map<fabric.FabricObject, fabric.Path>> {
+    const { canvas } = this;
+    // a target may have been removed (e.g. by an earlier async round) before
+    // this commit runs; never append clip paths to detached objects.
+    // a disposed brush must not mutate the tree at all.
+    const isAttached = (object: fabric.FabricObject) =>
+      object === canvas.backgroundImage ||
+      object === canvas.overlayImage ||
+      !!object.group ||
+      canvas.getObjects().includes(object);
+    const liveTargets =
+      this.disposed || this.isBatchStale(batch)
+        ? []
+        : targets.filter(isAttached);
     return new Map(
       await Promise.all([
-        ...targets.map(async (object) => {
+        ...liveTargets.map(async (object) => {
           return [object, await eraseObject(object, path)] as const;
         }),
         ...(
@@ -480,7 +608,13 @@ export class EraserBrush extends fabric.PencilBrush {
             ],
           ] as const
         )
-          .filter(([object]) => !!object?.erasable)
+          .filter(
+            ([object]) =>
+              !!object?.erasable &&
+              !this.disposed &&
+              !this.isBatchStale(batch) &&
+              isAttached(object)
+          )
           .map(async ([object, vptFlag]) => {
             return [
               object,
@@ -495,6 +629,9 @@ export class EraserBrush extends fabric.PencilBrush {
    * @override handle events
    */
   _finalizeAndAddPath(): void {
+    if (this.disposed) {
+      return;
+    }
     const points = this['_points'];
 
     if (points.length < 2) {
@@ -508,16 +645,19 @@ export class EraserBrush extends fabric.PencilBrush {
 
     const path = this.createPath(this.convertPointsToSVGPath(points));
     const targets = walk(this.canvas.getObjects(), path);
+    // the gesture's batch, minted on pointer down; always defined here
+    const batch = this.activeBatch ?? { id: ++this.lastBatchId };
 
     this.eventEmitter.dispatchEvent(
       new CustomEvent('end', {
         detail: {
           path,
           targets,
+          batch,
         },
         cancelable: true,
       })
-    ) && this.commit({ path, targets });
+    ) && this.commit({ path, targets }, batch);
 
     this.canvas.clearContext(this.canvas.contextTop);
     this.canvas.requestRenderAll();
@@ -525,11 +665,44 @@ export class EraserBrush extends fabric.PencilBrush {
     this._resetShadow();
   }
 
+  /**
+   * Explicit release of the brush.
+   *
+   * Call it when the brush is replaced (tool switch) or when the owning
+   * component unmounts. After disposal:
+   * - pointer events are ignored and no `after:render` listener remains
+   * - the effect canvas is reset to a zero size and dereferenced
+   * - every batch minted so far becomes stale, so pending asynchronous
+   *   results (e.g. transparency detection) are discarded
+   *
+   * Safe to call repeatedly.
+   */
   dispose() {
-    const { canvas } = this.effectContext;
-    // prompt GC
-    canvas.width = canvas.height = 0;
-    // release ref?
-    // delete this.effectContext
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+    this.active = false;
+    this.activeBatch = undefined;
+    // invalidate every batch handed out so far
+    this.lastBatchId = -1;
+    // remove the after:render listener of an interrupted gesture
+    this._disposer?.();
+    delete this._disposer;
+    // drop all user listeners so nothing can react to a dead brush
+    this.listeners.forEach((set, type) => {
+      set.forEach(({ cb, options }) =>
+        this.eventEmitter.removeEventListener(type, cb, options)
+      );
+      set.clear();
+    });
+    this.listeners.clear();
+    // prompt GC and release the effect canvas reference
+    const el = this.effectContext?.canvas;
+    if (el) {
+      el.width = 0;
+      el.height = 0;
+    }
+    this.effectContext = undefined as unknown as CanvasRenderingContext2D;
   }
 }

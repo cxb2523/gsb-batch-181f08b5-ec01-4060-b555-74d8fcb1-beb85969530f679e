@@ -160,6 +160,7 @@ export default function FabricPage() {
     if (!canvas) {
       return;
     }
+    const previous = canvas.freeDrawingBrush;
     const brush = (canvas.freeDrawingBrush =
       tool === 'draw'
         ? new fabric.PencilBrush(canvas)
@@ -167,10 +168,20 @@ export default function FabricPage() {
     brush.width = 30;
     brush instanceof EraserBrush && (brush.inverted = tool === 'undo');
     canvas.isDrawingMode = tool !== 'select';
-    return canvas.on(
+    // release the replaced brush: removes its after:render listener,
+    // user listeners and effect canvas so nothing lingers across tool switches
+    if (previous instanceof EraserBrush && previous !== brush) {
+      previous.dispose();
+    }
+    const disposePathCreated = canvas.on(
       'path:created',
       ({ path }) => tool === 'draw' && (path.erasable = true),
     );
+    return () => {
+      disposePathCreated();
+      const current = canvas.freeDrawingBrush;
+      current instanceof EraserBrush && current.dispose();
+    };
   }, [ref, tool]);
 
   useEffect(() => {
@@ -186,16 +197,28 @@ export default function FabricPage() {
     const eraser = canvas.freeDrawingBrush;
     return eraser.on('end', async (e) => {
       e.preventDefault();
-      const res = await eraser.commit(e.detail);
+      const { batch } = e.detail;
+      const res = await eraser.commit(e.detail, batch);
       console.log(res);
       const transparent = await Promise.all(
         e.detail.targets.map(
           async (target) => [target, await isTransparent(target)] as const,
         ),
       );
+      // a newer erasing round, a tool switch (brush disposed) or component
+      // unmount invalidates this round: its detection results must not remove
+      // objects that may have been redrawn in the meantime
+      if (eraser.isBatchStale(batch) || eraser.isDisposed()) {
+        return;
+      }
       const fullyErased = transparent
         .filter(([, transparent]) => transparent)
-        .map(([object]) => object);
+        .map(([object]) => object)
+        // never remove an object another round detached or re-added meanwhile
+        .filter(
+          (object) =>
+            !object.group && canvas.getObjects().includes(object),
+        );
       fullyErased.forEach((object) => (object.parent || canvas).remove(object));
       canvas.requestRenderAll();
       fullyErased.length &&

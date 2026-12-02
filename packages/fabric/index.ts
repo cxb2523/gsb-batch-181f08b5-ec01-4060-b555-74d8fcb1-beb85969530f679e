@@ -5,6 +5,7 @@ export {
   eraseCanvasDrawable,
   eraseObject,
   EraserBrush,
+  type ErasingBatch,
   type ErasingEvent,
   type ErasingEventType,
 } from './src/EraserBrush.js';
