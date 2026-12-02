@@ -48,6 +48,12 @@ export interface LevelSource {
    * second orb a twin instead.
    */
   twin?(): LevelSource;
+  /**
+   * Snap the source's own envelope back to silence immediately. A source
+   * that is stopped or replaced keeps no residue this way: the next reader
+   * starts from a zero level instead of a decaying tail.
+   */
+  reset?(): void;
 }
 
 const EDGES = [90, 350, 1100, 2800, 7000];
@@ -84,6 +90,13 @@ export class AnalyserLevels implements LevelSource {
 
   twin(): LevelSource {
     return new AnalyserLevels(this.analyser);
+  }
+
+  /** Back to the unused-reader state, so a later run starts from silence. */
+  reset() {
+    this.env = [0, 0, 0, 0];
+    this.floor = [1, 1, 1, 1];
+    this.peak = [0, 0, 0, 0];
   }
 
   read(dt: number): OrbLevels {
@@ -126,8 +139,9 @@ function audioContext(): AudioContext {
   return context;
 }
 
-/* An element can be connected to Web Audio only once, so its analyser is kept. */
-const elementAnalysers = new WeakMap<HTMLMediaElement, AnalyserNode>();
+/* An element can be connected to Web Audio only once, so its analyser (and
+   the MediaElementSource tied to it) is kept until the element goes away. */
+const elementAnalysers = new WeakMap<HTMLMediaElement, { analyser: AnalyserNode; source: MediaElementAudioSourceNode }>();
 
 /**
  * An analyser on an <audio> element that still plays through the speakers.
@@ -137,7 +151,7 @@ export function analyserForElement(element: HTMLMediaElement): AnalyserNode {
   const existing = elementAnalysers.get(element);
   if (existing) {
     audioContext();
-    return existing;
+    return existing.analyser;
   }
   const ctx = audioContext();
   const source = ctx.createMediaElementSource(element);
@@ -146,8 +160,21 @@ export function analyserForElement(element: HTMLMediaElement): AnalyserNode {
   analyser.smoothingTimeConstant = 0.55;
   source.connect(analyser);
   analyser.connect(ctx.destination);
-  elementAnalysers.set(element, analyser);
+  elementAnalysers.set(element, { analyser, source });
   return analyser;
+}
+
+/**
+ * Release an element's Web Audio connection. An element can only ever get one
+ * MediaElementAudioSourceNode, so this is for when the element itself is
+ * discarded — never between pause and play of the same element.
+ */
+export function disconnectElement(element: HTMLMediaElement) {
+  const entry = elementAnalysers.get(element);
+  if (!entry) return;
+  entry.source.disconnect();
+  entry.analyser.disconnect();
+  elementAnalysers.delete(element);
 }
 
 /** The microphone, analysed and not played back. `stop()` releases it. */
@@ -250,6 +277,10 @@ export class SimulatedVoice implements LevelSource {
     copy.t = this.t;
     copy.env = [...this.env] as Bands;
     return copy;
+  }
+
+  reset() {
+    this.env = [0, 0, 0, 0];
   }
 
   read(dt: number): OrbLevels {

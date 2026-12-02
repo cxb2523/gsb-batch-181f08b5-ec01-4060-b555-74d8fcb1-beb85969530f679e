@@ -250,6 +250,18 @@ class OrbRenderer {
     }
   }
 
+  /**
+   * Discard one view's liquid so its next frame binds the still texture and
+   * its next voice grows a fresh liquid from zero. Only this view's state is
+   * destroyed; the other views keep theirs on the shared context untouched.
+   */
+  resetLiquid(view: OrbView) {
+    const liquid = this.liquids.get(view);
+    if (!liquid) return;
+    this.fluid?.destroy(liquid);
+    this.liquids.delete(view);
+  }
+
   /** Redraw every view once (a token, a motion preference or the context changed). */
   invalidate() {
     for (const view of this.views) view.dirty = true;

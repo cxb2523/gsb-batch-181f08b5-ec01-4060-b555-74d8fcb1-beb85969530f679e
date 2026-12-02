@@ -46,6 +46,13 @@ interface VoiceOrbProps {
   /** Called with the levels every drawn frame (the board's meters). */
   onFrame?: (meter: OrbMeter) => void;
   /**
+   * A counter that, whenever it changes to a positive value, snaps the orb's
+   * voice-driven state (bands, levels, liquid) to zero immediately — no
+   * waiting for the release easing. Used when its sound source is stopped or
+   * replaced, so a new source always starts from a still orb.
+   */
+  resetTick?: number;
+  /**
    * A painted image of a ball to move instead of the procedural field (the
    * artwork shader). The image must be same-origin or served with CORS.
    */
@@ -137,10 +144,14 @@ export default function VoiceOrb({
   label,
   onFrame,
   artwork,
+  resetTick = 0,
 }: VoiceOrbProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewRef = useRef<OrbView | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
+  // Populated by the mount effect: snaps every voice-driven value to zero and
+  // throws the view's liquid away, without touching the other views.
+  const resetRef = useRef<(() => void) | null>(null);
   const [fallback, setFallback] = useState(false);
 
   const stops: OrbStops = useMemo(() => {
@@ -259,6 +270,19 @@ export default function VoiceOrb({
     };
     viewRef.current = view;
 
+    // A hard stop: the heard envelope goes to zero this frame and the view's
+    // liquid is thrown away, so the next source builds its own from stillness.
+    // Only this view's liquid is destroyed; other views keep theirs.
+    resetRef.current = () => {
+      cur.bands = [0, 0, 0, 0] as Bands;
+      cur.level = 0;
+      cur.input = 0;
+      cur.talk = 0;
+      renderer.resetLiquid(view);
+      view.dirty = true;
+      renderer.wake();
+    };
+
     // Buffer at the display's pixels, capped at 2x.
     const resize = () => {
       const rect = canvas.getBoundingClientRect();
@@ -288,6 +312,7 @@ export default function VoiceOrb({
       watcher.disconnect();
       renderer.unregister(view);
       viewRef.current = null;
+      resetRef.current = null;
     };
     // The view reads props through the ref; it is built once per mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -322,6 +347,12 @@ export default function VoiceOrb({
     view.dirty = true;
     getOrbRenderer()?.wake();
   }, [variant, state, stops, params, resolvedSeed, voice, caller]);
+
+  // A source was stopped or replaced: snap to zero at once instead of letting
+  // the old envelope and liquid decay over the next frames.
+  useEffect(() => {
+    if (resetTick > 0) resetRef.current?.();
+  }, [resetTick]);
 
   const style = {
     "--orb-size": size,

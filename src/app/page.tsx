@@ -52,6 +52,7 @@ import {
   AnalyserLevels,
   SimulatedVoice,
   analyserForElement,
+  disconnectElement,
   openMicrophone,
   openTabAudio,
   type LevelSource,
@@ -178,11 +179,18 @@ export default function VoiceOrbPage() {
   const [linkClip, setLinkClip] = useState<Clip | null>(null);
   const [linkStatus, setLinkStatus] = useState<LinkStatus>("idle");
   const [tabHeard, setTabHeard] = useState<boolean | null>(null);
+  // Bumped on every hard stop: the stage and preview orbs snap their
+  // envelopes and liquids to zero at once, instead of decaying them.
+  const [resetTick, setResetTick] = useState(0);
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const youtube = useRef<YouTubeControls | null>(null);
   const micStop = useRef<(() => void) | null>(null);
   const tabStop = useRef<(() => void) | null>(null);
+  // The latest level sources handed to the orbs, so a hard stop can reset
+  // their own envelopes too (a paused analyser would otherwise keep its tail).
+  const voiceRef = useRef<LevelSource | null>(null);
+  const callerRef = useRef<LevelSource | null>(null);
   // A file just chosen plays as soon as its element is in.
   const playNext = useRef(false);
   const meterRefs = useRef<(HTMLSpanElement | null)[]>([]);
@@ -229,6 +237,27 @@ export default function VoiceOrbPage() {
     setPlaying(false);
   }, []);
 
+  // Keep refs to the live sources so a hard stop can silence their envelopes.
+  useEffect(() => {
+    voiceRef.current = voice;
+  }, [voice]);
+  useEffect(() => {
+    callerRef.current = caller;
+  }, [caller]);
+
+  /**
+   * The one hard stop every source change and every Play→Pause goes through:
+   * the sources' own envelopes snap to silence, and the orbs that show them
+   * (stage and preview) snap their levels and liquid to zero immediately.
+   * Other orbs on the shared context are not part of this source and keep
+   * moving, because each view's liquid is reset by itself.
+   */
+  const hardReset = useCallback(() => {
+    voiceRef.current?.reset?.();
+    callerRef.current?.reset?.();
+    setResetTick((tick) => tick + 1);
+  }, []);
+
   // Until something real plays, a simulated voice speaks for the agent and
   // another for the caller, so every state has something to show. Play swaps
   // in the real one; the microphone replaces the caller.
@@ -237,18 +266,22 @@ export default function VoiceOrbPage() {
     setCaller(source === "microphone" ? null : new SimulatedVoice(11, 0.85));
   }, [source, clip?.src, video?.id]);
 
-  // Leaving a source releases it and settles the orb.
+  // Leaving a source releases it and settles the orb. The old source's
+  // envelope and liquid are snapped to zero, so the next source starts from a
+  // still orb instead of inheriting the old one's tail.
   useEffect(() => {
     pauseAll();
     setState((current) => (current === "talking" || current === "listening" ? "ready" : current));
     if (source !== "microphone") stopMic();
     if (source !== "link") stopTab();
-  }, [source, pauseAll, stopMic, stopTab]);
+    hardReset();
+  }, [source, pauseAll, stopMic, stopTab, hardReset]);
 
   useEffect(
     () => () => {
       stopMic();
       stopTab();
+      if (audioRef.current) disconnectElement(audioRef.current);
     },
     [stopMic, stopTab],
   );
@@ -256,6 +289,15 @@ export default function VoiceOrbPage() {
   // A replaced file or link frees its object URL.
   useEffect(() => (file ? () => URL.revokeObjectURL(file.src) : undefined), [file]);
   useEffect(() => (linkClip ? () => URL.revokeObjectURL(linkClip.src) : undefined), [linkClip]);
+
+  // The <audio> element is replaced per clip: release its Web Audio
+  // connection when it leaves the page, so an old element keeps no analyser.
+  useEffect(
+    () => () => {
+      if (audioRef.current) disconnectElement(audioRef.current);
+    },
+    [clip?.src],
+  );
 
   const startClip = useCallback(async () => {
     const audio = audioRef.current;
@@ -277,6 +319,7 @@ export default function VoiceOrbPage() {
 
   const takeFile = (chosen: File) => {
     pauseAll();
+    hardReset();
     setSource("file");
     setFileError(false);
     setFile({ src: URL.createObjectURL(chosen), title: chosen.name });
@@ -289,7 +332,13 @@ export default function VoiceOrbPage() {
     pauseAll();
     stopTab();
     if (!parsed) {
+      // Nothing playable remains: clear the old link's track and object URL
+      // and put the orb back to a no-input still, matching the error shown.
+      setLink(null);
+      setLinkClip(null);
+      setLinkTitle(null);
       setLinkStatus("invalid");
+      hardReset();
       return;
     }
     if (parsed.kind === "youtube") {
@@ -307,14 +356,25 @@ export default function VoiceOrbPage() {
       setLinkTitle(loaded.title);
       setLinkStatus("idle");
     } catch (error) {
+      // A CORS refusal or a non-audio response: the previous link's object
+      // URL and track are dropped and the orb returns to stillness, so the
+      // visible error and the orb's state never disagree.
+      setLink(null);
+      setLinkClip(null);
+      setLinkTitle(null);
       setLinkStatus(error instanceof LinkError ? error.reason : "blocked");
+      hardReset();
     }
   };
 
   const toggleMic = async () => {
     if (micOn) {
       stopMic();
+      // No caller remains: drop the mic's reader and snap its heard levels
+      // and the liquid to zero immediately.
+      setCaller(null);
       setState("ready");
+      hardReset();
       return;
     }
     try {
@@ -325,7 +385,11 @@ export default function VoiceOrbPage() {
       setMicDenied(false);
       setState("listening");
     } catch {
+      // Refused (or unavailable): no input drives the orb, so it must sit
+      // still while the panel shows the denied message.
+      setCaller(null);
       setMicDenied(true);
+      hardReset();
     }
   };
 
@@ -344,6 +408,9 @@ export default function VoiceOrbPage() {
           tabStop.current = null;
           setTabHeard(false);
           setVoice(new SimulatedVoice(1));
+          // The shared tab ended from the browser UI: the heard levels stop
+          // at once and the orb falls back to the simulated voice from still.
+          hardReset();
         });
         tabStop.current = tab.stop;
         setVoice(new AnalyserLevels(tab.analyser));
@@ -363,11 +430,17 @@ export default function VoiceOrbPage() {
     } else if (ytState === YT_PAUSED) {
       setPlaying(false);
       setState((current) => (current === "talking" ? "ready" : current));
+      // Pause releases the tab share and leaves the orb still; Play asks for
+      // the share again, so the stopped share never outlives the playback.
+      stopTab();
+      hardReset();
     } else if (ytState === YT_ENDED) {
       setPlaying(false);
       setState("settled");
+      stopTab();
+      hardReset();
     }
-  }, []);
+  }, [hardReset, stopTab]);
 
   const togglePlay = async () => {
     if (source === "microphone") return toggleMic();
@@ -495,6 +568,7 @@ export default function VoiceOrbPage() {
                     // Shrinks with a phone's width rather than overflowing it.
                     size="min(320px, 70vw)"
                     label={`${palette.name} orb, ${state}`}
+                    resetTick={resetTick}
                   />
                 </div>
                 <button
@@ -605,13 +679,21 @@ export default function VoiceOrbPage() {
               onPause={() => {
                 setPlaying(false);
                 setState((current) => (current === "talking" ? "ready" : current));
+                // The clip stopped: its tail must not keep moving the liquid.
+                hardReset();
               }}
               onEnded={() => {
                 setPlaying(false);
                 setState("settled");
+                hardReset();
               }}
               onError={() => {
-                if (source === "file") setFileError(true);
+                if (source === "file") {
+                  setFileError(true);
+                  // Nothing can drive the orb from an unplayable file: settle
+                  // it to stillness so it matches the shown error.
+                  hardReset();
+                }
               }}
             />
           )}
@@ -729,6 +811,7 @@ export default function VoiceOrbPage() {
                 params={params}
                 size="176px"
                 onFrame={onFrame}
+                resetTick={resetTick}
               />
             </div>
             <div className={styles.levels}>
