@@ -8,7 +8,7 @@
 
 import { ensureReady, getContext, getDestination } from "./context";
 import { createReverb, createShimmer, shimmerTail } from "./effects";
-import type { Envelope, Filter, NoiseColor, NoiseSource, OscillatorSource, Patch, Source } from "./patch";
+import type { Envelope, Filter, Layer, NoiseColor, NoiseSource, OscillatorSource, Patch, Source } from "./patch";
 import { layersOf } from "./patch";
 
 const SILENCE = 0.0001;
@@ -210,22 +210,33 @@ function buildFilter(
   return node;
 }
 
+// The time one layer occupies on the recipe timeline AFTER its onset: the envelope's
+// attack/decay/release span (the synth's default envelope rings for 0.5s) plus the longest
+// tail its effects can ring for. Shared by patchDuration and the timeline-reversing
+// invertPatch so the mirror uses exactly the durations the renderer schedules against.
+export function layerDuration(layer: Layer): number {
+  const env = layer.envelope;
+  const envDur = env ? (env.attack ?? 0) + env.decay + (env.release ?? 0) : 0.5;
+  const fxTail = (layer.effects ?? []).reduce(
+    (max, e) =>
+      e.type === "reverb"
+        ? Math.max(max, e.decay ?? 0.5)
+        : e.type === "delay"
+          ? Math.max(max, shimmerTail(e))
+          : max,
+    0,
+  );
+  return envDur + fxTail;
+}
+
+// Scheduled content span of the recipe: the latest layer's onset plus its own span. This is
+// the horizon a timeline reversal mirrors around; patchDuration adds the fixed render margin.
+export function patchContentDuration(patch: Patch): number {
+  return Math.max(...layersOf(patch).map((layer) => (layer.delay ?? 0) + layerDuration(layer)));
+}
+
 export function patchDuration(patch: Patch): number {
-  const durations = layersOf(patch).map((layer) => {
-    const env = layer.envelope;
-    const envDur = env ? (env.attack ?? 0) + env.decay + (env.release ?? 0) : 0.5;
-    const fxTail = (layer.effects ?? []).reduce(
-      (max, e) =>
-        e.type === "reverb"
-          ? Math.max(max, e.decay ?? 0.5)
-          : e.type === "delay"
-            ? Math.max(max, shimmerTail(e))
-            : max,
-      0,
-    );
-    return (layer.delay ?? 0) + envDur + fxTail;
-  });
-  return Math.max(...durations) + 0.15;
+  return patchContentDuration(patch) + 0.15;
 }
 
 export function renderPatch(

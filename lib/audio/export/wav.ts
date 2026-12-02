@@ -41,6 +41,16 @@ export function trimAndFade(samples: Float32Array, sampleRate: number): Float32A
   return out;
 }
 
+// Time-reverse a rendered sample stream without touching the source buffer: returns a new
+// array with samples[n-1], ..., samples[0]. The transition export derives its reverse WAV
+// from the SAME volume-baked render as the forward one, so reversal is exact at the sample
+// level (loudness and peak mirror included) rather than a re-approximated recipe render.
+export function reverseSamples(samples: Float32Array): Float32Array {
+  const reversed = samples.slice();
+  reversed.reverse();
+  return reversed;
+}
+
 function writeAscii(view: DataView, offset: number, text: string) {
   for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
 }
