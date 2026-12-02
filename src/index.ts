@@ -1,6 +1,11 @@
 export { BVHBuilder } from './core/BVHBuilder';
+export type { SplatBuildInput } from './core/BVHBuilder';
 export type { AABB, BVHNode, BVHOptions } from './core/types';
 export { SplatRaycaster } from './raycast/SplatRaycaster';
 export type { Ray, RaycastHit } from './raycast/SplatRaycaster';
 export { expandBits, calculateMortonCode } from './core/morton';
 export { computeBVHMetrics, type BVHMetrics } from './core/metrics';
+export { buildCPUTree } from './core/cpuBVH';
+export type { CPUTree } from './core/cpuBVH';
+export { SplatLODTileManager } from './core/SplatLODTileManager';
+export type { SplatTileDescriptor } from './core/SplatLODTileManager';

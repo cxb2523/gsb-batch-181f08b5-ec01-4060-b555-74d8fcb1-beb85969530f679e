@@ -17,8 +17,8 @@ export class SplatRaycaster {
    */
   public intersectBox(
     ray: Ray,
-    boxMin: [number, number, number],
-    boxMax: [number, number, number]
+    boxMin: ArrayLike<number>,
+    boxMax: ArrayLike<number>
   ): number | null {
     let tmin = -Infinity;
     let tmax = Infinity;
