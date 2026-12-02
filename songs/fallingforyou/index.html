@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Procedural CRT code-editor lyric visualizer for fallingforyou, built by ryo-builds.">
+<meta name="author" content="ryo-builds">
+<title>fallingforyou · lyric code</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,600;0,800;1,400&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../engine/lyric-code.css">
+<style>
+  #term .pink { color: #ff9cc8; font-weight: 700; text-shadow: 0 0 .6em rgba(255,140,190,.5); }
+  #term .ans  { color: #ffffff; font-weight: 800; text-shadow: 0 0 .5em rgba(255,255,255,.35); }
+</style>
+</head>
+<body>
+<script>
+  // Song configuration for the Lyric Code engine (35.8s excerpt, 1:52.4 -> 2:28.2).
+  // Supply your own local audio.mp3 in this folder or drag-and-drop an MP3 onto the window;
+  // if no audio file is present, the visualizer runs on its internal clock.
+  window.SONG = {
+    title: "fallingforyou", artist: "The 1975",
+    audio: "audio.mp3",
+    start: -4.3,
+    shake: 0.9, typos: true,
+    colors: { accent: "#ff8fbf", cursor: "#ffffff", keys: "205,205,228", glow: "255,160,205" },
+    tabs: ["fallingforyou.js", "your_coat.ts", "smoke.css", "between_the_lines.md"], file: "fallingforyou.js",
+    problems: "0 replies",
+    intro: [
+      { at: -3.6, code: [{ c: "cm", s: "/** fallingforyou.js · the 1975 // ryo-builds */" }] },
+      { at: -2.5, code: [{ c: "kw", s: "import" }, { c: "pu", s: " { " }, { c: "key", s: "you" }, { c: "pu", s: " } " }, { c: "kw", s: "from" }, { c: "pu", s: " " }, { c: "str", s: '"./your_coat"' }, { c: "pu", s: ";" }] },
+      { at: -1.3, code: [{ c: "cm", s: "// TODO: say it before the song ends" }] },
+    ],
+    kinds: {
+      touch: { words: ["touched", "touch", "leg", "coat"],      col: "255,150,195", amt: 0.35, bpm: 10, style: "glow" },
+      heart: { words: ["mine", "want", "fancy"],                col: "255,70,140",  amt: 0.45, bpm: 14, thump: true },
+      smoke: { words: ["smoke", "eyes"],                        col: "205,205,220", amt: 0.6,  bpm: 6 },
+      alive: { words: ["alive"],                                col: "255,225,240", amt: 0.5,  bpm: 18, style: "glow", hearts: 6 },
+      fine:  { words: ["fine"],                                 col: "255,90,90",   amt: 0.4,  bpm: 8 },
+      again: { words: ["again"],                                col: "170,150,255", amt: 0.3,  bpm: 4 },
+    },
+    decoys: ["again_again", "alive", "about_you", "a_change_of_heart", "between_lines", "chocolate", "cigarette", "coat_hook",
+      "eyes_closed", "fallingforyou", "fall_back", "fancy", "fine_fine", "floor", "girls", "heart_out", "it_s_fine", "leg_room",
+      "lines_between", "love_me", "maybe", "medicine", "menswear", "mine", "now", "null", "oh_caroline", "one_day", "promise",
+      "robbers", "settle_down", "sit_down", "smoke_alarm", "somebody_else", "soon", "the_city", "touch_event", "undefined",
+      "undo", "want_now", "when", "you"],
+    beats: [[0.58, .81], [3.39, .91], [6.22, 1], [9.03, .64], [9.57, .95], [11.87, .96], [14.70, .88], [17.51, .88],
+      [20.34, .86], [20.87, .76], [23.15, .82], [25.98, .76], [28.82, .8], [31.63, .81], [32.16, .9], [34.46, .49]],
+    pulse: { from: 0.58, every: 0.7057, glow: 0.28, until: 35.84 },
+    ending: {
+      mood: "happy", after: 0.25, fadeAt: 12, powerOffAt: 15,
+      script: [
+        { at: 0.0, type: "node fallingforyou.js", cps: 12, cls: "cmdline", prompt: true },
+        { at: 2.1, print: "? do you fancy sitting down with me?  (y/N)", cls: "cmdline",
+          hit: { amt: 0.2, red: 0.25, col: "255,150,195" }, status: '<span class="bad">1 question pending</span>' },
+        { at: 3.5, type: "> maybe", cps: 4, cls: "ans" },
+        { at: 6.0, print: "still falling for you...", cls: "pink",
+          hit: { amt: 0.3, red: 0.45, col: "255,110,170" }, status: '<span class="good" style="color:#ff9cc8">1 crush (unresolved)</span>', hearts: 16 },
+        { at: 7.6, type: "// i think i'm falling", cps: 8, cls: "cmt", prompt: true },
+      ],
+    },
+    lrc: `
+[00:00.00] I'm caught on your coat again
+[00:05.10] You said, "Oh, no, it's fine"
+[00:08.45] I read between the lines
+[00:10.72] And touched your leg again
+[00:13.05] Again
+[00:15.95] I'll take it one day at a time
+[00:19.88] Soon you will be mine
+[00:22.10] Oh, but I want you now
+[00:24.82] I want you now
+[00:27.75] When the smoke gets in your eyes
+[00:30.96] You look so alive
+[00:33.55] Do you fancy sitting down
+[00:35.84]`,
+  };
+</script>
+<script src="../../engine/lyric-code.js"></script>
+</body>
+</html>
