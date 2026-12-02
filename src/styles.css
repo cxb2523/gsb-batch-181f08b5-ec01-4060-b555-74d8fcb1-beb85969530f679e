@@ -96,11 +96,74 @@ body {
 
 .hint,
 .unsupported,
-.menu {
+.menu,
+.paused {
   color: #d8ffe1;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 13px;
   line-height: 1.4;
+}
+.paused[hidden] {
+  display: none;
+}
+.paused {
+  align-items: center;
+  background-color: rgba(0, 12, 4, 0.85);
+  border: 1px solid rgba(63, 255, 106, 0.5);
+  border-radius: 4px;
+  display: flex;
+  gap: 10px;
+  left: 50%;
+  padding: 8px 14px;
+  position: fixed;
+  top: 20px;
+  transform: translateX(-50%);
+  z-index: 10;
+}
+.paused__icon {
+  display: inline-block;
+  height: 14px;
+  position: relative;
+  width: 12px;
+}
+.paused__icon::before,
+.paused__icon::after {
+  background-color: #3fff6a;
+  border-radius: 1px;
+  content: '';
+  height: 14px;
+  position: absolute;
+  top: 0;
+  width: 4px;
+}
+.paused__icon::before {
+  left: 0;
+}
+.paused__icon::after {
+  right: 0;
+}
+.paused__text {
+  font-weight: bold;
+  letter-spacing: 0.15em;
+}
+.paused__hint {
+  border-left: 1px solid rgba(255, 255, 255, 0.25);
+  opacity: 0.75;
+  padding-left: 10px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .paused {
+    animation: paused-pulse 1.6s ease-in-out infinite;
+  }
+}
+@keyframes paused-pulse {
+  0%,
+  100% {
+    border-color: rgba(63, 255, 106, 0.5);
+  }
+  50% {
+    border-color: rgba(63, 255, 106, 1);
+  }
 }
 .hint {
   animation: hint 6s ease-in forwards;
@@ -256,11 +319,21 @@ kbd {
   margin-top: 12px;
   padding-top: 12px;
 }
+.menu__playback {
+  display: flex;
+  gap: 8px;
+}
+.menu .menu__action,
 .menu .menu__reset {
   border-color: rgba(255, 255, 255, 0.3);
   padding: 4px 10px;
 }
+.menu .menu__pause[aria-pressed='true'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .menu__keys {
   margin: 0;
   opacity: 0.7;
+  width: 100%;
 }

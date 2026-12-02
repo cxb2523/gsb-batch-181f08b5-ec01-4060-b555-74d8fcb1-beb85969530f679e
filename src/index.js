@@ -13,6 +13,7 @@ const MAX_STEPS_PER_FRAME = 4;
 const settings = loadSettings();
 const screenEl = document.querySelector('.screen');
 const terminalEl = document.querySelector('.terminal');
+const pausedEl = document.querySelector('.paused');
 
 class FrameRate {
   constructor() {
@@ -89,19 +90,51 @@ function makeItRain() {
   let needsLayout = true;
   let needsRender = true;
   let contextLost = false;
+  // Pause freezes the simulation clock without stopping the animation frame:
+  // resizes and setting changes are still handled and drawn while paused.
+  let paused = false;
 
   function layout() {
     renderer.resize(window.innerWidth, window.innerHeight, settings.fontSize);
     simulation = new Simulation(renderer.columns, renderer.rows, settings);
     renderer.setState(simulation.data);
+    // A new grid starts with no step debt, so a resize can never trigger a
+    // burst of catch-up steps, including after a long pause.
+    pendingSteps = 0;
     needsLayout = false;
     needsRender = true;
+  }
+
+  // Wipes the current field and generates a fresh screen of code at the
+  // current size and settings. Layout changes pending while paused are folded
+  // in, so the reset never draws a grid built for an old size.
+  function reset() {
+    if (needsLayout) {
+      layout();
+    } else {
+      simulation = new Simulation(renderer.columns, renderer.rows, settings);
+      renderer.setState(simulation.data);
+      pendingSteps = 0;
+      needsRender = true;
+    }
+  }
+
+  function setPaused(value) {
+    paused = value;
+    // Drop the time that passed while paused so the simulation resumes from
+    // the frozen frame instead of fast-forwarding through the pause.
+    lastTime = performance.now();
+    pendingSteps = 0;
+    pausedEl.hidden = !paused;
+    menu.setPaused(paused);
   }
 
   function applySettings(changed) {
     if (changed.includes('fontSize')) {
       needsLayout = true;
     } else if (changed.includes('nullStreamDensity')) {
+      // Rebuilding the streams applies Gaps immediately, even while paused;
+      // the freshly written state is drawn on the next render.
       simulation.createStreams();
       renderer.setState(simulation.data);
     }
@@ -110,10 +143,20 @@ function makeItRain() {
     needsRender = true;
   }
 
-  const menu = new Menu(settings, (changed) => {
-    applySettings(changed);
-    saveSettings(settings);
-  });
+  const menu = new Menu(
+    settings,
+    (changed) => {
+      applySettings(changed);
+      saveSettings(settings);
+    },
+    (action) => {
+      if (action === 'pause') {
+        setPaused(!paused);
+      } else if (action === 'reset') {
+        reset();
+      }
+    },
+  );
   applySettings([]);
 
   const hintEl = document.querySelector('.hint');
@@ -123,9 +166,16 @@ function makeItRain() {
   });
 
   window.addEventListener('keydown', (e) => {
-    if (e.ctrlKey || e.metaKey || e.altKey) {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) {
       return;
     }
+    // Playback keys don't fire while a menu control is focused, so a space on
+    // a button or an "r" typed into a control can't trigger them.
+    const target = e.target;
+    const inMenu =
+      target instanceof HTMLElement &&
+      target.closest('.menu') &&
+      target.tagName !== 'BODY';
     if (e.key === '/') {
       // Keeps Firefox from opening its quick find bar.
       e.preventDefault();
@@ -135,10 +185,18 @@ function makeItRain() {
       menu.close();
     } else if (e.key === 'c' || e.key === 'C') {
       hud.toggle();
+    } else if (!inMenu && e.key === ' ') {
+      // Space would otherwise scroll the page.
+      e.preventDefault();
+      setPaused(!paused);
+    } else if (!inMenu && (e.key === 'r' || e.key === 'R')) {
+      reset();
     }
   });
 
   window.addEventListener('resize', () => {
+    // Rebuilding is deferred to the next frame, which keeps running while
+    // paused, so the new grid is ready before the simulation resumes.
     needsLayout = true;
   });
 
@@ -165,18 +223,22 @@ function makeItRain() {
       layout();
     }
 
-    pendingSteps += (elapsed / 1000) * STEPS_PER_SECOND * settings.speed;
-    const steps = Math.min(Math.floor(pendingSteps), MAX_STEPS_PER_FRAME);
-    pendingSteps -= Math.floor(pendingSteps);
-    for (let i = 0; i < steps; i++) {
-      simulation.step();
-    }
-    if (steps > 0) {
-      renderer.setState(simulation.data);
-      needsRender = true;
+    if (!paused) {
+      pendingSteps += (elapsed / 1000) * STEPS_PER_SECOND * settings.speed;
+      const steps = Math.min(Math.floor(pendingSteps), MAX_STEPS_PER_FRAME);
+      pendingSteps -= Math.floor(pendingSteps);
+      for (let i = 0; i < steps; i++) {
+        simulation.step();
+      }
+      if (steps > 0) {
+        renderer.setState(simulation.data);
+        needsRender = true;
+      }
     }
 
     // The code only changes on a step, so most frames have nothing to draw.
+    // While paused the loop still renders when a layout or a setting change
+    // requests one, so resized or reconfigured frames show up immediately.
     if (needsRender) {
       renderer.render(settings);
       needsRender = false;

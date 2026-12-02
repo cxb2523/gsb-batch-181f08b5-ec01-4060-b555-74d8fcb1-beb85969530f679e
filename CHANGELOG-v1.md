@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added pause/resume (`space`) and reset (`r`) controls, with matching playback buttons in the options menu and a visible "Paused" indicator. Pausing freezes the simulation clock, so resuming continues from the paused frame without fast-forwarding through the elapsed time. Window resizes, glyph size changes, and other settings made while paused rebuild the grid, textures, and glyph atlas at the new size before the simulation resumes; resetting regenerates a fresh screen of code at the current settings.
 - Added an options menu, toggled with `/`, for speed, glyph changes, gaps, highlights, trail length, glyph size, colors, glow, highlight glow, and the pixel texture. Settings are saved in the browser.
 - Added color presets.
 - The code now adapts to screen resize and to high-density displays.

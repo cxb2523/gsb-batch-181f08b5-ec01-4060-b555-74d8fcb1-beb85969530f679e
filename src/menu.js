@@ -154,11 +154,15 @@ export class Menu {
   /**
    * @param {Object} settings Edited in place.
    * @param {Function} onChange Called with the list of keys that changed.
+   * @param {Function} [onAction] Called with a playback action
+   *   ('pause' or 'reset').
    */
-  constructor(settings, onChange) {
+  constructor(settings, onChange, onAction = () => {}) {
     this.settings = settings;
     this.onChange = onChange;
+    this.onAction = onAction;
     this.isOpen = false;
+    this.paused = false;
     this.controls = {};
     sections.forEach((section) => {
       section.controls.forEach((control) => {
@@ -178,9 +182,16 @@ export class Menu {
       </header>
       ${sections.map(sectionHtml).join('')}
       <footer class="menu__footer">
+        <div class="menu__playback">
+          <button type="button" class="menu__action menu__pause">Pause</button>
+          <button type="button" class="menu__action menu__reset-field">
+            Reset code
+          </button>
+        </div>
         <button type="button" class="menu__reset">Reset to defaults</button>
         <p class="menu__keys">
-          <kbd>/</kbd> options &nbsp; <kbd>c</kbd> frame rate
+          <kbd>/</kbd> options &nbsp; <kbd>space</kbd> pause &nbsp;
+          <kbd>r</kbd> reset &nbsp; <kbd>c</kbd> frame rate
         </p>
       </footer>`;
     document.body.append(this.el);
@@ -216,6 +227,14 @@ export class Menu {
       this.close();
       return;
     }
+    if (target.closest('.menu__pause')) {
+      this.onAction('pause');
+      return;
+    }
+    if (target.closest('.menu__reset-field')) {
+      this.onAction('reset');
+      return;
+    }
     const preset = target.closest('.menu__preset');
     let values;
     if (preset) {
@@ -232,6 +251,14 @@ export class Menu {
     Object.assign(this.settings, values);
     this.sync();
     this.onChange(changed);
+  }
+
+  // Keeps the menu button in sync with the pause state driven by the keyboard.
+  setPaused(paused) {
+    this.paused = paused;
+    const button = this.el.querySelector('.menu__pause');
+    button.textContent = paused ? 'Resume' : 'Pause';
+    button.setAttribute('aria-pressed', String(paused));
   }
 
   // Updates the inputs to match the settings.

@@ -31,7 +31,11 @@ npm run dev
 | Control | Keybinding | Description |
 |---------|------------|-------------|
 | **Toggle options** | `/` | show/hide the options menu (`Esc` also closes it) |
+| **Pause / resume** | `Space` | freeze the code and resume from the same frame, with no catch-up fast-forward. A "Paused" indicator is shown while paused; resizing the window or changing settings while paused rebuilds the grid before it resumes. |
+| **Reset code** | `R` | clear the current field and generate a fresh screen of code at the current size and settings. Also available as **Reset code** in the options menu. |
 | **Toggle HUD** | `c` | show/hide the frame rate HUD |
+
+Pause/Resume and Reset code are also available in the options menu under the playback buttons.
 
 ## Settings
 Everything in the options menu is saved in the browser and restored on the next visit. The defaults are set to look as Matrixy as possible, and live in `src/settings.js`.
