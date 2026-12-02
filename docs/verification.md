@@ -6,8 +6,9 @@ Date: 2026-08-26
 ## Repeatable repository gates
 
 - Source checks: unique DOM ids, relative deploy paths, palette shape, service-worker scope/cache constraints.
-- Unit tests: locale priority and normalization, long-side sizing, portrait/EXIF orientation, extreme ratios, real-board placement, contain/cover costs, palette-provider shape, counts, and anchors.
-- Browser tests: Chinese/English switching, bundled sample generation, Web Share and Copy Link paths, exact social-card dimensions, material-share rounding, copyable shopping lists, making-progress persistence and CSV export, 1280/390 making-layout bounds, 360/390/768/1440 onboarding bounds, desktop/mobile layouts, runtime errors, mobile tool-sheet focus behavior, 82 built-in conversion/UI regressions, a real upload → Worker → resize → PNG download path, scoped PWA cache cleanup, offline legal pages, and direct `file://` execution of the portable HTML.
+- Unit tests: locale priority and normalization, long-side sizing, portrait/EXIF orientation, extreme ratios, real-board placement, contain/cover costs, palette-provider shape, counts, and anchors; conversion-job lifecycle (normal completion, cancel, replacement, timeout, inline fallback, stale progress rejection); palette remap discriminants.
+- Browser tests: Chinese/English switching, bundled sample generation, Web Share and Copy Link paths, exact social-card dimensions, material-share rounding, copyable shopping lists, making-progress persistence and CSV export, 1280/390 making-layout bounds, 360/390/768/1440 onboarding bounds, desktop/mobile layouts, runtime errors, mobile tool-sheet focus behavior, 83 built-in conversion/UI regressions, a real upload → Worker → resize → PNG download path, scoped PWA cache cleanup, offline legal pages, and direct `file://` execution of the portable HTML.
+- Conversion lifecycle browser tests (`tests/e2e/conversion-lifecycle.spec.js`): normal completion, mid-conversion cancel (worker termination and pixel-buffer release, ready state restored), rapid palette switching (single remapped grid, counts consistent), and a palette switch requested mid-conversion applying only after the result lands.
 - Build: Vite PWA assets plus a single-file HTML with inlined JavaScript/CSS and SHA-256 output.
 
 Run all gates with:

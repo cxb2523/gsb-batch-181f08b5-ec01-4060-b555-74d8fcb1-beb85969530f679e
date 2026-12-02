@@ -421,17 +421,8 @@
 
         <section class="panel-section" id="paletteSection">
           <div class="section-head"><h2 data-i18n="palette.title">色板</h2><small id="paletteCountLabel" data-i18n="palette.countAll">221 色 · 9 系列</small></div>
-          <div class="palette-mode" role="group" aria-label="色板范围" data-i18n-aria="aria.paletteRange">
-            <button class="segment-button" type="button" data-palette-mode="mard221" aria-pressed="true" data-i18n="palette.provider">MARD 兼容基础 221 色</button>
-          </div>
-          <div class="palette-series" role="group" aria-label="按色系筛选" data-i18n-aria="aria.paletteSeries">
-            <button type="button" data-palette-series="all" aria-pressed="true" data-i18n="palette.all">全部</button>
-            <button type="button" data-palette-series="A">A</button><button type="button" data-palette-series="B">B</button>
-            <button type="button" data-palette-series="C">C</button><button type="button" data-palette-series="D">D</button>
-            <button type="button" data-palette-series="E">E</button><button type="button" data-palette-series="F">F</button>
-            <button type="button" data-palette-series="G">G</button><button type="button" data-palette-series="H">H</button>
-            <button type="button" data-palette-series="M">M</button>
-          </div>
+          <div class="palette-mode" id="paletteProviderList" role="group" aria-label="色板范围" data-i18n-aria="aria.paletteRange"></div>
+          <div class="palette-series" id="paletteSeriesList" role="group" aria-label="按色系筛选" data-i18n-aria="aria.paletteSeries"></div>
           <div class="palette-tools"><input id="paletteSearch" type="search" placeholder="搜索色号或名称" aria-label="搜索色板" data-i18n-placeholder="palette.search" data-i18n-aria="aria.searchPalette"></div>
           <div class="palette-grid" id="paletteGrid"></div>
           <p class="palette-note" data-i18n="palette.note">当前提供 MARD 兼容基础 221 色号（A/B/C/D/E/F/G/H/M）。H1 为透明色，只允许手动画入；普通图片自动匹配 220 个实色，并将白色锁定 H2、黑色锁定 H7。HEX 是屏幕参考值，实体仍以同品牌实物色卡与批次为准。</p>

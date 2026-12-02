@@ -41,6 +41,30 @@ Two real Adapters justify this Seam:
 
 Both Adapters must enforce stale-result rejection and the same result validation.
 
+The implemented job lifecycle lives in `src/core/conversion-job.js`:
+
+- Each `start()` issues a monotonically increasing task id and immediately cancels
+  the previous job (terminating its Worker, clearing its watchdog, and releasing
+  its RGBA copies).
+- A result, error, or progress update is applied only when its id is still the
+  latest task. A job that was replaced or cancelled settles permanently and its
+  late Worker message is ignored.
+- Cancellation and replacement are observable through `inspect()`
+  (`busy`, `hasWorker`, `pendingPixelBytes`), which the end-to-end lifecycle
+  tests read via `window.__beadStudio`.
+
+### Palette-switch semantics
+
+`src/core/palette-switch.js` remaps an existing grid when the active palette
+changes: every cell index is translated to the nearest color of the new palette
+(one memoized lookup per source color), and a cell with no representable target
+is cleared rather than left pointing at a missing code. A switch requested while
+a conversion is running is deferred and applied to the freshly produced grid
+before it is committed, so the canvas, material counts, and history entry always
+share one palette. Snapshots record the provider id so undo/redo restores both
+the cells and the palette that produced their indices.
+
+
 ### PaletteCatalog
 
 Interface: obtain a versioned palette by id, validate a code, and expose provenance. The Implementation owns aliases, transparent-code policy, exact RGB/HEX data, and future palette migrations.

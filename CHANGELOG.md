@@ -2,6 +2,16 @@
 
 All notable changes are documented here. The project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **Cancellable conversion lifecycle**: each conversion is now a job with its own id. Starting a new conversion, cancelling, or replacing a job terminates its Worker, clears its watchdog, and drops its pixel buffers. Results, errors, and progress from a superseded job are discarded, so canvas, material counts, and export always come from one committed result.
+- **Palette switching with remap**: switching the active palette remaps an existing pattern's cells to the nearest colors of the new palette and refreshes material counts. Switching during a conversion defers the change until the in-flight result lands, then applies it to that result; a stale palette is never mixed into the canvas. New built-in CC0 example palettes (`starter-12`, `monochrome-8`) are registered alongside the base 221 set.
+- Read-only diagnostics (`window.__beadStudio`) behind `?e2e=1`, plus unit and browser tests covering normal completion, mid-conversion cancel, and rapid palette switching (including worker termination and stale-result rejection).
+
+### Fixed
+- Undo/redo after a palette switch restores both the cells and the palette that produced their indices.
+
 ## [1.5.2] - 2026-11-28
 
 ### Fixed

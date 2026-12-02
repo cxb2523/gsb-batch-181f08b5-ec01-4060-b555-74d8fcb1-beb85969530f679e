@@ -33,7 +33,7 @@ import {
   triggerMobileHaptic,
 } from './adapters/anna-runtime.js';
 import { LEGACY_64_HEX } from './palettes/mard221.js';
-import { DEFAULT_PALETTE_PROVIDER_ID, getPaletteProvider } from './palettes/catalog.js';
+import { DEFAULT_PALETTE_PROVIDER_ID, PALETTE_PROVIDER_ORDER, getPaletteProvider } from './palettes/catalog.js';
 import SAMPLE_IMAGE_URL from '../tests/fixtures/rocket-badge.png?inline';
 import {
   applyDocumentTranslations,
@@ -45,6 +45,8 @@ import {
   setLocale,
   t,
 } from './i18n/index.js';
+import { createConversionJobManager } from './core/conversion-job.js';
+import { remapGridToPalette } from './core/palette-switch.js';
 
     'use strict';
 
@@ -55,9 +57,16 @@ import {
     const BUILD_DATE = '2026-11-28';
     const DRAFT_KEY = 'bead-grid-studio:draft:v2';
     const WORKER_TIMEOUT_MS = 12000;
-    const PALETTE_PROVIDER = getPaletteProvider(DEFAULT_PALETTE_PROVIDER_ID);
-    const PALETTE = PALETTE_PROVIDER.colors;
-    const MARD_PALETTE_SOURCE = PALETTE_PROVIDER.source;
+    // `DEFAULT_PALETTE_PROVIDER_ID` is the provider loaded at boot. The active
+    // provider is tracked in `state.paletteProviderId` and can change at runtime;
+    // all rendering/statistics read the live `PALETTE` binding below.
+    const BASE_PALETTE_PROVIDER = getPaletteProvider(DEFAULT_PALETTE_PROVIDER_ID);
+    const MARD_PALETTE_SOURCE = BASE_PALETTE_PROVIDER.source;
+    // Live bindings: the palette can be switched at runtime. Every read site
+    // below resolves these lazily, so assignment is enough to make the canvas,
+    // statistics, material list, and exports all reference one palette.
+    let PALETTE_PROVIDER = BASE_PALETTE_PROVIDER;
+    let PALETTE = BASE_PALETTE_PROVIDER.colors;
 
     const els = Object.fromEntries([
       'projectTitle','projectSubtitle','topUploadBtn','emptyUploadBtn','imageInput','dropzone','fileMeta','fileName','fileDetails','productHelpBtn',
@@ -67,7 +76,7 @@ import {
       'applySizeBtn','undoBtn','redoBtn','zoomOutBtn','zoomInBtn','zoomValue','topExportBtn','mirrorHBtn','mirrorVBtn','rotateBtn',
       'clearBtn','despeckleBtn','replaceColorBtn','saveProjectBtn','loadProjectBtn','projectInput','exportPngBtn','printBtn','majorGridStep','referenceCanvas','patternCanvas',
       'topRuler','leftRuler','boardShell','canvasStack','canvasViewport','emptyState','legendStrip','paletteGrid','paletteSearch',
-      'paletteCountLabel','totalBeads','usedColors','emptyCells','statsList','copyStatsBtn','selectedColorSwatch','selectedColorName','selectedColorCode',
+      'paletteCountLabel','paletteProviderList','paletteSeriesList','totalBeads','usedColors','emptyCells','statsList','copyStatsBtn','selectedColorSwatch','selectedColorName','selectedColorCode',
       'statusSize','statusColors','statusBeads','statusZoom','statusMessage','gridToggle','rulerToggle','codesToggle','fitCanvasBtn','convertOverlay',
       'progressText','cancelConvertBtn','toast','mobileScrim','controlPanel','palettePanel','printSheet','printImage','printPages',
       'cropDialog','cropCanvas','cropXInput','cropYInput','cropWInput','cropHInput','cropCloseBtn','cropResetBtn','cropCancelBtn','cropApplyBtn','stageQualityBanner','stageQualityTitle','stageQualityText','stageCropBtn',
@@ -90,7 +99,7 @@ import {
       showRulers: true,
       showCodes: true,
       zoom: 1,
-      paletteMode: 'mard221',
+      paletteMode: DEFAULT_PALETTE_PROVIDER_ID,
       paletteSeries: 'all',
       maxColors: 32,
       majorGridStep: 10,
@@ -127,9 +136,11 @@ import {
       lastAiImageUrl: null,
       renderQueued: false,
       statsQueued: false,
-      converter: null,
-      cancelConversion: null,
+      conversion: null,
       conversionJob: 0,
+      paletteProviderId: DEFAULT_PALETTE_PROVIDER_ID,
+      paletteRevision: 0,
+      pendingPaletteId: null,
       sourceLoadJob: 0,
       hasAutoFit: false,
       sizeMode: 'pattern',
@@ -410,7 +421,7 @@ import {
         cols:grid.cols,rows:grid.rows,capacity:grid.cols*grid.rows,
         processMode:documentMode?'document':photoMode?'detail':'cartoon',
         fitMode:'contain',whiteMode:'auto',maxColors:documentMode?24:photoMode?48:lineArtMode?16:32,mergeStrength:2,protectDark:true,
-        paletteMode:'mard221',previewMode:'square',showGrid:true,showCodes:true,
+        paletteProviderId:state.paletteProviderId,previewMode:'square',showGrid:true,showCodes:true,
         structuralOnly:Boolean(documentMode&&grid.structuralOnly)
       };
     }
@@ -583,7 +594,7 @@ import {
       if(resetGrid)state.grid=new Int16Array(state.cols*state.rows).fill(-1);
       state.maxColors=settings.maxColors;state.mergeStrength=settings.mergeStrength;state.protectDark=settings.protectDark;
       state.lastConversionDiagnostics=null;
-      state.paletteMode=settings.paletteMode;state.previewMode=settings.previewMode;state.showGrid=settings.showGrid;state.showCodes=settings.showCodes;
+      state.paletteMode=settings.paletteProviderId||state.paletteProviderId;state.previewMode=settings.previewMode;state.showGrid=settings.showGrid;state.showCodes=settings.showCodes;
       state.keyboardCursor={x:0,y:0};state.hasAutoFit=false;state.smartMode=true;state.smartPhase='ready';state.sizeMode=keepBoardMode?'board':'pattern';state.aspectLock=true;
       els.gridCols.value=state.cols;els.gridRows.value=state.rows;
       els.aspectLock.checked=true;
@@ -756,6 +767,109 @@ import {
       setStatus(`status.tool.${tool}`);
     }
 
+    /** Selects the color with the closest stable code after a palette change. */
+    function selectableColorIndex(preferredCode = null) {
+      const colors = PALETTE;
+      if (preferredCode) {
+        const match = colors.find((color) => color.code === preferredCode);
+        if (match) return match.index;
+      }
+      const fallback = colors.find((color) => color.code === 'H7') || colors[0];
+      return fallback ? fallback.index : 0;
+    }
+
+    /**
+     * Switches the active palette. If a conversion is running the switch is
+     * deferred until that job finishes, so a stale result cannot be rendered
+     * with the wrong palette. Otherwise an existing pattern is remapped in
+     * place; an empty canvas just adopts the new palette immediately.
+     */
+    function switchPaletteProvider(providerId) {
+      const provider = getPaletteProvider(providerId);
+      if (provider.id === state.paletteProviderId) return;
+      if (conversionInProgress()) {
+        state.pendingPaletteId = provider.id;
+        setStatus('status.palettePending', { palette: paletteDisplayName(provider) });
+        return;
+      }
+      applyPaletteProvider(provider);
+    }
+
+    function paletteDisplayName(provider) {
+      if (provider?.labelKey) return t(provider.labelKey);
+      return provider?.name || provider?.id || '';
+    }
+
+    /**
+     * A palette switch requested mid-conversion is applied to the freshly
+     * produced grid before it is committed. This keeps a single render and a
+     * single history entry, and guarantees the palette used for the result and
+     * the palette shown in the UI are identical.
+     */
+    function adoptPendingPaletteForResult() {
+      const pending = state.pendingPaletteId;
+      if (!pending) return false;
+      state.pendingPaletteId = null;
+      const provider = getPaletteProvider(pending);
+      if (provider.id === state.paletteProviderId) return false;
+      const previousColors = PALETTE;
+      PALETTE_PROVIDER = provider;
+      PALETTE = provider.colors;
+      state.paletteProviderId = provider.id;
+      state.paletteMode = provider.id;
+      state.paletteSeries = 'all';
+      state.paletteRevision += 1;
+      state.selectedColor = selectableColorIndex(previousColors[state.selectedColor]?.code || null);
+      if (state.grid.some((value) => value >= 0)) state.grid = remapGridToPalette(state.grid, previousColors, PALETTE).cells;
+      return true;
+    }
+
+    function applyPaletteProvider(provider, { fromPending = false, remap = true } = {}) {
+      const previousColors = PALETTE;
+      const previousSelectedCode = PALETTE[state.selectedColor]?.code || null;
+      if (!fromPending) invalidateConversion();
+      PALETTE_PROVIDER = provider;
+      PALETTE = provider.colors;
+      state.paletteProviderId = provider.id;
+      state.paletteRevision += 1;
+      state.paletteMode = provider.id;
+      state.paletteSeries = 'all';
+      state.selectedColor = selectableColorIndex(previousSelectedCode);
+
+      const hadPattern = remap && state.grid.some((value) => value >= 0);
+      let remapped = false;
+      let dropped = 0;
+      if (hadPattern && previousColors !== PALETTE) {
+        const result = remapGridToPalette(state.grid, previousColors, PALETTE);
+        state.grid = result.cells;
+        remapped = true;
+        dropped = result.dropped;
+        // Completion tracking references old palette codes; keep only codes the
+        // new palette still contains, and re-resolve the focused making color.
+        const focusedCode = previousColors[state.makingFocusColor]?.code || null;
+        state.completedColorCodes = new Set([...state.completedColorCodes]
+          .filter((code) => PALETTE.some((color) => color.code === code)));
+        state.makingFocusColor = focusedCode ? selectableColorIndex(focusedCode) : null;
+      }
+      state.makingMode = false;
+      state.makingShowAll = false;
+      state.lastConversionDiagnostics = null;
+
+      renderPalette();
+      updateSelectedColor();
+      renderAll();
+      updateViewButtons();
+      updateSmartCard();
+      updateDetailAdvice();
+      if (remapped) {
+        commitHistory('history.paletteSwitched', { palette: paletteDisplayName(provider) });
+        toast('toast.paletteRemapped', 'success', { palette: paletteDisplayName(provider), dropped: dropped > 0 ? t('toast.paletteRemapDropped', { dropped }) : '' });
+      } else {
+        toast('toast.paletteSwitched', 'success', { palette: paletteDisplayName(provider) });
+      }
+      setStatus('status.paletteSwitched', { palette: paletteDisplayName(provider) });
+    }
+
     function renderPalette() {
       const rawQuery=els.paletteSearch.value.trim().toLowerCase();
       const query=rawQuery.replace(/^([a-hm])0+(\d+)$/,'$1$2');
@@ -795,7 +909,42 @@ import {
           });
           els.paletteGrid.appendChild(button);
         });
-      els.paletteCountLabel.textContent=state.paletteSeries==='all'?t('palette.countAll'):t('palette.countSeries',{series:state.paletteSeries,count:visible.length});
+      const seriesCount=new Set(PALETTE.map(color=>color.series)).size;
+      els.paletteCountLabel.textContent=state.paletteSeries==='all'?t('palette.countAll',{count:PALETTE.length,series:seriesCount}):t('palette.countSeries',{series:state.paletteSeries,count:visible.length});
+      renderPaletteProviders();
+      renderPaletteSeries();
+    }
+
+    function renderPaletteSeries() {
+      if(!els.paletteSeriesList)return;
+      const series=[...new Set(PALETTE.map(color=>color.series))];
+      els.paletteSeriesList.innerHTML='';
+      [['all',t('palette.all')],...series.map(code=>[code,code])].forEach(([code,label])=>{
+        const button=document.createElement('button');
+        button.type='button';
+        button.dataset.paletteSeries=code;
+        button.setAttribute('aria-pressed',String(code===state.paletteSeries));
+        button.textContent=label;
+        button.addEventListener('click',()=>{state.paletteSeries=code;renderPalette();updateViewButtons();});
+        els.paletteSeriesList.appendChild(button);
+      });
+    }
+
+    function renderPaletteProviders() {
+      if(!els.paletteProviderList)return;
+      els.paletteProviderList.innerHTML='';
+      PALETTE_PROVIDER_ORDER.forEach(id=>{
+        const provider=getPaletteProvider(id);
+        const button=document.createElement('button');
+        button.className='segment-button';
+        button.type='button';
+        button.dataset.paletteMode=provider.id;
+        button.dataset.paletteProvider=provider.id;
+        button.setAttribute('aria-pressed',String(provider.id===state.paletteProviderId));
+        button.textContent=paletteDisplayName(provider);
+        button.addEventListener('click',()=>switchPaletteProvider(provider.id));
+        els.paletteProviderList.appendChild(button);
+      });
     }
 
     function makeSnapshot() {
@@ -803,6 +952,7 @@ import {
         cols:state.cols,rows:state.rows,cells:Array.from(state.grid),
         crop:{...normalizeCrop(state.crop)},referenceTransforms:[...(state.referenceTransforms||[])],
         making:{completedColorCodes:[...state.completedColorCodes],focusColorCode:PALETTE[state.makingFocusColor]?.code||null},
+        paletteProviderId:state.paletteProviderId,
         settings:{processMode:els.processMode.value,fitMode:els.fitMode.value,whiteMode:els.whiteMode.value,maxColors:state.maxColors,mergeStrength:state.mergeStrength,protectDark:state.protectDark,sizeMode:state.sizeMode,aspectLock:state.aspectLock,boardProfile:state.boardProfile,boardTilesX:state.boardTilesX,boardTilesY:state.boardTilesY,smartMode:state.smartMode,smartPhase:state.smartPhase,autoTrimApplied:state.autoTrimApplied,autoTrimFraction:state.autoTrimFraction,lastConversionDiagnostics:state.lastConversionDiagnostics?{...state.lastConversionDiagnostics}:null}
       };
     }
@@ -810,7 +960,7 @@ import {
     function snapshotsEqual(a, b) {
       if (!a || !b || a.cols !== b.cols || a.rows !== b.rows || a.cells.length !== b.cells.length) return false;
       for (let i = 0; i < a.cells.length; i++) if (a.cells[i] !== b.cells[i]) return false;
-      return JSON.stringify(a.crop)===JSON.stringify(b.crop)&&JSON.stringify(a.referenceTransforms)===JSON.stringify(b.referenceTransforms)&&JSON.stringify(a.making)===JSON.stringify(b.making)&&JSON.stringify(a.settings)===JSON.stringify(b.settings);
+      return JSON.stringify(a.crop)===JSON.stringify(b.crop)&&JSON.stringify(a.referenceTransforms)===JSON.stringify(b.referenceTransforms)&&JSON.stringify(a.making)===JSON.stringify(b.making)&&a.paletteProviderId===b.paletteProviderId&&JSON.stringify(a.settings)===JSON.stringify(b.settings);
     }
 
     function resetHistory() {
@@ -840,6 +990,21 @@ import {
     }
 
     function restoreSnapshot(snapshot) {
+      // Snapshots store numeric indices, which are only meaningful against the
+      // palette that produced them. Activate that provider first (without
+      // remapping, since the snapshot's cells are already in its index space).
+      const snapshotProviderId = snapshot.paletteProviderId || state.paletteProviderId;
+      if (snapshotProviderId !== state.paletteProviderId) {
+        const provider = getPaletteProvider(snapshotProviderId);
+        PALETTE_PROVIDER = provider;
+        PALETTE = provider.colors;
+        state.paletteProviderId = provider.id;
+        state.paletteMode = provider.id;
+        state.paletteSeries = 'all';
+        state.paletteRevision += 1;
+        renderPalette();
+        updateSelectedColor();
+      }
       state.cols = snapshot.cols;
       state.rows = snapshot.rows;
       state.grid = Int16Array.from(snapshot.cells);
@@ -870,7 +1035,7 @@ import {
     }
 
     function conversionInProgress() {
-      return Boolean(state.cancelConversion)||els.convertOverlay.classList.contains('is-visible');
+      return Boolean(state.conversion?.busy)||els.convertOverlay.classList.contains('is-visible');
     }
 
     function setConversionModal(active,{restoreFocus=true}={}) {
@@ -1379,7 +1544,7 @@ import {
       els.codesToggle.setAttribute('aria-label',t(state.showCodes?(codesVisible?'aria.codesOff':'aria.codesZoom'):'aria.codesOn'));
       els.codesToggle.title=t(state.showCodes&&!codesVisible?'title.codesZoom':'title.codesToggle');
       document.querySelectorAll('[data-preview]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.preview === state.previewMode)));
-      document.querySelectorAll('[data-palette-mode]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.paletteMode === state.paletteMode)));
+      document.querySelectorAll('[data-palette-mode]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.paletteMode === state.paletteProviderId)));
       document.querySelectorAll('[data-palette-series]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.paletteSeries===state.paletteSeries)));
       document.querySelectorAll('[data-size]').forEach(button => {
         const size=Number(button.dataset.size),active=state.referenceImage&&state.aspectLock?Math.max(state.cols,state.rows)===size:state.cols===size&&state.rows===size;
@@ -1812,70 +1977,39 @@ import {
 
     const convertPixels = quantizePixels;
 
-    function runConversion(payload, jobId) {
-      return new Promise((resolve,reject) => {
-        let worker;
-        let settled=false;
-        let watchdog=0;
-        let mainThreadTimer=0;
-        const fallbackPixels = new Uint8ClampedArray(payload.data);
-        const finishReject=error=>{if(settled)return;settled=true;window.clearTimeout(watchdog);window.clearTimeout(mainThreadTimer);state.cancelConversion=null;reject(error);};
-        const finishResolve=value=>{if(settled)return;settled=true;window.clearTimeout(watchdog);window.clearTimeout(mainThreadTimer);state.cancelConversion=null;resolve(value);};
-        const runMainThreadFallback=()=>{
-          if(settled)return;
-          window.clearTimeout(watchdog);
-          if(worker){try{worker.terminate();}catch(_){}if(state.converter===worker)state.converter=null;worker=null;}
-          state.cancelConversion=()=>{window.clearTimeout(mainThreadTimer);finishReject(new Error('cancelled'));};
-          mainThreadTimer=window.setTimeout(()=>{
-            if(settled)return;
-            try{
-              const result=convertPixels({...payload,data:fallbackPixels});
-              finishResolve(result);
-            }catch(err){
-              finishReject(err instanceof Error?err:new Error(String(err)));
-            }
-          },0);
-        };
-        if (typeof Worker !== 'function' || typeof URL?.createObjectURL !== 'function') {
-          runMainThreadFallback();
-          return;
-        }
-        try {
-          const source = `self.onmessage=function(event){try{const result=(${convertPixels.toString()})(event.data);self.postMessage(result,[result.buffer]);}catch(error){self.postMessage({error:error&&error.message?error.message:String(error)});}}`;
-          const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
-          worker = new Worker(url);
-          URL.revokeObjectURL(url);
-          state.converter = worker;
-          watchdog=window.setTimeout(()=>{
-            worker?.terminate();if(state.converter===worker)state.converter=null;finishReject(new Error('timeout'));
-          },WORKER_TIMEOUT_MS);
-          state.cancelConversion = () => {
-            worker?.terminate();
-            if (state.converter === worker) state.converter = null;
-            finishReject(new Error('cancelled'));
-          };
-          worker.onmessage = event => {
-            worker?.terminate();
-            if (state.converter === worker) state.converter = null;
-            if (event.data.error) finishReject(new Error(event.data.error)); else finishResolve(event.data);
-          };
-          worker.onerror = () => {
-            runMainThreadFallback();
-          };
-          worker.postMessage(payload, [payload.data.buffer]);
-        } catch (_) {
-          runMainThreadFallback();
-        }
-      });
+    function createQuantizeWorker() {
+      const source = `self.onmessage=function(event){try{const result=(${convertPixels.toString()})(event.data);self.postMessage(result,[result.buffer]);}catch(error){self.postMessage({error:error&&error.message?error.message:String(error)});}}`;
+      const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+      try {
+        return new Worker(url);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    function conversionManager() {
+      if (!state.conversion) {
+        const canUseWorker = typeof Worker === 'function' && typeof URL?.createObjectURL === 'function';
+        state.conversion = createConversionJobManager({
+          createWorker: canUseWorker ? createQuantizeWorker : null,
+          runInline: convertPixels,
+          timeoutMs: WORKER_TIMEOUT_MS,
+        });
+      }
+      return state.conversion;
+    }
+
+    function runConversion(payload) {
+      const manager = conversionManager();
+      const task = manager.start(payload);
+      state.conversionJob = task.id;
+      return { ...task, manager };
     }
 
     function invalidateConversion() {
-      const cancel=state.cancelConversion;
-      if(cancel)cancel();
-      else state.converter?.terminate();
-      state.converter=null;
-      state.cancelConversion=null;
-      return ++state.conversionJob;
+      conversionManager().cancel();
+      state.conversionJob = conversionManager().activeId;
+      return state.conversionJob;
     }
 
     async function convertImage() {
@@ -1888,34 +2022,42 @@ import {
         toast('toast.photoModeAuto');
         rebuildReferenceRaster();
       }
-      const jobId = invalidateConversion();
+      // Build the payload, then hand it to the lifecycle manager. Starting a new
+      // job immediately settles and tears down the previous one, so `jobId` is
+      // the only result allowed to reach the UI.
+      const boardContained=state.sizeMode==='board'&&els.fitMode.value==='contain';
+      const placement=boardContained?currentPatternPlacement():{cols:state.cols,rows:state.rows,offsetX:0,offsetY:0};
+      const conversionRaster=boardContained?renderReferenceRaster({contentOnly:true}):state.referenceRaster;
+      const ctx = conversionRaster.getContext('2d', {willReadFrequently:true});
+      const imageData = ctx.getImageData(0,0,conversionRaster.width,conversionRaster.height);
+      const palette = getAllowedPalette().map(color => ({index:color.index,code:color.code,rgb:color.rgb,lab:color.lab,cieLab:color.cieLab}));
+      const payload = {
+        data:imageData.data,
+        width:imageData.width,
+        height:imageData.height,
+        cols:placement.cols,
+        rows:placement.rows,
+        palette,
+        maxColors:state.maxColors,
+        whiteMode:els.whiteMode.value,
+        processMode:els.processMode.value,
+        mergeStrength:state.mergeStrength,
+        protectDark:state.protectDark
+      };
+      const task = runConversion(payload);
+      const jobId = task.id;
+      task.promise.catch(() => {});
       state.convertFocusReturn=document.activeElement instanceof HTMLElement?document.activeElement:null;
       setConversionModal(true);
       const modeName = modeLabel(els.processMode.value);
       els.progressText.textContent = t('conversion.progress',{mode:modeName,colors:state.maxColors});
       els.convertBtn.disabled = true;
       try {
-        const boardContained=state.sizeMode==='board'&&els.fitMode.value==='contain';
-        const placement=boardContained?currentPatternPlacement():{cols:state.cols,rows:state.rows,offsetX:0,offsetY:0};
-        const conversionRaster=boardContained?renderReferenceRaster({contentOnly:true}):state.referenceRaster;
-        const ctx = conversionRaster.getContext('2d', {willReadFrequently:true});
-        const imageData = ctx.getImageData(0,0,conversionRaster.width,conversionRaster.height);
-        const palette = getAllowedPalette().map(color => ({index:color.index,code:color.code,rgb:color.rgb,lab:color.lab,cieLab:color.cieLab}));
-        const payload = {
-          data:imageData.data,
-          width:imageData.width,
-          height:imageData.height,
-          cols:placement.cols,
-          rows:placement.rows,
-          palette,
-          maxColors:state.maxColors,
-          whiteMode:els.whiteMode.value,
-          processMode:els.processMode.value,
-          mergeStrength:state.mergeStrength,
-          protectDark:state.protectDark
-        };
-        const result = await runConversion(payload, jobId);
-        if (jobId !== state.conversionJob) return;
+        const result = await task.promise;
+        // Commit only if this task was never superseded or cancelled. A task
+        // that finished normally is still current even though it is no longer
+        // "running", so the result is allowed through.
+        if (!task.manager.isCurrent(jobId)) return;
         state.lastConversionDiagnostics=result.diagnostics?{...result.diagnostics}:null;
         const compactGrid=new Int16Array(result.buffer);
         if(boardContained){
@@ -1923,6 +2065,9 @@ import {
         }else state.grid=compactGrid;
         state.makingMode=false;state.makingFocusColor=null;state.makingShowAll=false;state.completedColorCodes.clear();
         if(state.smartMode)state.smartPhase='done';
+        // A switch queued while this job ran applies to the new grid now, so the
+        // committed history entry and the rendered canvas share one palette.
+        adoptPendingPaletteForResult();
         commitHistory('history.converted');
         renderAll();
         const blankNote = els.whiteMode.value === 'auto' ? t('conversion.backgroundRemoved') : '';
@@ -1948,17 +2093,19 @@ import {
           requestAnimationFrame(()=>fitCanvasToViewport(false));
         }
       } catch (error) {
-        if (error.message !== 'cancelled' && jobId === state.conversionJob) {
+        if (error.message !== 'cancelled' && task.manager.isCurrent(jobId)) {
           const snapshot=state.history[state.historyIndex];if(snapshot)restoreSnapshot(snapshot);
           const timedOut=error.message==='timeout',unsupported=error.message==='worker-unavailable';
           toast(timedOut?'toast.conversionTimeout':unsupported?'toast.workerUnsupported':'toast.conversionFailed', 'error');
           setStatus('status.conversionFailed',{reason:t(timedOut?'status.timeout':unsupported?'status.browserUnsupported':'status.failed')});
         }
       } finally {
-        if (jobId === state.conversionJob) {
+        // Only the newest task owns the overlay and button state. A superseded
+        // job must never clear a newer job's loading indicator, while this job
+        // still clears its own overlay whether it resolved or was cancelled.
+        if (task.manager.isCurrent(jobId)) {
           setConversionModal(false);
           els.convertBtn.disabled = !state.referenceImage;
-          state.converter = null;
         }
       }
     }
@@ -2373,8 +2520,8 @@ import {
       return {
         type:'bead-grid-studio',version:PROJECT_VERSION,appVersion:APP_VERSION,savedAt:new Date().toISOString(),title:String(title||t('project.untitled')).slice(0,80),
         grid:{cols:state.cols,rows:state.rows,cells:Array.from(state.grid,value=>value>=0&&PALETTE[value]?PALETTE[value].code:null)},
-        settings:{selectedColor:state.selectedColor,selectedColorCode:PALETTE[state.selectedColor]?.code||'H7',previewMode:state.previewMode,showGrid:state.showGrid,showRulers:state.showRulers,showCodes:state.showCodes,zoom:state.zoom,paletteMode:state.paletteMode,maxColors:state.maxColors,mergeStrength:state.mergeStrength,protectDark:state.protectDark,sizeMode:state.sizeMode,aspectLock:state.aspectLock,boardProfile:state.boardProfile,boardTilesX:state.boardTilesX,boardTilesY:state.boardTilesY,majorGridStep:state.majorGridStep,processMode:els.processMode.value,fitMode:els.fitMode.value,whiteMode:els.whiteMode.value},
-        palette:'mard-compatible-base-221-v1',paletteProvider:PALETTE_PROVIDER.id,paletteSource:MARD_PALETTE_SOURCE,
+        settings:{selectedColor:state.selectedColor,selectedColorCode:PALETTE[state.selectedColor]?.code||'H7',previewMode:state.previewMode,showGrid:state.showGrid,showRulers:state.showRulers,showCodes:state.showCodes,zoom:state.zoom,paletteMode:state.paletteProviderId,paletteProviderId:state.paletteProviderId,maxColors:state.maxColors,mergeStrength:state.mergeStrength,protectDark:state.protectDark,sizeMode:state.sizeMode,aspectLock:state.aspectLock,boardProfile:state.boardProfile,boardTilesX:state.boardTilesX,boardTilesY:state.boardTilesY,majorGridStep:state.majorGridStep,processMode:els.processMode.value,fitMode:els.fitMode.value,whiteMode:els.whiteMode.value},
+        palette:`${PALETTE_PROVIDER.id}-v1`,paletteProvider:PALETTE_PROVIDER.id,paletteSource:PALETTE_PROVIDER.source||MARD_PALETTE_SOURCE,
         making:{completedColorCodes:[...state.completedColorCodes].filter(code=>PALETTE.some(color=>color.code===code)),focusColorCode:PALETTE[state.makingFocusColor]?.code||null},
         reference:{embedded:false}
       };
@@ -2462,6 +2609,13 @@ import {
         if(!Number.isInteger(cols)||!Number.isInteger(rows)||cols<4||cols>160||rows<4||rows>160) throw new Error('dimensions');
         if(!Array.isArray(project.grid?.cells)||project.grid.cells.length!==cols*rows) throw new Error('cells');
         const legacy=project.version===1&&project.palette==='universal-screen-64-v1';
+        // A saved project records which palette provider produced its codes.
+        // Activate that provider *before* decoding cells, but do not remap the
+        // old canvas: it is about to be replaced wholesale by this project.
+        const savedProviderId=project.settings?.paletteProviderId
+          || (project.paletteProvider&&getPaletteProvider(project.paletteProvider).id===project.paletteProvider?project.paletteProvider:null)
+          || DEFAULT_PALETTE_PROVIDER_ID;
+        if(!legacy&&savedProviderId!==state.paletteProviderId)applyPaletteProvider(getPaletteProvider(savedProviderId),{fromPending:true,remap:false});
         const colorByCode=new Map(PALETTE.map(color=>[color.code,color.index]));
         const cells=project.grid.cells.map((value,index)=>{
           if(value===null)return -1;
@@ -2475,7 +2629,7 @@ import {
         state.selectedColor=legacy?(PALETTE.find(color=>color.code==='H7')?.index??0):(colorByCode.get(settings.selectedColorCode)??Math.round(clamp(settings.selectedColor??0,0,PALETTE.length-1)));
         state.previewMode=['square','bead'].includes(settings.previewMode)?settings.previewMode:'square';
         state.showGrid=settings.showGrid!==false;state.showRulers=settings.showRulers!==false;state.showCodes=Boolean(settings.showCodes);
-        state.zoom=clamp(settings.zoom??1,.0625,2);state.paletteMode='mard221';state.paletteSeries='all';state.maxColors=Math.round(clamp(settings.maxColors??32,2,64));state.mergeStrength=Math.round(clamp(settings.mergeStrength??10,0,30));state.protectDark=settings.protectDark!==false;state.sizeMode=settings.sizeMode==='board'?'board':'pattern';state.aspectLock=settings.aspectLock!==false;state.boardProfile=BOARD_PROFILES[settings.boardProfile]?settings.boardProfile:'mini52';state.boardTilesX=Math.max(1,Math.round(settings.boardTilesX||1));state.boardTilesY=Math.max(1,Math.round(settings.boardTilesY||1));state.majorGridStep=[5,10,29].includes(Number(settings.majorGridStep))?Number(settings.majorGridStep):10;
+        state.zoom=clamp(settings.zoom??1,.0625,2);state.paletteMode=state.paletteProviderId;state.paletteSeries='all';state.maxColors=Math.round(clamp(settings.maxColors??32,2,64));state.mergeStrength=Math.round(clamp(settings.mergeStrength??10,0,30));state.protectDark=settings.protectDark!==false;state.sizeMode=settings.sizeMode==='board'?'board':'pattern';state.aspectLock=settings.aspectLock!==false;state.boardProfile=BOARD_PROFILES[settings.boardProfile]?settings.boardProfile:'mini52';state.boardTilesX=Math.max(1,Math.round(settings.boardTilesX||1));state.boardTilesY=Math.max(1,Math.round(settings.boardTilesY||1));state.majorGridStep=[5,10,29].includes(Number(settings.majorGridStep))?Number(settings.majorGridStep):10;
         const making=project.making||{},completedCodes=Array.isArray(making.completedColorCodes)?making.completedColorCodes:[];
         state.completedColorCodes=new Set(completedCodes.filter(code=>typeof code==='string'&&colorByCode.has(code)));
         state.makingFocusColor=typeof making.focusColorCode==='string'?(colorByCode.get(making.focusColorCode)??null):null;state.makingMode=false;state.makingShowAll=false;
@@ -3299,6 +3453,9 @@ import {
       test('分页打印单页保持在安全像素预算内',printFixture.width*printFixture.height<DEVICE_LIMITS.exportPixels);
       test('用料占比宽度精确、标签整数化',formatShare(38,380).width==='10.00%'&&formatShare(38,380).label==='10%'&&formatShare(380,380).label==='100%');
       test('不足一成的占比保留一位小数',formatShare(3,380).label==='0.8%'&&formatShare(1,380).label==='0.3%');
+      const starterProvider=getPaletteProvider('starter-12');
+      const starterRemap=remapGridToPalette(Int16Array.from([PALETTE.findIndex(color=>color.code==='H2'),PALETTE.findIndex(color=>color.code==='H7'),-1]),PALETTE,starterProvider.colors);
+      test('切换色板会把现有格子重映射到新色板且空格保持为空',starterRemap.cells[0]===starterProvider.colors.findIndex(color=>color.code==='S01')&&starterRemap.cells[1]===starterProvider.colors.findIndex(color=>color.code==='S02')&&starterRemap.cells[2]===-1);
 
       const failed=tests.filter(item=>!item.pass);
       if(failed.length)console.error(`[豆格工坊自检失败] ${JSON.stringify(failed)}`);else console.info(`[豆格工坊自检通过] ${tests.length} 项`);
@@ -3306,6 +3463,24 @@ import {
     }
 
     window.runBeadStudioSelfTests=runSelfTests;
+
+    // Read-only diagnostics for end-to-end tests. Exposed only when the page is
+    // opened with `?e2e=1` so normal users and the portable build never see a
+    // global inspection surface.
+    function installE2EDiagnostics() {
+      if(!new URLSearchParams(location.search).has('e2e'))return;
+      window.__beadStudio = Object.freeze({
+        conversion: () => state.conversion?.inspect() || {activeId:0,latestId:0,busy:false,hasWorker:false,pendingPixelBytes:0,settled:[]},
+        paletteProviderId: () => state.paletteProviderId,
+        paletteRevision: () => state.paletteRevision,
+        paletteCodes: () => PALETTE.map(color=>color.code),
+        gridCodes: () => Array.from(state.grid,value=>value>=0&&PALETTE[value]?PALETTE[value].code:null),
+        stats: () => {const {counts,total}=getStats();return {total,colors:counts.size,codes:[...counts.keys()].map(index=>PALETTE[index]?.code).filter(Boolean).sort()};},
+        pendingPalette: () => state.pendingPaletteId,
+        forceConvert: () => convertImage(),
+        switchPalette: (id) => switchPaletteProvider(id),
+      });
+    }
 
     function refreshLocalizedUi() {
       applyDocumentTranslations();
@@ -3403,7 +3578,18 @@ import {
       });
       const endCropDrag=event=>{if(!state.cropDrag)return;state.cropDrag=null;try{els.cropCanvas.releasePointerCapture(event.pointerId);}catch(_){}};
       els.cropCanvas.addEventListener('pointerup',endCropDrag);els.cropCanvas.addEventListener('pointercancel',endCropDrag);
-      els.cancelConvertBtn.addEventListener('click',()=>{invalidateConversion();const snapshot=state.history[state.historyIndex];if(snapshot)restoreSnapshot(snapshot);setConversionModal(false);els.convertBtn.disabled=!state.referenceImage;setStatus('status.conversionCanceled');toast('toast.conversionCanceled');});
+      els.cancelConvertBtn.addEventListener('click',()=>{
+        // Cancelling settles the live job (terminating its Worker and freeing the
+        // pixel buffer). Any queued palette switch is dropped, since it was
+        // requested against a conversion that will never produce a result.
+        invalidateConversion();
+        state.pendingPaletteId=null;
+        const snapshot=state.history[state.historyIndex];if(snapshot)restoreSnapshot(snapshot);
+        setConversionModal(false);
+        els.convertBtn.disabled=!state.referenceImage;
+        setStatus('status.conversionCanceled');
+        toast('toast.conversionCanceled');
+      });
 
       document.querySelectorAll('[data-size]').forEach(button=>button.addEventListener('click',()=>{
         state.sizeMode='pattern';syncSizeModeUI();const size=Number(button.dataset.size);let next={cols:size,rows:size};
@@ -3445,8 +3631,8 @@ import {
       els.rulerToggle.addEventListener('click',()=>{state.showRulers=!state.showRulers;renderAll();});
       els.codesToggle.addEventListener('click',()=>{state.showCodes=!state.showCodes;if(state.showCodes&&cellSize()<14)toast('toast.codesNeedZoom');renderAll();});
       els.majorGridStep.addEventListener('change',()=>{state.majorGridStep=[5,10,29].includes(Number(els.majorGridStep.value))?Number(els.majorGridStep.value):10;renderAll();setStatus('status.majorGrid',{count:state.majorGridStep});});
-      document.querySelectorAll('[data-palette-mode]').forEach(button=>button.addEventListener('click',()=>{state.paletteMode='mard221';renderPalette();updateViewButtons();}));
-      document.querySelectorAll('[data-palette-series]').forEach(button=>button.addEventListener('click',()=>{state.paletteSeries=button.dataset.paletteSeries;renderPalette();updateViewButtons();}));
+      // Provider and series buttons are rendered dynamically (renderPalette*),
+      // so palette switching follows the active catalog instead of hard-coded codes.
       els.paletteSearch.addEventListener('input',renderPalette);
 
       els.patternCanvas.addEventListener('pointerdown',event=>{
@@ -3527,6 +3713,7 @@ import {
         navigator.serviceWorker.register('./sw.js',{scope:'./'}).catch(error=>console.warn('[豆格工坊] 离线缓存注册失败',error));
       }
       if (new URLSearchParams(location.search).has('selftest')) runSelfTests();
+      installE2EDiagnostics();
     }
 
     init();
