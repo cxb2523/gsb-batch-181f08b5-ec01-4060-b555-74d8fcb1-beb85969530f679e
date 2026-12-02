@@ -115,8 +115,17 @@ const createWorldPlayer = (
       heading = newHeading;
 
       updateInterface.playerFleetDirection(directionMap[heading]);
+
+      // direction and speed indicators must stay in sync: with no heading the
+      // ship is stationary, so the speed indicator is reset immediately
+      if (!heading) {
+        speed = 0;
+        lastHeading = heading;
+        updateInterface.playerFleetSpeed(speed);
+      }
     },
     heading: () => heading,
+    speed: () => speed,
     updateSpeed: () => {
       if (heading === lastHeading && windUnchanged(state.wind)) {
         return;

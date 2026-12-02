@@ -1,12 +1,16 @@
-import { describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import createWorldPlayer from './worldPlayer';
 import { Position } from '../../types';
+import { directionMap } from '../../input';
+import state from '../../state/state';
+
+const updateInterfaceMocks = vi.hoisted(() => ({
+  playerFleetDirection: vi.fn(),
+  playerFleetSpeed: vi.fn(),
+}));
 
 vi.mock('../../state/updateInterface', () => ({
-  default: {
-    playerFleetDirection: () => {},
-    playerFleetSpeed: () => {},
-  },
+  default: updateInterfaceMocks,
 }));
 
 vi.mock('../../state/selectors');
@@ -255,5 +259,76 @@ describe('worldPlayer', () => {
     player.move('n', collisionAt(collisionTiles));
     player.update();
     expectPositionToBeCloseTo(player.position(), { x: 3, y: 0.9 });
+  });
+});
+
+describe('worldPlayer speed and heading indicators', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    state.wind = { direction: 0, speed: 3 };
+  });
+
+  test('starts with an empty heading and a speed of 0', () => {
+    const player = createWorldPlayer({ x: 0, y: 0 }, 0, 'n');
+
+    expect(player.heading()).toEqual('');
+    expect(player.speed()).toEqual(0);
+
+    // construction syncs the direction indicator with the empty heading
+    expect(updateInterfaceMocks.playerFleetDirection).toHaveBeenCalledWith(
+      directionMap[''],
+    );
+  });
+
+  test('an empty heading keeps the speed at 0', () => {
+    const player = createWorldPlayer({ x: 0, y: 0 }, 0, 'n');
+
+    player.updateSpeed();
+
+    expect(player.speed()).toEqual(0);
+    expect(updateInterfaceMocks.playerFleetSpeed).toHaveBeenCalledWith(0);
+  });
+
+  test('clearing the heading zeroes the speed and updates both indicators', () => {
+    const player = createWorldPlayer({ x: 0, y: 0 }, 0, 'n');
+
+    player.setHeading('n');
+    player.updateSpeed();
+
+    expect(player.speed()).toEqual(40);
+    expect(updateInterfaceMocks.playerFleetSpeed).toHaveBeenLastCalledWith(40);
+
+    updateInterfaceMocks.playerFleetSpeed.mockClear();
+
+    player.setHeading('');
+
+    expect(player.heading()).toEqual('');
+    expect(player.speed()).toEqual(0);
+    expect(updateInterfaceMocks.playerFleetDirection).toHaveBeenLastCalledWith(
+      directionMap[''],
+    );
+    expect(updateInterfaceMocks.playerFleetSpeed).toHaveBeenCalledWith(0);
+  });
+
+  test('the speed indicator matches the internal speed after a refresh', () => {
+    const player = createWorldPlayer({ x: 0, y: 0 }, 0, 'n');
+
+    player.setHeading('e');
+    player.updateSpeed();
+
+    expect(player.speed()).toEqual(40);
+    expect(updateInterfaceMocks.playerFleetSpeed).toHaveBeenLastCalledWith(
+      player.speed(),
+    );
+    expect(updateInterfaceMocks.playerFleetDirection).toHaveBeenLastCalledWith(
+      directionMap.e,
+    );
+
+    // repeated refreshes with unchanged heading and wind stay stable
+    updateInterfaceMocks.playerFleetSpeed.mockClear();
+    player.updateSpeed();
+
+    expect(player.speed()).toEqual(40);
+    expect(updateInterfaceMocks.playerFleetSpeed).not.toHaveBeenCalled();
   });
 });

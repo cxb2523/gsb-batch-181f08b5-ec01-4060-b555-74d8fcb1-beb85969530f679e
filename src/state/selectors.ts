@@ -16,8 +16,6 @@ export const isDay = () => {
   return timeOfDay >= 240 && timeOfDay < 1200;
 };
 
-export const shouldUpdateWorldStatus = () => state.timePassed % 240 === 0;
-
 export const positionAdjacentToPort = (portId: string) => {
   const { position } = getPortData(portId);
   const map = createMap([0, 0]);

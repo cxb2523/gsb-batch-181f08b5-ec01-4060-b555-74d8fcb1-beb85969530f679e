@@ -7,6 +7,7 @@ import state from '../../state/state';
 import type { Ship } from './fleets';
 import { hasOars } from './worldUtils';
 import { dock } from '../../state/actionsWorld';
+import { refreshWorldStatus } from './worldStatus';
 
 const FRAMES_PER_SHIP = 8;
 const SHIP_VARIANTS = 2;
@@ -60,7 +61,9 @@ const createWorldCharacters = (map: Map) => {
         player.setHeading(direction);
       }
 
-      player.updateSpeed();
+      // refresh the environment from the ship's latest position first, then
+      // recompute the speed with the refreshed wind and current heading
+      refreshWorldStatus(player);
 
       const heading = player.heading();
 

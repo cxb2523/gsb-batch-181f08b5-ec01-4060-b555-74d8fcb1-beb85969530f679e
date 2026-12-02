@@ -4,18 +4,8 @@ import createPort from '../game/port/port';
 import Input from '../input';
 import updateInterface from './updateInterface';
 import { updateGeneral } from './actionsPort';
-import {
-  getCurrent,
-  getIsSummer,
-  getSeaArea,
-  getWind,
-} from '../game/world/windCurrent';
-import { START_DATE } from '../constants';
-import {
-  getTimeOfDay,
-  positionAdjacentToPort,
-  shouldUpdateWorldStatus,
-} from './selectors';
+import { refreshWindCurrent } from '../game/world/worldStatus';
+import { getTimeOfDay, positionAdjacentToPort } from './selectors';
 import { Position } from '../types';
 
 export const dock = (position: Position) => {
@@ -66,33 +56,8 @@ const updateProvisions = () => {
   updateInterface.provisions(provisions);
 };
 
-export const updateWorldStatus = () => {
-  const { position } = state.fleets['1'];
-
-  if (!position) {
-    throw Error('Player fleet position is not set');
-  }
-
-  const seaArea = getSeaArea(position);
-
-  const wind = getWind(seaArea, getIsSummer(START_DATE, state.timePassed));
-  const current = getCurrent(seaArea);
-
-  state.wind = wind;
-  state.current = current;
-
-  updateInterface.indicators({
-    wind,
-    current,
-  });
-};
-
 export const worldTimeTick = () => {
   state.timePassed += 20;
-
-  if (shouldUpdateWorldStatus()) {
-    updateWorldStatus();
-  }
 
   if (getTimeOfDay() === 0) {
     updateGeneral();
@@ -124,7 +89,7 @@ export const setSail = () => {
   state.portId = null;
   state.buildingId = null;
 
-  updateWorldStatus();
+  refreshWindCurrent();
 
   Input.reset();
 
