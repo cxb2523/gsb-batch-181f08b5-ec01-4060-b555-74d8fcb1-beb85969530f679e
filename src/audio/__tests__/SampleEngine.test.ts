@@ -233,6 +233,241 @@ describe("SampleEngine", () => {
     });
   });
 
+  // ── Kit switching: cancellation & cleanup ─────────────────────────────────────
+
+  describe("kit switching (cancellation & cleanup)", () => {
+    /** Flush all pending microtasks (fetch/decode promise chains). */
+    const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    function deferredFetch() {
+      let resolveFetch!: (v: Response) => void;
+      let rejectFetch!: (e: unknown) => void;
+      global.fetch = vi.fn().mockReturnValue(
+        new Promise<Response>((res, rej) => {
+          resolveFetch = res;
+          rejectFetch = rej;
+        }),
+      );
+      const okResponse = () =>
+        ({
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          arrayBuffer: () => Promise.resolve(new ArrayBuffer(4)),
+        }) as unknown as Response;
+      return { resolveFetch, rejectFetch, okResponse };
+    }
+
+    it("loads and triggers new-kit pads on demand after a normal switch", async () => {
+      await engine.start();
+      mockFetch();
+
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 0, sampleId: "a.wav", url: "/a.wav" })]),
+      );
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 2, sampleId: "b.wav", url: "/b.wav" })]),
+      );
+
+      const MockPlayer = vi.mocked(Tone.Player);
+      MockPlayer.mockClear();
+
+      engine.trigger(2, 0.9);
+      expect(engine.isPadLoading(2)).toBe(true);
+
+      await vi.waitFor(() => {
+        expect(mockSetPadLoading).toHaveBeenCalledWith(2, false);
+      });
+
+      // Exactly one fetch, for the new kit's URL.
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(global.fetch).mock.calls[0][0]).toBe("/b.wav");
+
+      // The loaded buffer was played.
+      const starts = MockPlayer.mock.results.flatMap(
+        (r) => (r.value as { start: ReturnType<typeof vi.fn> }).start.mock.calls,
+      );
+      expect(starts.length).toBeGreaterThan(0);
+    });
+
+    it("resets loading flags (engine + store) when switching kits mid-load", async () => {
+      await engine.start();
+      const { resolveFetch, okResponse } = deferredFetch();
+
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 0, sampleId: "a.wav", url: "/a.wav" })]),
+      );
+      engine.trigger(0, 0.9);
+      expect(engine.isPadLoading(0)).toBe(true);
+
+      mockSetPadLoading.mockClear();
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 1, sampleId: "b.wav", url: "/b.wav" })]),
+      );
+
+      // Loading state zeroed out by the switch.
+      expect(engine.isPadLoading(0)).toBe(false);
+      expect(mockSetPadLoading).toHaveBeenCalledWith(0, false);
+
+      // Unblock the stale fetch so nothing dangles.
+      resolveFetch(okResponse());
+      await flush();
+    });
+
+    it("a slow pre-switch load does not write buffers, loading flags, store, or playback", async () => {
+      await engine.start();
+      const { resolveFetch, okResponse } = deferredFetch();
+
+      // Old kit: pad 0 uses slow.wav; start a slow load.
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 0, sampleId: "slow.wav", url: "/slow.wav" })]),
+      );
+      engine.trigger(0, 0.9);
+      expect(engine.isPadLoading(0)).toBe(true);
+
+      // Switch kits — new kit reuses the same sampleId at pad 0.
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 0, sampleId: "slow.wav", url: "/slow.wav" })]),
+      );
+      expect(engine.isPadLoading(0)).toBe(false);
+
+      const MockPlayer = vi.mocked(Tone.Player);
+      MockPlayer.mockClear();
+      mockSetPadLoading.mockClear();
+
+      // The stale request finally succeeds — it must be inert.
+      resolveFetch(okResponse());
+      await flush();
+
+      expect(mockSetPadLoading).not.toHaveBeenCalled();
+      expect(MockPlayer).not.toHaveBeenCalled();
+      expect(engine.isPadLoading(0)).toBe(false);
+
+      // The stale buffer must not have been cached: re-triggering fetches again.
+      mockFetch();
+      engine.trigger(0, 0.9);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(global.fetch).mock.calls[0][0]).toBe("/slow.wav");
+
+      // And the fresh load completes normally under the new kit.
+      await vi.waitFor(() => {
+        expect(mockSetPadLoading).toHaveBeenCalledWith(0, false);
+      });
+      expect(engine.isPadLoading(0)).toBe(false);
+    });
+
+    it("a failed stale request does not clear the new kit's loading flag or log a warning", async () => {
+      await engine.start();
+      const { rejectFetch } = deferredFetch();
+
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 0, sampleId: "a.wav", url: "/a.wav" })]),
+      );
+      engine.trigger(0, 0.9);
+      expect(engine.isPadLoading(0)).toBe(true);
+
+      // New kit: same pad index, different sample, its own slow fetch.
+      const second = deferredFetch();
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 0, sampleId: "b.wav", url: "/b.wav" })]),
+      );
+      engine.trigger(0, 0.9);
+      expect(engine.isPadLoading(0)).toBe(true);
+
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      mockSetPadLoading.mockClear();
+
+      // The old request fails late — must not touch the new kit's state.
+      rejectFetch(new Error("network gone"));
+      await flush();
+
+      expect(engine.isPadLoading(0)).toBe(true);
+      expect(mockSetPadLoading).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+
+      // The new kit's own load still completes and clears the flag.
+      second.resolveFetch(second.okResponse());
+      await vi.waitFor(() => {
+        expect(mockSetPadLoading).toHaveBeenCalledWith(0, false);
+      });
+      expect(engine.isPadLoading(0)).toBe(false);
+    });
+
+    it("disposes players and gain nodes of pads that are not in the new kit", async () => {
+      await engine.start();
+      const pad = makeSamplePad({ globalPadIdx: 0, sampleId: "keep.wav" });
+      await engine.registerImportedSample(pad.sampleId, new Uint8Array(4));
+      await engine.loadKit(makeKit([pad]));
+
+      // Buffer is ready — trigger creates a Player + Gain pair for pad 0.
+      engine.trigger(0, 0.9);
+
+      const MockPlayer = vi.mocked(Tone.Player);
+      const playerInst = MockPlayer.mock.results[MockPlayer.mock.results.length - 1]
+        .value as ReturnType<typeof makePlayer>;
+      const MockGain = vi.mocked(Tone.Gain);
+      const gainInst = MockGain.mock.results[MockGain.mock.results.length - 1]
+        .value as ReturnType<typeof makeGain>;
+
+      // Switch to a kit that does not include pad 0.
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 3, sampleId: "other.wav", url: "/other.wav" })]),
+      );
+
+      expect(playerInst.stop).toHaveBeenCalled();
+      expect(playerInst.dispose).toHaveBeenCalled();
+      expect(gainInst.dispose).toHaveBeenCalled();
+    });
+
+    it("deduplicates concurrent triggers after a kit switch — one fetch per sampleId", async () => {
+      await engine.start();
+      mockFetch();
+
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 0, sampleId: "old.wav", url: "/old.wav" })]),
+      );
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 1, sampleId: "new.wav", url: "/new.wav" })]),
+      );
+
+      engine.trigger(1, 0.8);
+      engine.trigger(1, 0.7);
+      engine.trigger(1, 0.6);
+
+      await vi.waitFor(() => {
+        expect(mockSetPadLoading).toHaveBeenCalledWith(1, false);
+      });
+
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(global.fetch).mock.calls[0][0]).toBe("/new.wav");
+    });
+
+    it("loads arriving after dispose have no side effects", async () => {
+      await engine.start();
+      const { resolveFetch, okResponse } = deferredFetch();
+
+      await engine.loadKit(
+        makeKit([makeSamplePad({ globalPadIdx: 0, sampleId: "x.wav", url: "/x.wav" })]),
+      );
+      engine.trigger(0, 0.9);
+      expect(engine.isPadLoading(0)).toBe(true);
+
+      engine.dispose();
+
+      const MockPlayer = vi.mocked(Tone.Player);
+      MockPlayer.mockClear();
+      mockSetPadLoading.mockClear();
+
+      // The request started before dispose finally succeeds.
+      resolveFetch(okResponse());
+      await flush();
+
+      expect(mockSetPadLoading).not.toHaveBeenCalled();
+      expect(MockPlayer).not.toHaveBeenCalled();
+    });
+  });
+
   // ── trigger ───────────────────────────────────────────────────────────────────
 
   describe("trigger()", () => {

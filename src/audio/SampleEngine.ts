@@ -56,6 +56,14 @@ export class SampleEngine implements AudioEngineLike {
   /** Set of pad indices whose buffers are currently being fetched/decoded. */
   private loading = new Set<PadIndex>();
 
+  /**
+   * Monotonic generation counter. Bumped on every `loadKit()` and `dispose()`;
+   * async load completions capture the generation at start and become no-ops
+   * once it changes, so stale requests from a previous kit (or a disposed
+   * engine) can never write buffers, loading flags, or trigger playback.
+   */
+  private generation = 0;
+
   async start(): Promise<void> {
     if (this.ready) return;
     await Tone.start();
@@ -74,21 +82,47 @@ export class SampleEngine implements AudioEngineLike {
   /**
    * Load a SampleKit: clear pad assignments and populate from kit.pads.
    * Lazy — no buffers are fetched here.
+   *
+   * Cancellation semantics:
+   * - Bumps `generation`, invalidating every in-flight load started under a
+   *   previous kit. Late completions become no-ops: they never write to
+   *   `buffers`, never clear the new kit's loading flags, and never play.
+   * - Resets every pad's loading state (engine set + store flag) so no stale
+   *   loading indicator survives the switch.
+   * - Stops and disposes per-pad Player/Gain nodes that don't belong to the
+   *   new kit, so repeated switching doesn't leak audio nodes.
    */
   async loadKit(kit: SampleKit): Promise<void> {
-    // Dispose per-pad players for slots that are changing, to avoid
-    // stale player references after a kit switch.
+    // Invalidate all unfinished loads from the previous kit.
+    this.generation += 1;
+    this.inflight.clear();
+
+    // Zero out loading state so stale spinners don't linger in the UI.
+    if (this.loading.size > 0) {
+      const store = useMPCStore.getState();
+      for (const idx of this.loading) {
+        store.setPadLoading(idx, false);
+      }
+      this.loading.clear();
+    }
+
+    // Stop and release per-pad players for slots that are not part of the
+    // new kit, to avoid stale player references and node leaks after a switch.
+    const retained = new Set(kit.pads.map((p) => p.globalPadIdx));
     for (const [idx, pp] of this.padPlayers) {
-      if (!kit.pads.some((p) => p.globalPadIdx === idx)) {
-        pp.player.stop();
-        pp.player.dispose();
-        pp.gainNode.dispose();
+      if (!retained.has(idx)) {
+        try {
+          pp.player.stop();
+          pp.player.dispose();
+          pp.gainNode.dispose();
+        } catch {
+          // ignore — may already be disposed
+        }
+        this.padPlayers.delete(idx);
       }
     }
-    this.padMap.clear();
-    this.padPlayers.clear();
-    this.loading.clear();
 
+    this.padMap.clear();
     for (const pad of kit.pads) {
       this.padMap.set(pad.globalPadIdx, { ...pad });
     }
@@ -186,8 +220,13 @@ export class SampleEngine implements AudioEngineLike {
       useMPCStore.getState().setPadLoading(idx, true);
     }
 
+    // Capture the current generation: if a kit switch (or dispose) happens
+    // before this load settles, the completion must not touch the new state.
+    const gen = this.generation;
+
     this.ensureBuffer(pad)
       .then((loadedBuf) => {
+        if (gen !== this.generation) return; // superseded by loadKit/dispose
         this.loading.delete(idx);
         useMPCStore.getState().setPadLoading(idx, false);
         // Play-on-resolve: use Tone.now() since the scheduled time may be stale.
@@ -198,6 +237,7 @@ export class SampleEngine implements AudioEngineLike {
         }
       })
       .catch((err) => {
+        if (gen !== this.generation) return; // superseded by loadKit/dispose
         this.loading.delete(idx);
         useMPCStore.getState().setPadLoading(idx, false);
         console.warn(`SampleEngine: failed to load sample "${pad.sampleId}"`, err);
@@ -224,6 +264,8 @@ export class SampleEngine implements AudioEngineLike {
    * Imported samples (url === null) that are already buffered are skipped.
    */
   async prefetchAll(onProgress?: (loaded: number, total: number) => void): Promise<void> {
+    // Abort remaining work if a kit switch (or dispose) happens mid-prefetch.
+    const gen = this.generation;
     const pads = [...this.padMap.values()];
 
     // Only pads that need network fetching.
@@ -247,7 +289,7 @@ export class SampleEngine implements AudioEngineLike {
     }
 
     async function worker(engine: SampleEngine): Promise<void> {
-      while (queueIdx < toFetch.length) {
+      while (queueIdx < toFetch.length && engine.generation === gen) {
         const pad = toFetch[queueIdx++];
         await runOne(engine, pad);
       }
@@ -346,6 +388,10 @@ export class SampleEngine implements AudioEngineLike {
   }
 
   dispose(): void {
+    // Invalidate in-flight loads: completions arriving after dispose must not
+    // touch the store or engine state.
+    this.generation += 1;
+
     for (const [, pp] of this.padPlayers) {
       try {
         pp.player.stop();
@@ -409,6 +455,8 @@ export class SampleEngine implements AudioEngineLike {
       return Promise.reject(new Error(`Missing imported sample buffer for "${pad.sampleId}"`));
     }
 
+    const gen = this.generation;
+
     const fetchPromise: Promise<Tone.ToneAudioBuffer> = fetch(pad.url)
       .then((res) => {
         if (!res.ok) {
@@ -422,13 +470,26 @@ export class SampleEngine implements AudioEngineLike {
       })
       .then((audioBuffer) => {
         const toneBuf = new Tone.ToneAudioBuffer(audioBuffer);
+        if (gen !== this.generation) {
+          // Stale request from a previous kit (or a disposed engine):
+          // discard the decoded buffer instead of caching it.
+          try {
+            toneBuf.dispose();
+          } catch {
+            // ignore
+          }
+          return toneBuf;
+        }
         this.buffers.set(pad.sampleId, toneBuf);
-        this.inflight.delete(pad.sampleId);
         return toneBuf;
       })
-      .catch((err) => {
-        this.inflight.delete(pad.sampleId);
-        throw err;
+      .finally(() => {
+        // Only remove our own inflight entry — a kit switch may have cleared
+        // the map and a newer request for the same sampleId may already be
+        // registered under the same key.
+        if (this.inflight.get(pad.sampleId) === fetchPromise) {
+          this.inflight.delete(pad.sampleId);
+        }
       });
 
     this.inflight.set(pad.sampleId, fetchPromise);
