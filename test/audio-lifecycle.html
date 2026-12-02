@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CursorFX audio lifecycle check</title>
+  <style>
+    body { margin: 0; min-height: 200vh; font: 14px/1.5 system-ui, sans-serif; color: #e9ecf5; background: #10121a; }
+    main { max-width: 760px; margin: 0 auto; padding: 28px 20px 60px; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    p { color: #a9b0c3; margin: 0 0 18px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 14px; }
+    button { font: inherit; padding: 7px 12px; border-radius: 8px; border: 1px solid #333a52; background: #1a1f2e; color: inherit; cursor: pointer; }
+    button:hover { background: #232a3d; }
+    button.on { border-color: #5ad1ff; color: #5ad1ff; }
+    label { display: inline-flex; align-items: center; gap: 6px; color: #cfd5e6; }
+    pre { background: #0a0c12; border: 1px solid #222838; border-radius: 10px; padding: 12px; min-height: 140px; white-space: pre-wrap; color: #9fe6b0; }
+    .hint { color: #7d8498; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <main data-cursorfx-ignore>
+    <h1>Audio lifecycle check</h1>
+    <p>Click anywhere once to unlock audio, then move the pointer. Toggle sound / swap layers and watch the live audio-graph readout below.</p>
+    <div class="row">
+      <button data-cfg='{"cursor":"rocket","trail":null,"click":null}'>🚀 rocket</button>
+      <button data-cfg='{"cursor":"f1car","trail":null,"click":null}'>🏎️ f1car</button>
+      <button data-cfg='{"cursor":"orb","trail":null,"click":null}'>✨ orb (silent)</button>
+      <button data-cfg='{"trail":"stars"}'>trail: stars</button>
+      <button data-cfg='{"trail":"fire"}'>trail: fire</button>
+      <button data-cfg='{"click":"fireworks"}'>click: fireworks</button>
+    </div>
+    <div class="row">
+      <label><input id="sound" type="checkbox"> sound</label>
+      <button id="destroy">CursorFX.destroy()</button>
+      <button id="init">CursorFX.init({rocket, sound})</button>
+    </div>
+    <pre id="log"></pre>
+    <p class="hint">Note: Chrome logs a warning if an AudioContext is created before a gesture; click the page first.</p>
+  </main>
+
+  <script src="../dist/cursorfx.js"></script>
+  <script>
+    const cfg = { cursor: 'rocket', trail: null, click: null, sound: false };
+    const $ = (id) => document.getElementById(id);
+    const log = [];
+
+    function say(line) {
+      const t = (performance.now() / 1000).toFixed(2);
+      log.unshift(t + 's  ' + line);
+      if (log.length > 14) log.pop();
+      $('log').textContent = log.join('\n');
+    }
+
+    // Wrap the plugin-facing audio methods so this page can show when sustained audio
+    // starts and stops, without changing the library itself.
+    const a = CursorFX.audio;
+    const origUnlock = a.unlock.bind(a);
+    a.unlock = function () {
+      const had = !!a.ctx;
+      origUnlock();
+      if (!had && a.ctx) say('audio context created (' + a.ctx.state + ')');
+      else if (a.ctx) say('audio unlock/resume (' + a.ctx.state + ')');
+    };
+    const origClose = a.close.bind(a);
+    a.close = function () { say('audio.close() — voices released, context closed'); return origClose(); };
+
+    function status() {
+      const c = a.ctx;
+      say('state=' + (c ? c.state : 'none') + '  voices=' + a._voices.size +
+          '  sound=' + CursorFX.getConfig().sound);
+    }
+
+    function apply(patch) {
+      Object.assign(cfg, patch);
+      CursorFX.set({ cursor: cfg.cursor, trail: cfg.trail, click: cfg.click, sound: !!cfg.sound });
+      $('sound').checked = !!cfg.sound;
+      say('set ' + JSON.stringify(patch));
+      setTimeout(status, 60);
+    }
+
+    document.querySelectorAll('[data-cfg]').forEach((b) => {
+      b.addEventListener('click', () => apply(JSON.parse(b.dataset.cfg)));
+    });
+    $('sound').addEventListener('change', (e) => apply({ sound: e.target.checked }));
+    $('destroy').addEventListener('click', () => { CursorFX.destroy(); say('CursorFX.destroy()'); setTimeout(status, 60); });
+    $('init').addEventListener('click', () => {
+      CursorFX.init({ cursor: 'rocket', trail: null, click: null, sound: true });
+      cfg.cursor = 'rocket'; cfg.trail = null; cfg.click = null; cfg.sound = true;
+      $('sound').checked = true;
+      say('CursorFX.init(rocket, sound:true)');
+      setTimeout(status, 60);
+    });
+
+    window.addEventListener('pointerdown', () => { CursorFX.audio.unlock(); setTimeout(status, 40); }, { passive: true });
+    document.addEventListener('visibilitychange', status);
+
+    CursorFX.init({ cursor: cfg.cursor, trail: cfg.trail, click: cfg.click, sound: cfg.sound });
+    say('init — click the page to unlock audio, then move the pointer');
+    setTimeout(status, 100);
+  </script>
+</body>
+</html>

@@ -112,16 +112,32 @@
   // ---------- audio (optional, synthesised, unlocked by the first gesture) ----------
 
   const audio = {
-    ctx: null, master: null, noise: null,
+    ctx: null, master: null, noise: null, _out: null,
+    // Long-lived voices (loops, engines) registered with voice(). Short one-shot sounds
+    // created by pop/tone/whoosh schedule their own stop and are not tracked here.
+    _voices: new Set(),
     enabled() { return !!config.sound; },
     // Returns a running AudioContext when sound is enabled and unlocked, otherwise null.
     get() { return config.sound && this.ctx && this.ctx.state === 'running' ? this.ctx : null; },
     bus() { return this.master; },
+    // Register a handle like { active, stop() } that owns sustained audio nodes. The engine
+    // stops and forgets it when the owning plugin is destroyed or sound is switched off.
+    voice(v) { if (v) this._voices.add(v); return v; },
+    release(v) {
+      if (!v) return;
+      if (typeof v.stop === 'function') { try { v.stop(); } catch (e) { console.error(e); } }
+      v.active = false;
+      this._voices.delete(v);
+    },
+    releaseAll() { Array.from(this._voices).forEach((v) => this.release(v)); },
     unlock() {
       if (!config.sound) return;
       const AC = global.AudioContext || global.webkitAudioContext;
       if (!AC) return;
-      if (!this.ctx) {
+      // Rebuild from scratch if a previous context was closed (destroy + init), so a fresh
+      // AudioContext, master chain, noise buffer and voice set are created for the new run.
+      if (!this.ctx || this.ctx.state === 'closed') {
+        this.close();
         const c = new AC();
         const master = c.createGain();
         master.gain.value = 0;
@@ -143,6 +159,14 @@
     },
     mute() {
       if (this.ctx && this._out) this._out.gain.setTargetAtTime(0, this.ctx.currentTime, 0.05);
+    },
+    // Stop every registered voice and tear the audio context down. Safe to call twice and
+    // safe when the context is already closed; init() can build a new one afterwards.
+    close() {
+      this.releaseAll();
+      const c = this.ctx;
+      this.ctx = null; this.master = null; this._out = null; this.noise = null;
+      if (c && c.state !== 'closed') { try { c.close().catch(() => {}); } catch (e) {} }
     },
     // Short noise burst through a band-pass: pops, cracks, bubbles.
     pop(o) {
@@ -269,6 +293,39 @@
     active[kind] = null;
   }
 
+  // Options are plain data (numbers, strings, booleans, arrays, null), so a small recursive
+  // comparison is enough to tell whether a layer actually changed.
+  function sameValue(a, b) {
+    if (a === b) return true;
+    if (typeof a !== typeof b) return false;
+    if (!a || !b || typeof a !== 'object') return false;
+    const aa = Array.isArray(a), bb = Array.isArray(b);
+    if (aa !== bb) return false;
+    if (aa) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
+      return true;
+    }
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i];
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !sameValue(a[k], b[k])) return false;
+    }
+    return true;
+  }
+
+  // True when the live instance already matches the requested name and options, so switching
+  // an unrelated layer (or a no-op set) must leave it, and its sound, untouched.
+  function isCurrent(kind, name) {
+    const inst = active[kind];
+    if (!inst || inst.__name !== name) return false;
+    const def = registry[kind].get(name);
+    if (!def) return false;
+    const opts = Object.assign({}, def.defaults || {}, config.options[name] || {});
+    return sameValue(inst.__opts, opts);
+  }
+
   function applyNativeCursor() {
     const cur = active.cursor;
     const hide = config.hideNative && cur && !cur.__def.keepNative;
@@ -285,11 +342,22 @@
 
   function apply() {
     ['cursor', 'trail', 'click'].forEach((kind) => {
+      const name = config[kind];
+      if (!name) { destroyInstance(kind); return; }
+      // Only rebuild the layer whose plugin or options changed. Recreating everything on
+      // every set() would restart untouched layers and cut their sustained sound.
+      if (isCurrent(kind, name)) return;
       destroyInstance(kind);
-      if (config[kind]) active[kind] = makeInstance(kind, config[kind]);
+      active[kind] = makeInstance(kind, name);
     });
     applyNativeCursor();
-    if (config.sound) audio.unlock(); else audio.mute();
+    if (config.sound) audio.unlock();
+    else {
+      // Sound switched off: stop the loops the plugins started, not just the master gain,
+      // so no voice keeps running (and keeps its nodes alive) behind the silence.
+      audio.releaseAll();
+      audio.mute();
+    }
   }
 
   function ensureCanvas() {
@@ -500,7 +568,8 @@
         w, h, dpr, time: 0, dt: 1 / 60, f: 1, idle: 0, meta: null, shots: 0, cursorScale: 1,
       });
       const silent = { ctx: null, noise: null, get() { return null; }, bus() { return null; }, enabled() { return false; },
-        unlock() {}, mute() {}, pop() {}, tone() {}, whoosh() {} };
+        unlock() {}, mute() {}, pop() {}, tone() {}, whoosh() {},
+        voice(v) { return v; }, release() {}, releaseAll() {}, close() {} };
       const opts = Object.assign({}, def.defaults || {}, o.options || {});
       const inst = def.create(opts, { state: ps, util, audio: silent, config: opts, def, core: CursorFX }) || {};
       if (inst.onEnter) inst.onEnter();
@@ -523,7 +592,8 @@
       unbind();
       if (canvas) { canvas.remove(); canvas = null; g = null; }
       if (styleEl) { styleEl.remove(); styleEl = null; }
-      if (audio.ctx) { audio.ctx.close().catch(() => {}); audio.ctx = null; audio.master = null; }
+      // Stop every sustained voice and drop the context so a later init() starts clean.
+      audio.close();
     },
   };
 
@@ -757,49 +827,52 @@ CursorFX.registerCursor('f1car', {
 
     function buildEngine(c) {
       const bus = audio.bus();
+      const allNodes = [];
+      const track = (n) => { allNodes.push(n); return n; };
       const nH = 40, real = new Float32Array(nH + 1), imag = new Float32Array(nH + 1);
       for (let n = 1; n <= nH; n++) imag[n] = (1 / Math.pow(n, 0.75)) * (n % 2 === 0 ? 1 : 0.85);
-      const oscA = c.createOscillator(); oscA.setPeriodicWave(c.createPeriodicWave(real, imag));
-      const oscB = c.createOscillator(); oscB.type = 'sawtooth';
-      const oscC = c.createOscillator(); oscC.type = 'sawtooth';
+      const oscA = track(c.createOscillator()); oscA.setPeriodicWave(c.createPeriodicWave(real, imag));
+      const oscB = track(c.createOscillator()); oscB.type = 'sawtooth';
+      const oscC = track(c.createOscillator()); oscC.type = 'sawtooth';
       oscA.frequency.value = RPM_IDLE * FIRING_HZ_MAX;
       oscB.frequency.value = RPM_IDLE * FIRING_HZ_MAX / 2;
       oscC.frequency.value = RPM_IDLE * FIRING_HZ_MAX / 4;
-      const gA = c.createGain(); gA.gain.value = 0.7;
-      const gB = c.createGain(); gB.gain.value = 0.22;
-      const gC = c.createGain(); gC.gain.value = 0.09;
-      const mix = c.createGain(); mix.gain.value = 0.6;
+      const gA = track(c.createGain()); gA.gain.value = 0.7;
+      const gB = track(c.createGain()); gB.gain.value = 0.22;
+      const gC = track(c.createGain()); gC.gain.value = 0.09;
+      const mix = track(c.createGain()); mix.gain.value = 0.6;
       oscA.connect(gA).connect(mix); oscB.connect(gB).connect(mix); oscC.connect(gC).connect(mix);
-      const jitter = c.createBufferSource(); jitter.buffer = audio.noise; jitter.loop = true;
-      const jLp = c.createBiquadFilter(); jLp.type = 'lowpass'; jLp.frequency.value = 22;
-      const jG = c.createGain(); jG.gain.value = 28;
+      const jitter = track(c.createBufferSource()); jitter.buffer = audio.noise; jitter.loop = true;
+      const jLp = track(c.createBiquadFilter()); jLp.type = 'lowpass'; jLp.frequency.value = 22;
+      const jG = track(c.createGain()); jG.gain.value = 28;
       jitter.connect(jLp).connect(jG);
       jG.connect(oscA.detune); jG.connect(oscB.detune); jG.connect(oscC.detune);
-      const hp = c.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 170;
-      const r1 = c.createBiquadFilter(); r1.type = 'peaking'; r1.frequency.value = 1150; r1.Q.value = 1.8; r1.gain.value = 7;
-      const r2 = c.createBiquadFilter(); r2.type = 'peaking'; r2.frequency.value = 2900; r2.Q.value = 2.4; r2.gain.value = 5;
-      const sh = c.createWaveShaper(); sh.curve = distortion(48); sh.oversample = '4x';
-      const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2200; lp.Q.value = 1.2;
-      const out = c.createGain(); out.gain.value = 0;
+      const hp = track(c.createBiquadFilter()); hp.type = 'highpass'; hp.frequency.value = 170;
+      const r1 = track(c.createBiquadFilter()); r1.type = 'peaking'; r1.frequency.value = 1150; r1.Q.value = 1.8; r1.gain.value = 7;
+      const r2 = track(c.createBiquadFilter()); r2.type = 'peaking'; r2.frequency.value = 2900; r2.Q.value = 2.4; r2.gain.value = 5;
+      const sh = track(c.createWaveShaper()); sh.curve = distortion(48); sh.oversample = '4x';
+      const lp = track(c.createBiquadFilter()); lp.type = 'lowpass'; lp.frequency.value = 2200; lp.Q.value = 1.2;
+      const out = track(c.createGain()); out.gain.value = 0;
       mix.connect(hp).connect(r1).connect(r2).connect(sh).connect(lp).connect(out).connect(bus);
-      const conv = c.createConvolver();
+      const conv = track(c.createConvolver());
       const len = Math.floor(c.sampleRate * 1.1), ir = c.createBuffer(2, len, c.sampleRate);
       for (let ch = 0; ch < 2; ch++) { const d = ir.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.5); }
       conv.buffer = ir;
-      const wet = c.createGain(); wet.gain.value = 0.16;
+      const wet = track(c.createGain()); wet.gain.value = 0.16;
       out.connect(conv).connect(wet).connect(bus);
-      const wind = c.createBufferSource(); wind.buffer = audio.noise; wind.loop = true;
-      const wLp = c.createBiquadFilter(); wLp.type = 'lowpass'; wLp.frequency.value = 420;
-      const wG = c.createGain(); wG.gain.value = 0;
+      const wind = track(c.createBufferSource()); wind.buffer = audio.noise; wind.loop = true;
+      const wLp = track(c.createBiquadFilter()); wLp.type = 'lowpass'; wLp.frequency.value = 420;
+      const wG = track(c.createGain()); wG.gain.value = 0;
       wind.connect(wLp).connect(wG).connect(bus);
-      const scr = c.createBufferSource(); scr.buffer = audio.noise; scr.loop = true;
-      const sBp = c.createBiquadFilter(); sBp.type = 'bandpass'; sBp.frequency.value = 1500; sBp.Q.value = 14;
-      const sG = c.createGain(); sG.gain.value = 0;
+      const scr = track(c.createBufferSource()); scr.buffer = audio.noise; scr.loop = true;
+      const sBp = track(c.createBiquadFilter()); sBp.type = 'bandpass'; sBp.frequency.value = 1500; sBp.Q.value = 14;
+      const sG = track(c.createGain()); sG.gain.value = 0;
       scr.connect(sBp).connect(sG).connect(bus);
       oscA.start(); oscB.start(); oscC.start();
       jitter.start(0, 0.3); wind.start(0, 0.9); scr.start(0, 1.4);
-      const nodes = [oscA, oscB, oscC, jitter, wind, scr];
-      return {
+      const sources = [oscA, oscB, oscC, jitter, wind, scr];
+      const handle = audio.voice({
+        active: true,
         update() {
           const t = c.currentTime;
           const f0 = car.rpm * FIRING_HZ_MAX;
@@ -816,10 +889,16 @@ CursorFX.registerCursor('f1car', {
           sBp.frequency.setTargetAtTime(1300 + car.s * 900, t, 0.05);
         },
         stop() {
-          out.gain.setTargetAtTime(0, c.currentTime, 0.02);
-          setTimeout(() => { nodes.forEach((n) => { try { n.stop(); n.disconnect(); } catch (e) {} }); out.disconnect(); wG.disconnect(); sG.disconnect(); }, 150);
+          if (!this.active) return;
+          this.active = false;
+          try { out.gain.cancelScheduledValues(c.currentTime); out.gain.setTargetAtTime(0, c.currentTime, 0.02); } catch (e) {}
+          try { sources.forEach((n) => n.stop(c.currentTime + 0.1)); } catch (e) {}
+          setTimeout(() => {
+            allNodes.forEach((n) => { try { n.disconnect(); } catch (e) {} });
+          }, 180);
         },
-      };
+      });
+      return handle;
     }
 
     function crack(sharp) {
@@ -918,8 +997,10 @@ CursorFX.registerCursor('f1car', {
       }
 
       if (opts.engine) {
-        if (!engine && audio.get()) engine = buildEngine(audio.get());
-        if (engine) engine.update();
+        // Rebuild after sound was switched off (the voice registry stopped and deactivated
+        // the old engine) or after init, as soon as a running context is available again.
+        if ((!engine || !engine.active) && audio.get()) engine = buildEngine(audio.get());
+        if (engine && engine.active) engine.update();
       }
       state.meta = { kmh: Math.round(car.s * 340), gear: car.s < 0.02 ? 'N' : String(car.gear + 1), rpm: car.rpm };
     }
@@ -996,7 +1077,7 @@ CursorFX.registerCursor('f1car', {
     return {
       update, render,
       onEnter() { car.x = state.x; car.y = state.y; },
-      destroy() { if (engine) engine.stop(); engine = null; state.meta = null; },
+      destroy() { if (engine) { audio.release(engine); engine = null; } state.meta = null; },
     };
   },
 });
@@ -1621,12 +1702,27 @@ CursorFX.registerCursor('rocket', {
     const sparks = [];
     let thr = null;
     function ensureThruster() {
-      const c = audio.get(); if (!c || thr || !opts.thruster) return;
+      if (!opts.thruster) return;
+      if (thr && thr.active) return;
+      const c = audio.get(); if (!c) return;
       const src = c.createBufferSource(); src.buffer = audio.noise; src.loop = true;
       const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 500; lp.Q.value = 0.8;
       const gn = c.createGain(); gn.gain.value = 0;
       src.connect(lp).connect(gn).connect(audio.bus()); src.start(0, 0.5);
-      thr = { src, lp, gn, c };
+      // A long-lived loop: register it so core can stop and release the nodes when this
+      // instance is destroyed, when sound is switched off, or when CursorFX.destroy() runs.
+      thr = audio.voice({
+        active: true, c, src, lp, gn,
+        stop() {
+          if (!this.active) return;
+          this.active = false;
+          try { gn.gain.cancelScheduledValues(c.currentTime); gn.gain.setTargetAtTime(0, c.currentTime, 0.02); } catch (e) {}
+          try { src.stop(c.currentTime + 0.08); } catch (e) {}
+          setTimeout(() => {
+            try { src.disconnect(); lp.disconnect(); gn.disconnect(); } catch (e) {}
+          }, 150);
+        },
+      });
     }
     return {
       onEnter() { r.x = state.x; r.y = state.y; },
@@ -1660,7 +1756,7 @@ CursorFX.registerCursor('rocket', {
           p.x += p.vx * f; p.y += p.vy * f; const dd = Math.pow(0.92, f); p.vx *= dd; p.vy *= dd;
         }
         ensureThruster();
-        if (thr) {
+        if (thr && thr.active) {
           const t = thr.c.currentTime;
           thr.gn.gain.setTargetAtTime((0.05 + r.s * 0.35 + boost * 0.25), t, 0.06);
           thr.lp.frequency.setTargetAtTime(300 + r.s * 1800 + boost * 800, t, 0.08);
@@ -1694,9 +1790,7 @@ CursorFX.registerCursor('rocket', {
       },
       destroy() {
         const t = thr; thr = null;
-        if (!t) return;
-        try { t.gn.gain.setTargetAtTime(0, t.c.currentTime, 0.02); } catch (e) {}
-        setTimeout(() => { try { t.src.stop(); t.src.disconnect(); t.gn.disconnect(); } catch (e) {} }, 100);
+        if (t) audio.release(t);
       },
     };
   },

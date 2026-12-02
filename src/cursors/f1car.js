@@ -25,49 +25,52 @@ CursorFX.registerCursor('f1car', {
 
     function buildEngine(c) {
       const bus = audio.bus();
+      const allNodes = [];
+      const track = (n) => { allNodes.push(n); return n; };
       const nH = 40, real = new Float32Array(nH + 1), imag = new Float32Array(nH + 1);
       for (let n = 1; n <= nH; n++) imag[n] = (1 / Math.pow(n, 0.75)) * (n % 2 === 0 ? 1 : 0.85);
-      const oscA = c.createOscillator(); oscA.setPeriodicWave(c.createPeriodicWave(real, imag));
-      const oscB = c.createOscillator(); oscB.type = 'sawtooth';
-      const oscC = c.createOscillator(); oscC.type = 'sawtooth';
+      const oscA = track(c.createOscillator()); oscA.setPeriodicWave(c.createPeriodicWave(real, imag));
+      const oscB = track(c.createOscillator()); oscB.type = 'sawtooth';
+      const oscC = track(c.createOscillator()); oscC.type = 'sawtooth';
       oscA.frequency.value = RPM_IDLE * FIRING_HZ_MAX;
       oscB.frequency.value = RPM_IDLE * FIRING_HZ_MAX / 2;
       oscC.frequency.value = RPM_IDLE * FIRING_HZ_MAX / 4;
-      const gA = c.createGain(); gA.gain.value = 0.7;
-      const gB = c.createGain(); gB.gain.value = 0.22;
-      const gC = c.createGain(); gC.gain.value = 0.09;
-      const mix = c.createGain(); mix.gain.value = 0.6;
+      const gA = track(c.createGain()); gA.gain.value = 0.7;
+      const gB = track(c.createGain()); gB.gain.value = 0.22;
+      const gC = track(c.createGain()); gC.gain.value = 0.09;
+      const mix = track(c.createGain()); mix.gain.value = 0.6;
       oscA.connect(gA).connect(mix); oscB.connect(gB).connect(mix); oscC.connect(gC).connect(mix);
-      const jitter = c.createBufferSource(); jitter.buffer = audio.noise; jitter.loop = true;
-      const jLp = c.createBiquadFilter(); jLp.type = 'lowpass'; jLp.frequency.value = 22;
-      const jG = c.createGain(); jG.gain.value = 28;
+      const jitter = track(c.createBufferSource()); jitter.buffer = audio.noise; jitter.loop = true;
+      const jLp = track(c.createBiquadFilter()); jLp.type = 'lowpass'; jLp.frequency.value = 22;
+      const jG = track(c.createGain()); jG.gain.value = 28;
       jitter.connect(jLp).connect(jG);
       jG.connect(oscA.detune); jG.connect(oscB.detune); jG.connect(oscC.detune);
-      const hp = c.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 170;
-      const r1 = c.createBiquadFilter(); r1.type = 'peaking'; r1.frequency.value = 1150; r1.Q.value = 1.8; r1.gain.value = 7;
-      const r2 = c.createBiquadFilter(); r2.type = 'peaking'; r2.frequency.value = 2900; r2.Q.value = 2.4; r2.gain.value = 5;
-      const sh = c.createWaveShaper(); sh.curve = distortion(48); sh.oversample = '4x';
-      const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2200; lp.Q.value = 1.2;
-      const out = c.createGain(); out.gain.value = 0;
+      const hp = track(c.createBiquadFilter()); hp.type = 'highpass'; hp.frequency.value = 170;
+      const r1 = track(c.createBiquadFilter()); r1.type = 'peaking'; r1.frequency.value = 1150; r1.Q.value = 1.8; r1.gain.value = 7;
+      const r2 = track(c.createBiquadFilter()); r2.type = 'peaking'; r2.frequency.value = 2900; r2.Q.value = 2.4; r2.gain.value = 5;
+      const sh = track(c.createWaveShaper()); sh.curve = distortion(48); sh.oversample = '4x';
+      const lp = track(c.createBiquadFilter()); lp.type = 'lowpass'; lp.frequency.value = 2200; lp.Q.value = 1.2;
+      const out = track(c.createGain()); out.gain.value = 0;
       mix.connect(hp).connect(r1).connect(r2).connect(sh).connect(lp).connect(out).connect(bus);
-      const conv = c.createConvolver();
+      const conv = track(c.createConvolver());
       const len = Math.floor(c.sampleRate * 1.1), ir = c.createBuffer(2, len, c.sampleRate);
       for (let ch = 0; ch < 2; ch++) { const d = ir.getChannelData(ch); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.5); }
       conv.buffer = ir;
-      const wet = c.createGain(); wet.gain.value = 0.16;
+      const wet = track(c.createGain()); wet.gain.value = 0.16;
       out.connect(conv).connect(wet).connect(bus);
-      const wind = c.createBufferSource(); wind.buffer = audio.noise; wind.loop = true;
-      const wLp = c.createBiquadFilter(); wLp.type = 'lowpass'; wLp.frequency.value = 420;
-      const wG = c.createGain(); wG.gain.value = 0;
+      const wind = track(c.createBufferSource()); wind.buffer = audio.noise; wind.loop = true;
+      const wLp = track(c.createBiquadFilter()); wLp.type = 'lowpass'; wLp.frequency.value = 420;
+      const wG = track(c.createGain()); wG.gain.value = 0;
       wind.connect(wLp).connect(wG).connect(bus);
-      const scr = c.createBufferSource(); scr.buffer = audio.noise; scr.loop = true;
-      const sBp = c.createBiquadFilter(); sBp.type = 'bandpass'; sBp.frequency.value = 1500; sBp.Q.value = 14;
-      const sG = c.createGain(); sG.gain.value = 0;
+      const scr = track(c.createBufferSource()); scr.buffer = audio.noise; scr.loop = true;
+      const sBp = track(c.createBiquadFilter()); sBp.type = 'bandpass'; sBp.frequency.value = 1500; sBp.Q.value = 14;
+      const sG = track(c.createGain()); sG.gain.value = 0;
       scr.connect(sBp).connect(sG).connect(bus);
       oscA.start(); oscB.start(); oscC.start();
       jitter.start(0, 0.3); wind.start(0, 0.9); scr.start(0, 1.4);
-      const nodes = [oscA, oscB, oscC, jitter, wind, scr];
-      return {
+      const sources = [oscA, oscB, oscC, jitter, wind, scr];
+      const handle = audio.voice({
+        active: true,
         update() {
           const t = c.currentTime;
           const f0 = car.rpm * FIRING_HZ_MAX;
@@ -84,10 +87,16 @@ CursorFX.registerCursor('f1car', {
           sBp.frequency.setTargetAtTime(1300 + car.s * 900, t, 0.05);
         },
         stop() {
-          out.gain.setTargetAtTime(0, c.currentTime, 0.02);
-          setTimeout(() => { nodes.forEach((n) => { try { n.stop(); n.disconnect(); } catch (e) {} }); out.disconnect(); wG.disconnect(); sG.disconnect(); }, 150);
+          if (!this.active) return;
+          this.active = false;
+          try { out.gain.cancelScheduledValues(c.currentTime); out.gain.setTargetAtTime(0, c.currentTime, 0.02); } catch (e) {}
+          try { sources.forEach((n) => n.stop(c.currentTime + 0.1)); } catch (e) {}
+          setTimeout(() => {
+            allNodes.forEach((n) => { try { n.disconnect(); } catch (e) {} });
+          }, 180);
         },
-      };
+      });
+      return handle;
     }
 
     function crack(sharp) {
@@ -186,8 +195,10 @@ CursorFX.registerCursor('f1car', {
       }
 
       if (opts.engine) {
-        if (!engine && audio.get()) engine = buildEngine(audio.get());
-        if (engine) engine.update();
+        // Rebuild after sound was switched off (the voice registry stopped and deactivated
+        // the old engine) or after init, as soon as a running context is available again.
+        if ((!engine || !engine.active) && audio.get()) engine = buildEngine(audio.get());
+        if (engine && engine.active) engine.update();
       }
       state.meta = { kmh: Math.round(car.s * 340), gear: car.s < 0.02 ? 'N' : String(car.gear + 1), rpm: car.rpm };
     }
@@ -264,7 +275,7 @@ CursorFX.registerCursor('f1car', {
     return {
       update, render,
       onEnter() { car.x = state.x; car.y = state.y; },
-      destroy() { if (engine) engine.stop(); engine = null; state.meta = null; },
+      destroy() { if (engine) { audio.release(engine); engine = null; } state.meta = null; },
     };
   },
 });

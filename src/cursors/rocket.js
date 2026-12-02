@@ -12,12 +12,27 @@ CursorFX.registerCursor('rocket', {
     const sparks = [];
     let thr = null;
     function ensureThruster() {
-      const c = audio.get(); if (!c || thr || !opts.thruster) return;
+      if (!opts.thruster) return;
+      if (thr && thr.active) return;
+      const c = audio.get(); if (!c) return;
       const src = c.createBufferSource(); src.buffer = audio.noise; src.loop = true;
       const lp = c.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 500; lp.Q.value = 0.8;
       const gn = c.createGain(); gn.gain.value = 0;
       src.connect(lp).connect(gn).connect(audio.bus()); src.start(0, 0.5);
-      thr = { src, lp, gn, c };
+      // A long-lived loop: register it so core can stop and release the nodes when this
+      // instance is destroyed, when sound is switched off, or when CursorFX.destroy() runs.
+      thr = audio.voice({
+        active: true, c, src, lp, gn,
+        stop() {
+          if (!this.active) return;
+          this.active = false;
+          try { gn.gain.cancelScheduledValues(c.currentTime); gn.gain.setTargetAtTime(0, c.currentTime, 0.02); } catch (e) {}
+          try { src.stop(c.currentTime + 0.08); } catch (e) {}
+          setTimeout(() => {
+            try { src.disconnect(); lp.disconnect(); gn.disconnect(); } catch (e) {}
+          }, 150);
+        },
+      });
     }
     return {
       onEnter() { r.x = state.x; r.y = state.y; },
@@ -51,7 +66,7 @@ CursorFX.registerCursor('rocket', {
           p.x += p.vx * f; p.y += p.vy * f; const dd = Math.pow(0.92, f); p.vx *= dd; p.vy *= dd;
         }
         ensureThruster();
-        if (thr) {
+        if (thr && thr.active) {
           const t = thr.c.currentTime;
           thr.gn.gain.setTargetAtTime((0.05 + r.s * 0.35 + boost * 0.25), t, 0.06);
           thr.lp.frequency.setTargetAtTime(300 + r.s * 1800 + boost * 800, t, 0.08);
@@ -85,9 +100,7 @@ CursorFX.registerCursor('rocket', {
       },
       destroy() {
         const t = thr; thr = null;
-        if (!t) return;
-        try { t.gn.gain.setTargetAtTime(0, t.c.currentTime, 0.02); } catch (e) {}
-        setTimeout(() => { try { t.src.stop(); t.src.disconnect(); t.gn.disconnect(); } catch (e) {} }, 100);
+        if (t) audio.release(t);
       },
     };
   },

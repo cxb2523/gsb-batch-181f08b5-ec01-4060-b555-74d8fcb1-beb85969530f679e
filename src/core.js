@@ -111,16 +111,32 @@
   // ---------- audio (optional, synthesised, unlocked by the first gesture) ----------
 
   const audio = {
-    ctx: null, master: null, noise: null,
+    ctx: null, master: null, noise: null, _out: null,
+    // Long-lived voices (loops, engines) registered with voice(). Short one-shot sounds
+    // created by pop/tone/whoosh schedule their own stop and are not tracked here.
+    _voices: new Set(),
     enabled() { return !!config.sound; },
     // Returns a running AudioContext when sound is enabled and unlocked, otherwise null.
     get() { return config.sound && this.ctx && this.ctx.state === 'running' ? this.ctx : null; },
     bus() { return this.master; },
+    // Register a handle like { active, stop() } that owns sustained audio nodes. The engine
+    // stops and forgets it when the owning plugin is destroyed or sound is switched off.
+    voice(v) { if (v) this._voices.add(v); return v; },
+    release(v) {
+      if (!v) return;
+      if (typeof v.stop === 'function') { try { v.stop(); } catch (e) { console.error(e); } }
+      v.active = false;
+      this._voices.delete(v);
+    },
+    releaseAll() { Array.from(this._voices).forEach((v) => this.release(v)); },
     unlock() {
       if (!config.sound) return;
       const AC = global.AudioContext || global.webkitAudioContext;
       if (!AC) return;
-      if (!this.ctx) {
+      // Rebuild from scratch if a previous context was closed (destroy + init), so a fresh
+      // AudioContext, master chain, noise buffer and voice set are created for the new run.
+      if (!this.ctx || this.ctx.state === 'closed') {
+        this.close();
         const c = new AC();
         const master = c.createGain();
         master.gain.value = 0;
@@ -142,6 +158,14 @@
     },
     mute() {
       if (this.ctx && this._out) this._out.gain.setTargetAtTime(0, this.ctx.currentTime, 0.05);
+    },
+    // Stop every registered voice and tear the audio context down. Safe to call twice and
+    // safe when the context is already closed; init() can build a new one afterwards.
+    close() {
+      this.releaseAll();
+      const c = this.ctx;
+      this.ctx = null; this.master = null; this._out = null; this.noise = null;
+      if (c && c.state !== 'closed') { try { c.close().catch(() => {}); } catch (e) {} }
     },
     // Short noise burst through a band-pass: pops, cracks, bubbles.
     pop(o) {
@@ -268,6 +292,39 @@
     active[kind] = null;
   }
 
+  // Options are plain data (numbers, strings, booleans, arrays, null), so a small recursive
+  // comparison is enough to tell whether a layer actually changed.
+  function sameValue(a, b) {
+    if (a === b) return true;
+    if (typeof a !== typeof b) return false;
+    if (!a || !b || typeof a !== 'object') return false;
+    const aa = Array.isArray(a), bb = Array.isArray(b);
+    if (aa !== bb) return false;
+    if (aa) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
+      return true;
+    }
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+      const k = ka[i];
+      if (!Object.prototype.hasOwnProperty.call(b, k) || !sameValue(a[k], b[k])) return false;
+    }
+    return true;
+  }
+
+  // True when the live instance already matches the requested name and options, so switching
+  // an unrelated layer (or a no-op set) must leave it, and its sound, untouched.
+  function isCurrent(kind, name) {
+    const inst = active[kind];
+    if (!inst || inst.__name !== name) return false;
+    const def = registry[kind].get(name);
+    if (!def) return false;
+    const opts = Object.assign({}, def.defaults || {}, config.options[name] || {});
+    return sameValue(inst.__opts, opts);
+  }
+
   function applyNativeCursor() {
     const cur = active.cursor;
     const hide = config.hideNative && cur && !cur.__def.keepNative;
@@ -284,11 +341,22 @@
 
   function apply() {
     ['cursor', 'trail', 'click'].forEach((kind) => {
+      const name = config[kind];
+      if (!name) { destroyInstance(kind); return; }
+      // Only rebuild the layer whose plugin or options changed. Recreating everything on
+      // every set() would restart untouched layers and cut their sustained sound.
+      if (isCurrent(kind, name)) return;
       destroyInstance(kind);
-      if (config[kind]) active[kind] = makeInstance(kind, config[kind]);
+      active[kind] = makeInstance(kind, name);
     });
     applyNativeCursor();
-    if (config.sound) audio.unlock(); else audio.mute();
+    if (config.sound) audio.unlock();
+    else {
+      // Sound switched off: stop the loops the plugins started, not just the master gain,
+      // so no voice keeps running (and keeps its nodes alive) behind the silence.
+      audio.releaseAll();
+      audio.mute();
+    }
   }
 
   function ensureCanvas() {
@@ -499,7 +567,8 @@
         w, h, dpr, time: 0, dt: 1 / 60, f: 1, idle: 0, meta: null, shots: 0, cursorScale: 1,
       });
       const silent = { ctx: null, noise: null, get() { return null; }, bus() { return null; }, enabled() { return false; },
-        unlock() {}, mute() {}, pop() {}, tone() {}, whoosh() {} };
+        unlock() {}, mute() {}, pop() {}, tone() {}, whoosh() {},
+        voice(v) { return v; }, release() {}, releaseAll() {}, close() {} };
       const opts = Object.assign({}, def.defaults || {}, o.options || {});
       const inst = def.create(opts, { state: ps, util, audio: silent, config: opts, def, core: CursorFX }) || {};
       if (inst.onEnter) inst.onEnter();
@@ -522,7 +591,8 @@
       unbind();
       if (canvas) { canvas.remove(); canvas = null; g = null; }
       if (styleEl) { styleEl.remove(); styleEl = null; }
-      if (audio.ctx) { audio.ctx.close().catch(() => {}); audio.ctx = null; audio.master = null; }
+      // Stop every sustained voice and drop the context so a later init() starts clean.
+      audio.close();
     },
   };
 

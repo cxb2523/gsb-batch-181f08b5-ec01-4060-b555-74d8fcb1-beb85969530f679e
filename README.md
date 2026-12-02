@@ -169,6 +169,7 @@ CursorFX.set({ click: 'smiley' });
 - `state` gives you the pointer: `x, y, vx, vy, speed, heading, down, hover, seen, inside, w, h, time, reduceMotion`.
 - `util` has `rand, pick, clamp, lerp, hsla, rrect, star, heart, sprite, drawSprite, samplePoints, particleList`.
 - `audio` has `pop, tone, whoosh` (all no-ops when sound is off or not yet unlocked), plus `get()` for a raw `AudioContext` and `bus()` to connect your own nodes.
+- For long-lived sound (loops, engines), register the handle with `audio.voice({ active, stop() })`. Core calls `stop()` when the plugin is destroyed, when sound is switched off, and on `CursorFX.destroy()`, then the plugin disconnects its own nodes — set `active = false` when done. Rebuild lazily (check `audio.get()`) on the next `update`, which covers re-enabling sound and re-`init()`.
 - Frame values are in per-frame units at 60 fps; scale motion by `f` so it looks the same at 120 Hz.
 - Cursors use `update/render` plus optional `onEnter`, `onDown`, `onUp`. Trails use `update/render`. Click effects add `trigger(x, y, event)`.
 
@@ -224,10 +225,13 @@ The `extension/` folder is a Manifest V3 extension that runs CursorFX on every p
 
 ```bash
 npm run build      # bundle src/ into dist/cursorfx.js and copy it into extension/
+npm test           # audio lifecycle tests (mock Web Audio + DOM, no dependencies)
 npm start          # serve the studio at http://localhost:8765
 ```
 
 There is no build tooling to install. Plugins are plain scripts that register themselves, so you can also load `src/core.js` and individual plugin files directly.
+
+`npm test` runs `test/audio-lifecycle.test.js`, which loads the built bundle under a mock `AudioContext` and asserts that sustained loops start, stop, release their nodes and rebuild across layer switches, sound toggles and destroy/init cycles. `test/audio-lifecycle.html` is a manual page that prints the live audio state while you switch presets; `node test/browser-check.js` runs the same scenarios in headless Chrome/Edge against the real Web Audio API.
 
 ## Accessibility and performance
 
