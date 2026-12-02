@@ -502,7 +502,9 @@ Pause game.
 game.pause();
 ```
 
-Stop updates, keep rendering.
+Stop updates and freeze rendering; the canvas keeps its last frame.
+`resume()` repaints once and resets the frame clock, so the paused duration
+is never integrated into `deltaTime`.
 
 **restart()**
 

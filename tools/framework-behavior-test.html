@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GameFramework Behavior Test</title>
+<style>
+    body { background: #111; color: #ddd; font-family: system-ui, sans-serif; margin: 0; padding: 20px; }
+    h1 { font-size: 18px; font-weight: 600; }
+    #canvas { border: 1px solid #444; display: block; margin: 12px 0; }
+    button { background: #222; color: #eee; border: 1px solid #555; padding: 6px 12px; margin: 0 6px 6px 0; cursor: pointer; border-radius: 4px; }
+    button:hover { background: #333; }
+    #log { font-family: ui-monospace, monospace; font-size: 13px; white-space: pre-wrap; max-height: 320px; overflow: auto; }
+    .pass { color: #6c6; }
+    .fail { color: #f66; }
+    .info { color: #8ac; }
+</style>
+</head>
+<body>
+<h1>GameFramework behavior test</h1>
+<p class="info">Open this file directly in a browser (no server needed). Move with the blue block, pause, wait several seconds, then resume: it must continue from where it stopped and not jump. Orange block is used for spatial-grid checks. Red block is removed by the grid check.</p>
+
+<canvas id="canvas" width="480" height="320"></canvas>
+
+<div>
+    <button id="pauseBtn">Pause</button>
+    <button id="resumeBtn">Resume</button>
+    <button id="soundBtn">Play sound</button>
+    <button id="gridBtn">Run grid checks</button>
+</div>
+
+<div id="log"></div>
+
+<script src="../lib/game-framework.js"></script>
+<script>
+(function () {
+    const logEl = document.getElementById('log');
+    const game = new GameFramework('canvas', 480, 320);
+
+    function log(msg, cls) {
+        const line = document.createElement('div');
+        line.textContent = msg;
+        if (cls) line.className = cls;
+        logEl.appendChild(line);
+        logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    let passes = 0;
+    let failures = 0;
+    function assert(cond, msg) {
+        if (cond) { passes++; log('PASS  ' + msg, 'pass'); }
+        else { failures++; log('FAIL  ' + msg, 'fail'); }
+    }
+
+    // ---- Probe entities ---------------------------------------------------
+
+    // Walker bounces around the canvas; motion makes pause/resume visible.
+    const walker = {
+        x: 40, y: 120, width: 24, height: 24, vx: 2.4, vy: 1.2,
+        update() {
+            this.x += this.vx;
+            this.y += this.vy;
+            if (this.x <= 0 || this.x >= 480 - this.width) this.vx *= -1;
+            if (this.y <= 0 || this.y >= 320 - this.height) this.vy *= -1;
+            this.x = Math.max(0, Math.min(480 - this.width, this.x));
+            this.y = Math.max(0, Math.min(320 - this.height, this.y));
+        },
+        draw(ctx) {
+            ctx.fillStyle = '#4cf';
+            ctx.fillRect(this.x, this.y, this.width, this.height);
+        },
+    };
+    game.addEntity(walker);
+
+    // Marker stays put; used by the spatial-grid checks.
+    const marker = {
+        x: 360, y: 200, width: 24, height: 24,
+        draw(ctx) {
+            ctx.fillStyle = '#f84';
+            ctx.fillRect(this.x, this.y, this.width, this.height);
+        },
+    };
+    game.addEntity(marker);
+
+    // Doomed entity is removed by the grid checks.
+    const doomed = {
+        x: 120, y: 260, width: 18, height: 18,
+        draw(ctx) {
+            ctx.fillStyle = '#e55';
+            ctx.fillRect(this.x, this.y, this.width, this.height);
+        },
+    };
+    game.addEntity(doomed);
+
+    // ---- Instrument counters ---------------------------------------------
+    let drawnFrames = 0;
+    let lostFrames = 0;
+    let bigDelta = 0;
+
+    const originalDraw = game.draw.bind(game);
+    game.draw = function () {
+        drawnFrames++;
+        originalDraw();
+    };
+
+    const originalUpdate = game.update.bind(game);
+    game.update = function () {
+        if (game.deltaTime > 0.2) {
+            bigDelta = game.deltaTime;
+            lostFrames++;
+        }
+        originalUpdate();
+    };
+
+    // ---- Pause / resume --------------------------------------------------
+    let pausedState = null;
+    document.getElementById('pauseBtn').addEventListener('click', () => {
+        if (game.paused) { log('Already paused.', 'info'); return; }
+        pausedState = {
+            drawn: drawnFrames,
+            walkerX: walker.x,
+            walkerY: walker.y,
+            at: performance.now(),
+        };
+        game.pause();
+        log('Paused. Drawing frozen at ' + drawnFrames + ' frames. Wait several seconds, then resume.', 'info');
+    });
+
+    document.getElementById('resumeBtn').addEventListener('click', () => {
+        if (!game.paused) { log('Not paused.', 'info'); return; }
+        const waited = performance.now() - pausedState.at;
+        game.resume();
+        const resumedAt = performance.now();
+        setTimeout(() => {
+            assert(waited > 1000, 'paused for a measurable window (' + Math.round(waited) + ' ms)');
+            assert(drawnFrames >= pausedState.drawn + 1, 'drawing resumed after pause');
+            assert(bigDelta === 0, 'no frame integrated the paused duration (delta max ' + bigDelta.toFixed(3) + 's)');
+            // Walker should have moved only a small, normal amount since resume.
+            const moved = Math.hypot(walker.x - pausedState.walkerX, walker.y - pausedState.walkerY);
+            const elapsed = (performance.now() - resumedAt) / 1000;
+            assert(moved < 5 * elapsed + 40, 'walker did not teleport on resume (' + moved.toFixed(1) + 'px)');
+            log('Resume checks done.', 'info');
+        }, 300);
+    });
+
+    // ---- Sound ------------------------------------------------------------
+    let soundPresses = 0;
+    let contextAtFirst = null;
+    document.getElementById('soundBtn').addEventListener('click', () => {
+        soundPresses++;
+        game.playSound(660, 180, 0.2);
+        if (!contextAtFirst) contextAtFirst = game._audioContext;
+        assert(soundPresses === 1 || game._audioContext === contextAtFirst,
+            'AudioContext reused on press #' + soundPresses);
+    });
+
+    // ---- Spatial grid -----------------------------------------------------
+    function gridChecks() {
+        log('--- Spatial grid checks ---', 'info');
+        let found = game.getNearbyEntities(marker.x, marker.y, 40);
+        assert(found.includes(marker), 'marker found at its current cell');
+
+        marker.x = 40;
+        marker.y = 40;
+        game.updateSpatialGrid(marker);
+        found = game.getNearbyEntities(360, 200, 40);
+        assert(!found.includes(marker), 'marker no longer returned at its old cell');
+        found = game.getNearbyEntities(40, 40, 40);
+        assert(found.includes(marker), 'marker returned at its new cell');
+
+        assert(game.getNearbyEntities(doomed.x, doomed.y, 40).includes(doomed),
+            'doomed entity indexed before removal');
+        game.removeEntity(doomed);
+        assert(!game.getNearbyEntities(doomed.x, doomed.y, 40).includes(doomed),
+            'doomed entity absent from queries after removeEntity');
+        assert(game.entities.indexOf(doomed) === -1, 'doomed entity absent from entity list');
+    }
+
+    // ---- Stop / restart ---------------------------------------------------
+    document.getElementById('gridBtn').addEventListener('click', () => {
+        gridChecks();
+        game.stop();
+        assert(game._audioContext === null, 'stop() released the AudioContext');
+        assert(game.paused === false && game.running === false, 'stop() cleared run state');
+        game.stop();
+        assert(true, 'second stop() did not throw');
+        game.playSound(440, 100);
+        assert(game._audioContext !== null, 'playSound() recreates a context after stop');
+    });
+
+    // ---- Run --------------------------------------------------------------
+    game.start();
+    log('Started. Use the buttons above.', 'info');
+
+    setInterval(() => {
+        log('status: drawn=' + drawnFrames + ', paused=' + game.paused +
+            ', walker=(' + walker.x.toFixed(0) + ',' + walker.y.toFixed(0) + ')' +
+            ', delta=' + game.deltaTime.toFixed(3) + 's');
+    }, 2500);
+
+    window.__testHarness = {
+        game,
+        assert,
+        summary: () => ({ passes, failures, drawnFrames, bigDelta }),
+    };
+})();
+</script>
+</body>
+</html>

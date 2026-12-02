@@ -561,9 +561,14 @@ this.ctx.globalAlpha = 1;
 #### Basic Sound Playback
 
 ```javascript
+// Reuse one AudioContext for the lifetime of the game; creating a new one
+// per sound leaks audio resources and browsers limit how many may exist.
 function playSound(frequency = 440, duration = 100, volume = 0.3) {
     try {
-        const audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        if (!this._audioContext) {
+            this._audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        const audioContext = this._audioContext;
         const now = audioContext.currentTime;
         const endTime = now + duration / 1000;
 
@@ -584,6 +589,9 @@ function playSound(frequency = 440, duration = 100, volume = 0.3) {
     }
 }
 ```
+
+`GameFramework.stop()` closes the shared context and releases any still-sounding
+oscillators; it is safe to call more than once.
 
 #### Common Frequencies
 
