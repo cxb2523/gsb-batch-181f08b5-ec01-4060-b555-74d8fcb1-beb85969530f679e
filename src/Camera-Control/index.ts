@@ -38,6 +38,15 @@ export class CameraControl {
   private longPressTimeouts: Map<string, number> = new Map();
   private longPressRafIds: Map<string, number> = new Map();
   private movementSpeedScale: number = 1; // 可调节的平移速度系数
+  // 挂在 document 上的全局监听引用：必须与注册时是同一个函数，destroy 才能精确移除
+  private documentMouseMoveHandler: ((event: MouseEvent) => void) | null = null;
+  private documentMouseUpHandler: ((event: MouseEvent) => void) | null = null;
+  // mousedown 已经立即执行过一次动作的方向按钮；紧随其后的 click 据此跳过，避免重复触发
+  private suppressedClickButtons: Set<string> = new Set();
+  // 滑块松手回中动画的延时器，销毁时一并清理
+  private sliderResetTimeout: number | null = null;
+  // 长按首次触发后的延迟（ms）
+  private static readonly LONG_PRESS_DELAY_MS = 150;
 
   constructor(options: CameraControlOptions) {
     this.viewer = options.viewer;
@@ -66,17 +75,43 @@ export class CameraControl {
 
   // 公共方法
   public destroy(): void {
-    if (this.isDestroyed) return;
+    this.teardown();
+  }
 
+  // 统一收尾流程：destroy() 与 isViewerValid() 判定 viewer 失效后共用，
+  // 保证所有定时器、长按循环、全局监听与 DOM 都被可靠释放；重复调用安全无副作用。
+  private teardown(): void {
+    if (this.isDestroyed) return;
     this.isDestroyed = true;
-    document.removeEventListener('mousemove', this.handleMouseMove);
-    document.removeEventListener('mouseup', this.handleMouseUp);
-    this.stopAutoZoom();
+
+    // 停止相机状态轮询、自动缩放与滑块回中延时
     this.stopCameraStateUpdate();
+    this.stopAutoZoom();
+    this.stopSliderResetTimer();
+
+    // 停止所有长按的 timeout / interval / requestAnimationFrame
     this.clearAllLongPress();
 
+    // 移除挂在 document 上的 mousemove / mouseup 监听
+    // （使用 setupEventListeners 中注册时保存的同一函数引用）
+    if (this.documentMouseMoveHandler) {
+      document.removeEventListener(
+        'mousemove',
+        this.documentMouseMoveHandler,
+      );
+      this.documentMouseMoveHandler = null;
+    }
+    if (this.documentMouseUpHandler) {
+      document.removeEventListener('mouseup', this.documentMouseUpHandler);
+      this.documentMouseUpHandler = null;
+    }
+
+    this.isDragging = false;
+    this.suppressedClickButtons.clear();
+
+    // 移除面板 DOM；按钮、滑块等元素自身上的监听随节点一起回收
     if (this.container && this.container.parentNode) {
-      this.container.remove();
+      this.container.parentNode.removeChild(this.container);
     }
   }
 
@@ -106,7 +141,7 @@ export class CameraControl {
 
   // 根据海拔高度计算动态数值
   private getDynamicValue(baseValue: number, type: 'rotation' | 'movement'): number {
-    if (!this.isViewerValid()) {
+    if (this.isDestroyed || !this.isViewerValid()) {
       return baseValue;
     }
 
@@ -155,6 +190,29 @@ export class CameraControl {
     }
   }
 
+  // 跨环境 requestAnimationFrame（jsdom / happy-dom / 浏览器 / Node 均可用）
+  private scheduleAnimationFrame(callback: FrameRequestCallback): number {
+    const raf =
+      (typeof window !== 'undefined' && window.requestAnimationFrame) ||
+      globalThis.requestAnimationFrame;
+    return raf.call(
+      typeof window !== 'undefined' ? window : globalThis,
+      callback,
+    );
+  }
+
+  private cancelAnimationFrameId(id: number): void {
+    const caf =
+      (typeof window !== 'undefined' && window.cancelAnimationFrame) ||
+      globalThis.cancelAnimationFrame;
+    if (caf) {
+      caf.call(
+        typeof window !== 'undefined' ? window : globalThis,
+        id,
+      );
+    }
+  }
+
   // 清除所有长按定时器
   private clearAllLongPress(): void {
     this.longPressIntervals.forEach((interval) => {
@@ -168,7 +226,7 @@ export class CameraControl {
     this.longPressTimeouts.clear();
 
     this.longPressRafIds.forEach((id) => {
-      cancelAnimationFrame(id);
+      this.cancelAnimationFrameId(id);
     });
     this.longPressRafIds.clear();
   }
@@ -176,52 +234,91 @@ export class CameraControl {
   // 清除特定按钮的长按定时器
   private clearLongPress(buttonId: string): void {
     const interval = this.longPressIntervals.get(buttonId);
-    if (interval) {
+    if (interval !== undefined) {
       clearInterval(interval);
       this.longPressIntervals.delete(buttonId);
     }
 
     const timeout = this.longPressTimeouts.get(buttonId);
-    if (timeout) {
+    if (timeout !== undefined) {
       clearTimeout(timeout);
       this.longPressTimeouts.delete(buttonId);
     }
 
     const rafId = this.longPressRafIds.get(buttonId);
-    if (rafId) {
-      cancelAnimationFrame(rafId);
+    if (rafId !== undefined) {
+      this.cancelAnimationFrameId(rafId);
       this.longPressRafIds.delete(buttonId);
     }
   }
 
+  // 消费一次“mousedown 已触发”标记：返回 true 表示紧随其后的 click 应被吞掉
+  private consumeClickSuppression(buttonId: string): boolean {
+    if (this.suppressedClickButtons.has(buttonId)) {
+      this.suppressedClickButtons.delete(buttonId);
+      return true;
+    }
+    return false;
+  }
+
   // 开始长按
-  private handleLongPressStart(event: MouseEvent, buttonId: string, action: () => void): void {
+  private handleLongPressStart(
+    event: MouseEvent,
+    buttonId: string,
+    action: () => void,
+  ): void {
+    if (this.isDestroyed) return;
+
     event.preventDefault();
 
-    // 立即执行一次动作
+    // 同一按钮若残留上一次按压的定时器，先彻底清理，避免泄漏与重复循环
+    this.clearLongPress(buttonId);
+
+    // 标记本次按压：mousedown 已立即执行一次，后续 click 不再重复执行
+    this.suppressedClickButtons.add(buttonId);
+
+    // 立即执行一次动作（保持既有交互语义）
     action();
 
     // 设置长按延迟（150ms后开始连续执行）
     const timeout = window.setTimeout(() => {
+      // 延迟定时器已触发，移除其记录（id 已失效，clearTimeout 亦无害）
+      this.longPressTimeouts.delete(buttonId);
+
+      if (this.isDestroyed) {
+        this.clearLongPress(buttonId);
+        return;
+      }
+
       const loop = () => {
+        // 组件销毁或该按钮的循环已被取消时，不再调度下一帧
         if (this.isDestroyed) {
-          this.clearLongPress(buttonId);
+          this.longPressRafIds.delete(buttonId);
           return;
         }
+
         action();
-        const id = requestAnimationFrame(loop);
+
+        const id = this.scheduleAnimationFrame(loop);
         this.longPressRafIds.set(buttonId, id);
       };
-      const id = requestAnimationFrame(loop);
+
+      const id = this.scheduleAnimationFrame(loop);
       this.longPressRafIds.set(buttonId, id);
-    }, 150);
+    }, CameraControl.LONG_PRESS_DELAY_MS);
 
     this.longPressTimeouts.set(buttonId, timeout);
   }
 
-  // 结束长按
+  // 结束长按（按钮 mouseup）：停止循环，但保留 click 抑制标记供紧随的 click 消费
   private handleLongPressEnd(buttonId: string): void {
     this.clearLongPress(buttonId);
+  }
+
+  // 长按被取消（指针移出按钮等）：停止循环并解除 click 抑制，避免遗留标记
+  private handleLongPressCancel(buttonId: string): void {
+    this.clearLongPress(buttonId);
+    this.suppressedClickButtons.delete(buttonId);
   }
 
   // 自动添加到页面
@@ -366,24 +463,37 @@ export class CameraControl {
       btn.className = `cesium-kit-control-btn cesium-kit-arrow-btn ${dir}`;
       btn.title = title;
 
-      // 添加长按支持
+      const buttonId = `pan-${dir}`;
+
       // 视觉按下态
-      btn.addEventListener('mousedown', () => {
-        btn.classList.add('pressed');
-        controlCircle.setAttribute('data-active-dir', dir);
-      });
       const clearActive = () => {
         btn.classList.remove('pressed');
         controlCircle.removeAttribute('data-active-dir');
       };
-      btn.addEventListener('mouseup', clearActive);
-      btn.addEventListener('mouseleave', clearActive);
-      btn.addEventListener('mousedown', (e) => this.handleLongPressStart(e, `pan-${dir}`, () => this.panCamera(dir as any)));
-      btn.addEventListener('mouseup', () => this.handleLongPressEnd(`pan-${dir}`));
-      btn.addEventListener('mouseleave', () => this.handleLongPressEnd(`pan-${dir}`));
+
+      // mousedown：视觉按下 + 长按（内部立即执行一次平移）
+      btn.addEventListener('mousedown', (e) => {
+        if (this.isDestroyed) return;
+        btn.classList.add('pressed');
+        controlCircle.setAttribute('data-active-dir', dir);
+        this.handleLongPressStart(e, buttonId, () =>
+          this.panCamera(dir as 'down' | 'left' | 'right' | 'up'),
+        );
+      });
+      btn.addEventListener('mouseup', () => {
+        clearActive();
+        this.handleLongPressEnd(buttonId);
+      });
+      btn.addEventListener('mouseleave', () => {
+        clearActive();
+        this.handleLongPressCancel(buttonId);
+      });
+      // click 仅在不是由本次 mousedown 触发时执行（如键盘激活）；
+      // 鼠标按压路径下 mousedown 已执行过一次，这里吞掉重复触发
       btn.addEventListener('click', (e) => {
         e.preventDefault();
-        this.panCamera(dir as any);
+        if (this.consumeClickSuppression(buttonId)) return;
+        this.panCamera(dir as 'down' | 'left' | 'right' | 'up');
       });
 
       btn.innerHTML = this.getSvgIcon(`line-md--chevron-small-${dir}`);
@@ -426,24 +536,36 @@ export class CameraControl {
       btn.className = `cesium-kit-control-btn cesium-kit-arrow-btn ${dir}`;
       btn.title = title;
 
-      // 添加长按支持
+      const buttonId = `rotate-${dir}`;
+
       // 视觉按下态
-      btn.addEventListener('mousedown', () => {
-        btn.classList.add('pressed');
-        controlCircle.setAttribute('data-active-dir', dir);
-      });
       const clearActive = () => {
         btn.classList.remove('pressed');
         controlCircle.removeAttribute('data-active-dir');
       };
-      btn.addEventListener('mouseup', clearActive);
-      btn.addEventListener('mouseleave', clearActive);
-      btn.addEventListener('mousedown', (e) => this.handleLongPressStart(e, `rotate-${dir}`, () => this.rotateCamera(dir as any)));
-      btn.addEventListener('mouseup', () => this.handleLongPressEnd(`rotate-${dir}`));
-      btn.addEventListener('mouseleave', () => this.handleLongPressEnd(`rotate-${dir}`));
+
+      // mousedown：视觉按下 + 长按（内部立即执行一次旋转）
+      btn.addEventListener('mousedown', (e) => {
+        if (this.isDestroyed) return;
+        btn.classList.add('pressed');
+        controlCircle.setAttribute('data-active-dir', dir);
+        this.handleLongPressStart(e, buttonId, () =>
+          this.rotateCamera(dir as 'down' | 'left' | 'right' | 'up'),
+        );
+      });
+      btn.addEventListener('mouseup', () => {
+        clearActive();
+        this.handleLongPressEnd(buttonId);
+      });
+      btn.addEventListener('mouseleave', () => {
+        clearActive();
+        this.handleLongPressCancel(buttonId);
+      });
+      // 鼠标按压路径下 mousedown 已执行一次，click 不再重复；键盘激活等无 mousedown 的 click 仍生效
       btn.addEventListener('click', (e) => {
         e.preventDefault();
-        this.rotateCamera(dir as any);
+        if (this.consumeClickSuppression(buttonId)) return;
+        this.rotateCamera(dir as 'down' | 'left' | 'right' | 'up');
       });
 
       btn.innerHTML = this.getSvgIcon(`line-md--chevron-small-${dir}`);
@@ -564,14 +686,20 @@ export class CameraControl {
 
   // 相机控制方法
   private handleMouseDown(event: MouseEvent): void {
+    if (this.isDestroyed) return;
     this.isDragging = true;
-    if (this.viewer) {
-      this.baseHeight = this.viewer.camera.positionCartographic.height;
+    if (this.isViewerValid()) {
+      try {
+        this.baseHeight = this.viewer.camera.positionCartographic.height;
+      } catch (error) {
+        console.warn('CameraControl: Failed to read camera height:', error);
+      }
     }
     event.preventDefault();
   }
 
   private handleMouseMove(event: MouseEvent): void {
+    if (this.isDestroyed) return;
     if (!this.isDragging || !this.zoomSliderRef) return;
 
     const rect = this.zoomSliderRef.getBoundingClientRect();
@@ -613,6 +741,7 @@ export class CameraControl {
   }
 
   private handleMouseUp(_event: MouseEvent): void {
+    if (this.isDestroyed) return;
     if (this.isDragging) {
       this.isDragging = false;
       this.stopAutoZoom();
@@ -621,7 +750,7 @@ export class CameraControl {
   }
 
   private handleSliderClick(event: MouseEvent): void {
-    if (!this.zoomSliderRef) return;
+    if (this.isDestroyed || !this.zoomSliderRef) return;
 
     const rect = this.zoomSliderRef.getBoundingClientRect();
     const y = event.clientY - rect.top;
@@ -643,6 +772,7 @@ export class CameraControl {
   }
 
   private panCamera(direction: 'down' | 'left' | 'right' | 'up'): void {
+    if (this.isDestroyed) return;
     if (!this.isViewerValid()) {
       console.warn('CameraControl: Cannot pan camera, viewer is invalid');
       return;
@@ -656,6 +786,13 @@ export class CameraControl {
     }
   }
 
+  private stopSliderResetTimer(): void {
+    if (this.sliderResetTimeout !== null) {
+      clearTimeout(this.sliderResetTimeout);
+      this.sliderResetTimeout = null;
+    }
+  }
+
   private resetSliderToCenter(): void {
     const sliderHandle = this.container.querySelector(
       '.cesium-kit-slider-handle',
@@ -664,7 +801,11 @@ export class CameraControl {
       sliderHandle.style.transition = 'top 0.3s ease-out';
       sliderHandle.style.top = '50%';
 
-      setTimeout(() => {
+      // 清理上一次回中延时，避免多个定时器叠加
+      this.stopSliderResetTimer();
+      this.sliderResetTimeout = window.setTimeout(() => {
+        this.sliderResetTimeout = null;
+        if (this.isDestroyed) return;
         this.currentZoomLevel = 50;
         this.sliderOffset = 0;
         sliderHandle.style.transition = '';
@@ -673,6 +814,7 @@ export class CameraControl {
   }
 
   private resetToNorth(): void {
+    if (this.isDestroyed) return;
     if (!this.isViewerValid()) {
       console.warn('CameraControl: Cannot reset to north, viewer is invalid');
       return;
@@ -692,6 +834,7 @@ export class CameraControl {
   }
 
   private rotateCamera(direction: 'down' | 'left' | 'right' | 'up'): void {
+    if (this.isDestroyed) return;
     if (!this.isViewerValid()) {
       console.warn('CameraControl: Cannot rotate camera, viewer is invalid');
       return;
@@ -749,11 +892,22 @@ export class CameraControl {
   }
 
   private setupEventListeners(): void {
-    document.addEventListener('mousemove', (e) => this.handleMouseMove(e));
-    document.addEventListener('mouseup', (e) => this.handleMouseUp(e));
+    // 保存稳定的函数引用：add/removeEventListener 必须传入同一引用才能移除
+    this.documentMouseMoveHandler = (event: MouseEvent) => {
+      if (this.isDestroyed) return;
+      this.handleMouseMove(event);
+    };
+    this.documentMouseUpHandler = (event: MouseEvent) => {
+      if (this.isDestroyed) return;
+      this.handleMouseUp(event);
+    };
+
+    document.addEventListener('mousemove', this.documentMouseMoveHandler);
+    document.addEventListener('mouseup', this.documentMouseUpHandler);
   }
 
   private setZoomLevel(level: number): void {
+    if (this.isDestroyed) return;
     if (!this.isViewerValid()) {
       console.warn('CameraControl: Cannot set zoom level, viewer is invalid');
       return;
@@ -783,12 +937,19 @@ export class CameraControl {
   private startAutoZoom(direction: 'in' | 'out'): void {
     if (this.autoZoomInterval) {
       clearInterval(this.autoZoomInterval);
+      this.autoZoomInterval = null;
     }
 
     this.autoZoomInterval = window.setInterval(() => {
+      if (this.isDestroyed) {
+        this.stopAutoZoom();
+        return;
+      }
+
       if (!this.isViewerValid()) {
         console.warn('CameraControl: Auto zoom stopped, viewer is invalid');
-        this.stopAutoZoom();
+        // viewer 失效：走与 destroy 完全相同的统一收尾流程
+        this.destroy();
         return;
       }
 
@@ -813,7 +974,10 @@ export class CameraControl {
       }
 
       if (!this.isViewerValid()) {
-        console.warn('CameraControl: Viewer is no longer valid, destroying component');
+        console.warn(
+          'CameraControl: Viewer is no longer valid, running shared teardown',
+        );
+        // 与 destroy() 同一套收尾流程（幂等），而不是仅打日志
         this.destroy();
         return;
       }
@@ -914,6 +1078,7 @@ export class CameraControl {
   }
 
   private zoomIn(): void {
+    if (this.isDestroyed) return;
     if (!this.isViewerValid()) {
       console.warn('CameraControl: Cannot zoom in, viewer is invalid');
       return;
@@ -929,6 +1094,7 @@ export class CameraControl {
   }
 
   private zoomOut(): void {
+    if (this.isDestroyed) return;
     if (!this.isViewerValid()) {
       console.warn('CameraControl: Cannot zoom out, viewer is invalid');
       return;

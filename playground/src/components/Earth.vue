@@ -1,6 +1,14 @@
 <template>
     <div class="viewer-container" ref="viewerContainer">
       <div id="camera-bar" class="camera-bar" ref="cameraBar"></div>
+
+      <!-- CameraControl 生命周期验证入口（仅 playground 调试用，不影响库面板外观与相机操作语义） -->
+      <div class="lifecycle-verify-bar">
+        <span class="lifecycle-verify-title">CameraControl 生命周期验证</span>
+        <button type="button" class="lifecycle-verify-btn" @click="destroyCameraPanel">销毁面板</button>
+        <button type="button" class="lifecycle-verify-btn" @click="recreateCameraPanel">重建面板</button>
+        <button type="button" class="lifecycle-verify-btn danger" @click="simulateViewerInvalid">模拟 Viewer 失效</button>
+      </div>
     </div>
   </template>
 
@@ -11,7 +19,10 @@
   import '../cesium-kit/styles/camera-control.css';
 
   const viewerContainer = ref<HTMLDivElement>();
+  const cameraBar = ref<HTMLDivElement>();
   let viewer: Cesium.Viewer | null = null;
+  // 提升到组件作用域，便于 onBeforeUnmount 与验证按钮统一收尾
+  let cameraControl: InstanceType<typeof createCameraControl> | null = null;
 
   // 测试数据
   const markerConfig = ref({
@@ -73,7 +84,7 @@
     console.log('Creating camera control...');
     console.log('Target container:', document.getElementById('camera-bar'));
 
-    const cameraControl = createCameraControl({
+    cameraControl = createCameraControl({
       viewer,
       zoomDistance: 500,
       containerId: 'camera-bar', // 可选，指定容器ID
@@ -83,6 +94,12 @@
 
     console.log('Camera control created:', cameraControl);
     console.log('Camera control container:', cameraControl.getContainer());
+
+    // 暴露到全局，方便控制台验证生命周期收尾
+    window['cameraControl'] = cameraControl;
+    window['cameraControlClose'] = () => destroyCameraPanel();
+    window['cameraControlRecreate'] = () => recreateCameraPanel();
+    window['cameraControlBreakViewer'] = () => simulateViewerInvalid();
 
     viewer.camera.flyTo({
       destination: Cesium.Cartesian3.fromDegrees(107.47989129086449, 44.06166875558195, 1000),
@@ -153,11 +170,8 @@
     //   });
     // });
 
-    // 将相机控制实例保存到全局，方便调试
-    window['cameraControlClose'] = function(){
-      cameraControl.destroy();
-    };
-
+    // 生命周期验证入口（cameraControlClose / Recreate / BreakViewer）
+    // 已在创建相机控制实例后统一挂载到 window。
 
     window['testCameraMoveEvent'] = ()=>{
       const position = cameraMoveEvent.getPosition();
@@ -298,8 +312,55 @@
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
   }
 
+  // —— CameraControl 生命周期验证入口 ——
+  // 销毁面板：停止轮询/自动缩放/长按循环并移除 document 监听与 DOM（重复调用安全）
+  function destroyCameraPanel() {
+    cameraControl?.destroy();
+    cameraControl = null;
+    window['cameraControl'] = null;
+    console.log('[Earth] CameraControl destroyed（可重复调用，无副作用）');
+  }
+
+  // 重建面板：在同一个仍有效的 viewer 上重新创建 CameraControl
+  function recreateCameraPanel() {
+    if (!viewer) {
+      console.warn('[Earth] viewer 不存在或已销毁，无法重建 CameraControl');
+      return;
+    }
+    // 若旧实例仍持有（例如通过其他路径创建），先走统一收尾
+    cameraControl?.destroy();
+    cameraControl = createCameraControl({
+      viewer,
+      zoomDistance: 500,
+      containerId: 'camera-bar',
+      showCameraInfo: true,
+    });
+    cameraControl.setMovementSpeedScale(0.8);
+    window['cameraControl'] = cameraControl;
+    console.log('[Earth] CameraControl recreated:', cameraControl.getContainer());
+  }
+
+  // 模拟 viewer 失效：销毁 Cesium Viewer；CameraControl 的 50ms 轮询
+  // 会通过 isViewerValid() 检测到失效并执行与 destroy() 相同的收尾流程
+  function simulateViewerInvalid() {
+    if (!viewer) {
+      console.warn('[Earth] viewer 已不存在');
+      return;
+    }
+    console.log('[Earth] 模拟 viewer 失效，等待 CameraControl 自动收尾...');
+    try {
+      viewer.destroy();
+    } catch (error) {
+      console.warn('[Earth] viewer.destroy() 失败:', error);
+    }
+    viewer = null;
+  }
+
   // 组件销毁时清理
   onBeforeUnmount(() => {
+    // 先收尾相机控制面板，再销毁 viewer，避免轮询/全局监听操作已失效的 camera
+    cameraControl?.destroy();
+    cameraControl = null;
     if (viewer) {
       viewer.destroy();
       viewer = null;
@@ -319,6 +380,54 @@
     top: 20px;
     right: 20px;
     z-index: 1000;
+  }
+
+  /* CameraControl 生命周期验证工具条（仅 playground 调试入口） */
+  .lifecycle-verify-bar {
+    position: absolute;
+    left: 20px;
+    bottom: 20px;
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    background: rgba(20, 24, 31, 0.88);
+    border: 1px solid rgba(0, 212, 255, 0.35);
+    border-radius: 8px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+    backdrop-filter: blur(8px);
+  }
+
+  .lifecycle-verify-title {
+    font-size: 12px;
+    color: #00d4ff;
+    font-weight: 600;
+    white-space: nowrap;
+    margin-right: 4px;
+  }
+
+  .lifecycle-verify-btn {
+    flex: none;
+    padding: 6px 10px;
+    font-size: 12px;
+    border-radius: 4px;
+    background: #00d4ff;
+    color: #06222e;
+    transition: background 0.2s ease;
+  }
+
+  .lifecycle-verify-btn:hover {
+    background: #33ddff;
+  }
+
+  .lifecycle-verify-btn.danger {
+    background: #dc3545;
+    color: #fff;
+  }
+
+  .lifecycle-verify-btn.danger:hover {
+    background: #c82333;
   }
 
 
