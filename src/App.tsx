@@ -957,6 +957,7 @@ export default function App() {
               matrixPaths={matrixPaths}
               showRaysOnHeatmap={showRaysOnHeatmap}
               radioMap={radioMap}
+              coverageMetric={coverageMetric}
               rmColormap={rmColormap}
               rmAutoRange={rmAutoRange}
               rmVmin={rmVmin}

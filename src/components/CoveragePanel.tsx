@@ -6,6 +6,7 @@
 import React from 'react';
 import { RadioMapGrid, CoverageMetric } from '../types';
 import { ColormapName, COLORMAP_NAMES, colormapCssGradient } from '../lib/colormaps';
+import { resolveHeatmapRange } from '../lib/heatmap';
 import { Waves, Activity, Navigation } from 'lucide-react';
 import { NumberField } from './NumberField';
 
@@ -285,23 +286,25 @@ export function CoveragePanel({
 
         {/* Colorbar legend, scaled to the effective range (metric-aware) */}
         {radioMap && (() => {
-          const unit = radioMap.unit ?? 'dBm';
-          const isSinr = (radioMap.metric ?? 'power') === 'sinr';
-          const useManual = !rmAutoRange && !isSinr;
-          let vmin = rmVmin;
-          let vmax = rmVmax;
-          if (!useManual) {
-            if (radioMap.stats) {
-              vmin = radioMap.stats.minVal;
-              vmax = radioMap.stats.maxVal;
-            } else {
-              const powers = radioMap.cells.map((c) => c.powerDbm).filter((p) => Number.isFinite(p) && p > -300);
-              vmin = powers.length ? Math.min(...powers) : -120;
-              vmax = powers.length ? Math.max(...powers) : -50;
-            }
+          const unit = coverageMetric === 'sinr' ? 'dB' : 'dBm';
+          const label = coverageMetric === 'sinr' ? 'SINR' : 'Received Power';
+          // Same range model the 3D view uses, so the legend cannot disagree
+          // with the freshly colored ground cells.
+          const range = resolveHeatmapRange(
+            radioMap.cells, coverageMetric, rmAutoRange, rmVmin, rmVmax,
+          );
+          if (!range) {
+            return (
+              <div className="flex flex-col gap-1.5">
+                <span className="text-[11px] font-bold text-slate-600 uppercase tracking-widest">{label} · {rmColormap}</span>
+                <div className="w-full h-3 rounded" style={{ backgroundImage: colormapCssGradient(rmColormap) }} />
+                <span className="text-[11px] text-slate-400">No {label} values in the current map</span>
+              </div>
+            );
           }
+          const vmin = range.vmin;
+          const vmax = range.vmax;
           const vmid = (vmin + vmax) / 2;
-          const label = isSinr ? 'SINR' : 'Received Power';
           return (
             <div className="flex flex-col gap-1.5">
               <span className="text-[11px] font-bold text-slate-600 uppercase tracking-widest">{label} · {rmColormap}</span>

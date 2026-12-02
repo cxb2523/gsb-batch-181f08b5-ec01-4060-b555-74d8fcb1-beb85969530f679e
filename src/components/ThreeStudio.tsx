@@ -6,43 +6,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { BuildingFootprint, GeoAnchor, Transmitter, Receiver, PropagationPath, ENUVector } from '../types';
+import { BuildingFootprint, GeoAnchor, Transmitter, Receiver, PropagationPath, ENUVector, CoverageMetric } from '../types';
 import { cn } from '../lib/utils';
 import { enuToLatLon, isPointInPolygon } from '../utils';
 import { RadioMapGrid } from '../types';
-import { ColormapName, sampleColormap } from '../lib/colormaps';
+import { ColormapName } from '../lib/colormaps';
+import { computeHeatmapDisplay } from '../lib/heatmap';
+import { clearGroup } from '../lib/dispose';
 import { Compass, Activity, Camera } from 'lucide-react';
-
-// Sample the selected colormap at t in [0,1] into `out`.
-function colormapColor(name: ColormapName, t: number, out: THREE.Color): THREE.Color {
-  const [r, g, b] = sampleColormap(name, t);
-  return out.setRGB(r, g, b);
-}
-
-// Free the GPU resources (geometry, materials, textures) held by an object tree.
-// three.js does not release these on remove(), so skipping this leaks VRAM.
-function disposeObject3D(obj: THREE.Object3D) {
-  obj.traverse((o) => {
-    const mesh = o as THREE.Mesh;
-    if (mesh.geometry) mesh.geometry.dispose();
-    const material = (mesh as THREE.Mesh).material;
-    const mats = Array.isArray(material) ? material : material ? [material] : [];
-    for (const m of mats) {
-      const tex = (m as THREE.SpriteMaterial).map;
-      if (tex) tex.dispose();
-      m.dispose();
-    }
-  });
-}
-
-// Remove and dispose every child of a group.
-function clearGroup(group: THREE.Group) {
-  while (group.children.length > 0) {
-    const child = group.children[0];
-    group.remove(child);
-    disposeObject3D(child);
-  }
-}
 
 // Muted, matte building palette in the spirit of Sionna RT's preview renderer
 // (earthy tan / beige / sage / mauve / terracotta / slate tones).
@@ -159,6 +130,8 @@ interface ThreeStudioProps {
   matrixPaths?: PropagationPath[];
   showRaysOnHeatmap?: boolean;
   radioMap: RadioMapGrid | null;
+  /** Metric selected in the coverage panel; colors the map even when it was solved for the other metric. */
+  coverageMetric: CoverageMetric;
   rmColormap: ColormapName;
   rmAutoRange: boolean;
   rmVmin: number;
@@ -196,6 +169,7 @@ export function ThreeStudio({
   matrixPaths,
   showRaysOnHeatmap,
   radioMap,
+  coverageMetric,
   rmColormap,
   rmAutoRange,
   rmVmin,
@@ -237,6 +211,7 @@ export function ThreeStudio({
     matrixPaths,
     showRaysOnHeatmap,
     radioMap,
+    coverageMetric,
     rmColormap,
     rmAutoRange,
     rmVmin,
@@ -268,6 +243,7 @@ export function ThreeStudio({
       matrixPaths,
       showRaysOnHeatmap,
       radioMap,
+      coverageMetric,
       rmColormap,
       rmAutoRange,
       rmVmin,
@@ -284,7 +260,7 @@ export function ThreeStudio({
       onRxUpdate,
       setPlacementMode
     };
-  }, [buildings, anchor, tx, rx, txs, rxs, activeTxId, activeRxId, paths, matrixPaths, showRaysOnHeatmap, radioMap, rmColormap, rmAutoRange, rmVmin, rmVmax, placementMode, activeMode, cameraMode, showOutlines, pathDrawingMode, mobilityRxPosition, trajectoryPoints, setTrajectoryPoints, onTxUpdate, onRxUpdate, setPlacementMode]);
+  }, [buildings, anchor, tx, rx, txs, rxs, activeTxId, activeRxId, paths, matrixPaths, showRaysOnHeatmap, radioMap, coverageMetric, rmColormap, rmAutoRange, rmVmin, rmVmax, placementMode, activeMode, cameraMode, showOutlines, pathDrawingMode, mobilityRxPosition, trajectoryPoints, setTrajectoryPoints, onTxUpdate, onRxUpdate, setPlacementMode]);
 
   useEffect(() => {
     if (!containerRef.current || !canvasRef.current) return;
@@ -882,42 +858,26 @@ export function ThreeStudio({
 
     // 9. DYNAMIC HEATMAP: Instanced colored grid squares for ultra performance
     function drawRadioMap3D() {
+      // Release the previous batch's geometry, material and instance buffers
+      // before drawing again — otherwise every metric/colormap/range change
+      // leaks another set of GPU buffers.
       clearGroup(heatmapGroup);
 
       const current = stateRef.current;
       if (current.activeMode !== 'heatmap' || !current.radioMap) return;
 
-      const rm = current.radioMap;
-      const metric = rm.metric ?? 'power';
-      const size = rm.gridSize;
-
-      // Each ground cell carries received power and (for the SINR metric) SINR;
-      // colour by whichever metric the map was computed for.
-      type ValPt = { x: number; y: number; value: number };
-      const valid: ValPt[] = rm.cells
-        .map((c) => ({ x: c.x, y: c.y,
-          value: metric === 'sinr' ? (c.sinr ?? NaN) : c.powerDbm }))
-        .filter((p) => Number.isFinite(p.value) && p.value > -200);
-      if (valid.length === 0) return;
-
-      let vmin = Infinity;
-      let vmax = -Infinity;
-      // Auto-normalize to this map's own min/max. Manual vmin/vmax only applies to
-      // the received-power view (the sliders are calibrated in dBm).
-      const autoStretch = current.rmAutoRange || metric === 'sinr';
-      if (autoStretch) {
-        for (const c of valid) {
-          if (c.value < vmin) vmin = c.value;
-          if (c.value > vmax) vmax = c.value;
-        }
-      } else {
-        // Manual vmin/vmax, like sionna-rt-gui's radio map display sliders.
-        vmin = Math.min(current.rmVmin, current.rmVmax);
-        vmax = Math.max(current.rmVmin, current.rmVmax);
-      }
-      const span = vmax - vmin > 1e-6 ? vmax - vmin : 1;
+      const display = computeHeatmapDisplay(current.radioMap, {
+        metric: current.coverageMetric, // selected metric, not the map's solve-time metric
+        colormap: current.rmColormap,
+        autoRange: current.rmAutoRange,
+        vmin: current.rmVmin,
+        vmax: current.rmVmax,
+      });
+      // Cells with no finite value for the selected metric are already skipped.
+      if (display.cells.length === 0) return;
 
       // Solid cell tiles that tile seamlessly (no gaps), flat on the ground.
+      const size = current.radioMap.gridSize;
       const cellGeom = new THREE.PlaneGeometry(size * 1.02, size * 1.02);
       cellGeom.rotateX(-Math.PI / 2);
 
@@ -927,40 +887,23 @@ export function ThreeStudio({
         opacity: 1.0,
       });
 
-      const instMesh = new THREE.InstancedMesh(cellGeom, cellMat, valid.length);
+      const instMesh = new THREE.InstancedMesh(cellGeom, cellMat, display.cells.length);
       instMesh.renderOrder = 3; // draw cleanly over the ground grid
       const dummy = new THREE.Object3D();
       const tmp = new THREE.Color();
 
-      valid.forEach((cell, idx) => {
+      display.cells.forEach((cell, idx) => {
         // Sit just above the ground plane so the field reads as painted on it.
         const threePos = enuToThree({ x: cell.x, y: cell.y, z: 0.2 });
         dummy.position.copy(threePos);
         dummy.updateMatrix();
         instMesh.setMatrixAt(idx, dummy.matrix);
-
-        const t0 = (cell.value - vmin) / span;
-        let t = t0;
-        if (autoStretch) {
-          // Auto mode: contrast stretch + brightening gamma so the upper range
-          // pops. Manual vmin/vmax maps linearly, matching sionna-rt-gui.
-          const CONTRAST = 1.7;
-          t = (t0 - 0.5) * CONTRAST + 0.5;
-          t = Math.min(1, Math.max(0, t));
-          t = Math.pow(t, 0.78);
-        } else {
-          t = Math.min(1, Math.max(0, t));
-        }
-        colormapColor(current.rmColormap, t, tmp);
-        if (autoStretch) {
-          const hsl = { h: 0, s: 0, l: 0 };
-          tmp.getHSL(hsl);
-          tmp.setHSL(hsl.h, Math.min(1, hsl.s * 1.3), hsl.l);
-        }
+        tmp.setRGB(cell.color[0], cell.color[1], cell.color[2]);
         instMesh.setColorAt(idx, tmp);
       });
 
-      instMesh.instanceColor!.needsUpdate = true;
+      instMesh.instanceMatrix.needsUpdate = true;
+      if (instMesh.instanceColor) instMesh.instanceColor.needsUpdate = true;
       heatmapGroup.add(instMesh);
     }
 
@@ -1103,6 +1046,7 @@ export function ThreeStudio({
         drawRayPaths3D();
       }
       if (first || c.radioMap !== p.radioMap || c.activeMode !== p.activeMode ||
+          c.coverageMetric !== p.coverageMetric ||
           c.rmColormap !== p.rmColormap || c.rmAutoRange !== p.rmAutoRange ||
           c.rmVmin !== p.rmVmin || c.rmVmax !== p.rmVmax) {
         drawRadioMap3D();
