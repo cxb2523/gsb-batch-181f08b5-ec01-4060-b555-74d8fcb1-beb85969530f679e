@@ -6,7 +6,9 @@ import { JointType } from '../src/types';
 class MockWorker {
   onmessage: any;
   onerror: any;
+  terminated = false;
   postMessage(data: any, transfers?: any) {
+    if (this.terminated) throw new Error('Worker has been terminated');
     if (data.type === 'INIT') {
       setTimeout(() => {
         if (this.onmessage) this.onmessage({ data: { type: 'INIT_DONE', msgId: data.msgId } });
@@ -14,25 +16,37 @@ class MockWorker {
     } else if (data.type === 'RIG') {
       setTimeout(() => {
         if (this.onmessage) {
+          const { posBuffer, indicesBuffer, weightsBuffer, mode } = data.payload;
+          const vertexCount = new Float32Array(posBuffer).length / 3;
+          const skinIndices = new Uint16Array(indicesBuffer);
+          const skinWeights = new Float32Array(weightsBuffer);
+          for (let i = 0; i < vertexCount * 4; i++) {
+            skinIndices[i] = 0;
+            skinWeights[i] = 0.25;
+          }
           this.onmessage({
             data: {
               type: 'RIG_DONE',
               msgId: data.msgId,
               payload: {
-                rig: { 
+                rig: {
                   joints: {
                     [JointType.Hips]: { type: JointType.Hips, position: { x: 0, y: 0, z: 0 }, confidence: 1 }
-                  }, 
+                  },
                   hierarchy: {
                     [JointType.Hips]: []
-                  } 
-                }
+                  }
+                },
+                ...(mode === 'TRANSFERABLE' ? { indicesBuffer, weightsBuffer } : {})
               }
             }
           });
         }
       }, 10);
     }
+  }
+  terminate() {
+    this.terminated = true;
   }
 }
 

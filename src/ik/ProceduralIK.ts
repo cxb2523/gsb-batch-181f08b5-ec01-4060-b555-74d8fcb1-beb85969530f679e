@@ -26,6 +26,13 @@ export class ProceduralIK {
   }
 
   /**
+   * Removes all registered IK targets (e.g. on engine dispose).
+   */
+  public clearTargets(): void {
+    this.targets.clear();
+  }
+
+  /**
    * Updates the skeleton hierarchy to satisfy IK constraints.
    * Implementation of Cyclic Coordinate Descent (CCDIK).
    */
