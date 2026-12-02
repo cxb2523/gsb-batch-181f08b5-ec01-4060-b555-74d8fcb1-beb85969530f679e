@@ -143,8 +143,9 @@ spinners.splice(spinners.findIndex(([m]) => m === saturn.mesh), 1);
 
 /* ---------------- camera path ---------------- */
 let posCurve, lookCurve;
-function buildCurves() {
-  const portrait = innerWidth / innerHeight < 0.85;
+const portraitMode = (w, h) => w / h < 0.85;
+function buildCurves(w = innerWidth, h = innerHeight) {
+  const portrait = portraitMode(w, h);
   const pos = [], look = [];
   for (const k of KEYFRAMES) {
     if (k.pos) { pos.push(v3(k.pos)); look.push(v3(k.lookAt)); continue; }
@@ -157,8 +158,109 @@ function buildCurves() {
 }
 buildCurves();
 
-/* ---------------- asteroid belt ---------------- */
-const belt = { mesh: null, data: [], dust: null };
+/* ---------------- asteroid belt ----------------
+ * The rock/dust field is derived from samples of the camera curve: every rock is
+ * rejection-sampled until it clears the flight path. On a viewport re-layout the
+ * curve is rebuilt first, then this field is rebuilt from it. Per-rock scale,
+ * spin axis, spin rate and colour live in `belt.data` / `instanceColor` and are
+ * never regenerated — only the position component of each instance is updated.
+ */
+const BELT = {
+  rocks: { x0: -70, xSpan: 160, y0: -16, ySpan: 32, z0: -175, zSpan: 130, clearance: 6 },
+  dust: { x0: -80, xSpan: 180, y0: -20, ySpan: 40, z0: -165, zSpan: 150, clearance: 2.2 },
+};
+const belt = { mesh: null, dust: null, data: [], count: 0, dustCount: 0, curveKey: '', layoutCount: 0 };
+const _bp = new THREE.Vector3(), _bm = new THREE.Matrix4(), _bq = new THREE.Quaternion(), _bs = new THREE.Vector3();
+
+// Path samples close enough in Z to possibly violate a clearance sphere.
+// For |dz| >= clearance the full 3D distance is already >= clearance, so this
+// prefilter is exact and keeps a resize-time rebuild cheap.
+function pathSamplesNear(range) {
+  const pts = posCurve.getPoints(600);
+  const minZ = range.z0 - range.zSpan - range.clearance;
+  const maxZ = range.z0 + range.clearance;
+  const near = pts.filter((p) => p.z >= minZ && p.z <= maxZ);
+  return near.length ? near : pts;
+}
+function minClearanceSq(candidate, samples) {
+  let best = Infinity;
+  for (let i = 0; i < samples.length; i++) {
+    const d = samples[i].distanceToSquared(candidate);
+    if (d < best) best = d;
+  }
+  return best;
+}
+function curveKey() {
+  // Catmull-Rom values are fully determined by the keyframe set and the
+  // portrait/landscape branch, so a coarse sample hash is a reliable identity.
+  const p = new THREE.Vector3(), l = new THREE.Vector3();
+  const parts = [];
+  for (let i = 0; i <= 16; i++) {
+    posCurve.getPoint(i / 16, p); lookCurve.getPoint(i / 16, l);
+    parts.push(p.x.toFixed(3), p.y.toFixed(3), p.z.toFixed(3), l.x.toFixed(3), l.y.toFixed(3), l.z.toFixed(3));
+  }
+  return parts.join('|');
+}
+function randomBeltPoint(range, out) {
+  out.set(
+    range.x0 + Math.random() * range.xSpan,
+    range.y0 + Math.random() * range.ySpan,
+    range.z0 - Math.random() * range.zSpan,
+  );
+  return out;
+}
+function placeBelt() {
+  const samples = pathSamplesNear(BELT.rocks);
+  const minD2 = BELT.rocks.clearance * BELT.rocks.clearance;
+  const mesh = belt.mesh;
+  if (!mesh) return;
+  const pick = new THREE.Vector3();
+  for (let i = 0; i < belt.data.length; i++) {
+    const rock = belt.data[i];
+    let best = -1;
+    for (let attempt = 0; attempt < 400; attempt++) {
+      randomBeltPoint(BELT.rocks, _bp);
+      const d = minClearanceSq(_bp, samples);
+      if (d > best) { best = d; pick.copy(_bp); }
+      if (d >= minD2) break;
+    }
+    rock.pos.copy(pick); // only the position changes; scale/axis/speed/angle are preserved
+    _bq.setFromAxisAngle(rock.axis, rock.angle);
+    mesh.setMatrixAt(i, _bm.compose(rock.pos, _bq, _bs.setScalar(rock.scale)));
+  }
+  mesh.count = belt.data.length;
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.computeBoundingSphere();
+}
+function placeDust() {
+  const samples = pathSamplesNear(BELT.dust);
+  const minD2 = BELT.dust.clearance * BELT.dust.clearance;
+  const geo = belt.dust && belt.dust.geometry;
+  if (!geo) return;
+  const arr = geo.attributes.position.array;
+  const pick = new THREE.Vector3();
+  for (let i = 0; i < belt.dustCount; i++) {
+    let best = -1;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      randomBeltPoint(BELT.dust, _bp);
+      const d = minClearanceSq(_bp, samples);
+      if (d > best) { best = d; pick.copy(_bp); }
+      if (d >= minD2) break;
+    }
+    arr[i * 3] = pick.x; arr[i * 3 + 1] = pick.y; arr[i * 3 + 2] = pick.z;
+  }
+  geo.attributes.position.needsUpdate = true;
+  geo.computeBoundingSphere();
+}
+function relayoutBelt(force) {
+  const key = curveKey();
+  if (!force && key === belt.curveKey) return false;
+  belt.curveKey = key;
+  placeBelt();
+  placeDust();
+  belt.layoutCount++;
+  return true;
+}
 {
   const count = lowPower ? 900 : 1800;
   const geo = new THREE.IcosahedronGeometry(1, 1);
@@ -171,30 +273,25 @@ const belt = { mesh: null, data: [], dust: null };
   geo.computeVertexNormals();
   const mat = new THREE.MeshStandardMaterial({ color: 0x7a6d60, roughness: 0.95, metalness: 0.05, flatShading: true, transparent: true, opacity: 0 });
   const mesh = new THREE.InstancedMesh(geo, mat, count);
-  const path = posCurve.getPoints(600);
-  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), t = new THREE.Vector3(), col = new THREE.Color();
-  let i = 0, guard = 0;
-  while (i < count && guard++ < count * 20) {
-    t.set(-70 + Math.random() * 160, -16 + Math.random() * 32, -175 - Math.random() * 130);
-    if (path.some((pp) => pp.distanceToSquared(t) < 36)) continue;
+  mesh.name = 'belt-rocks';
+  const col = new THREE.Color();
+  for (let i = 0; i < count; i++) {
     const sc = 0.12 + Math.pow(Math.random(), 3) * 2.2;
     const axis = new THREE.Vector3().randomDirection();
-    const d = { pos: t.clone(), scale: sc, axis, angle: Math.random() * 6.28, speed: (Math.random() - 0.5) * 0.6 };
-    belt.data.push(d);
-    q.setFromAxisAngle(axis, d.angle);
-    mesh.setMatrixAt(i, m.compose(t, q, s.setScalar(sc)));
+    belt.data.push({ pos: new THREE.Vector3(), scale: sc, axis, angle: Math.random() * 6.28, speed: (Math.random() - 0.5) * 0.6 });
     mesh.setColorAt(i, col.setHSL(0.07 + Math.random() * 0.04, 0.18 + Math.random() * 0.15, 0.3 + Math.random() * 0.25));
-    i++;
   }
-  mesh.count = i;
+  belt.mesh = mesh; belt.count = count;
   scene.add(mesh);
-  belt.mesh = mesh;
 
   const dc = lowPower ? 2000 : 4500, dp = new Float32Array(dc * 3);
-  for (let j = 0; j < dc; j++) { dp[j * 3] = -80 + Math.random() * 180; dp[j * 3 + 1] = -20 + Math.random() * 40; dp[j * 3 + 2] = -165 - Math.random() * 150; }
   const dg = new THREE.BufferGeometry(); dg.setAttribute('position', new THREE.BufferAttribute(dp, 3));
   belt.dust = new THREE.Points(dg, new THREE.PointsMaterial({ size: 0.18, color: 0xd9b48a, transparent: true, opacity: 0.55, depthWrite: false, blending: THREE.AdditiveBlending }));
+  belt.dust.name = 'belt-dust';
+  belt.dustCount = dc;
   scene.add(belt.dust);
+
+  relayoutBelt(true);
 }
 
 /* ---------------- warp streaks (camera-space) ---------------- */
@@ -267,7 +364,7 @@ sections.forEach((sec, i) => {
   b.className = 'rail__item'; b.type = 'button';
   b.innerHTML = `<span class="rail__label">${String(i).padStart(2, '0')} ${sec.dataset.name}</span><span class="rail__bar"></span>`;
   b.setAttribute('aria-label', `Go to ${sec.dataset.name}`);
-  b.addEventListener('click', () => lenis.scrollTo(sec, { duration: 2.4, easing: (t) => 1 - Math.pow(1 - t, 4) }));
+  b.addEventListener('click', () => flyTo(sec, { index: i, duration: 2.4, easing: EASE_JUMP }));
   rail.append(b);
 });
 const railItems = [...rail.children];
@@ -276,7 +373,22 @@ const railItems = [...rail.children];
 const lenis = new Lenis({ lerp: reduced ? 1 : 0.075, smoothWheel: !reduced, wheelMultiplier: 0.9, touchMultiplier: 1.4 });
 lenis.on('scroll', ScrollTrigger.update);
 lenis.stop();
-document.querySelector('[data-home]').addEventListener('click', () => lenis.scrollTo(0, { duration: 4.5, easing: (t) => (t < 0.5 ? 8 * t ** 4 : 1 - Math.pow(-2 * t + 2, 4) / 2) }));
+
+// Chapter jumps are tracked so a viewport re-layout can re-aim the in-flight
+// flight at the destination's *new* document offset instead of letting it
+// finish on the stale (pre-resize) one.
+const EASE_JUMP = (t) => 1 - Math.pow(1 - t, 4);
+const EASE_HOME = (t) => (t < 0.5 ? 8 * t ** 4 : 1 - Math.pow(-2 * t + 2, 4) / 2);
+let flight = null, flightSeq = 0;
+function flyTo(target, { index = 0, duration = 2.4, easing = EASE_JUMP } = {}) {
+  const token = ++flightSeq;
+  flight = { token, target, index, duration, easing, startedAt: performance.now() };
+  lenis.scrollTo(target, {
+    duration, easing,
+    onComplete: () => { if (flight && flight.token === token) flight = null; },
+  });
+}
+document.querySelector('[data-home]').addEventListener('click', () => flyTo(0, { index: 0, duration: 4.5, easing: EASE_HOME }));
 
 /* ---------------- pointer + cursor ---------------- */
 const pointer = { x: 0, y: 0, sx: 0, sy: 0 };
@@ -335,6 +447,7 @@ function setupReveals() {
 /* ---------------- frame loop ---------------- */
 let camT = 0, velS = 0, travel = 0, last = performance.now(), prevKm = 0, velKmS = 0;
 let frameAvg = 16, frames = 0;
+let snapCam = false; // a resize/park just snapped the camera; do not ease away from it
 const smoother = (x) => x * x * x * (x * (x * 6 - 15) + 10);
 const tmpPos = new THREE.Vector3(), tmpLook = new THREE.Vector3();
 const bm = new THREE.Matrix4(), bq = new THREE.Quaternion(), bs = new THREE.Vector3();
@@ -347,13 +460,110 @@ function targetT() {
   return { t: (i + e) / (N - 1), f };
 }
 
+/* ---------------- viewport re-layout ----------------
+ * Resizing is a full rebuild: new curves from the new aspect ratio, the belt
+ * re-sampled against the new path, and the camera snapped onto the new curve
+ * for the *current* scroll progress. The frame loop drains any pending resize
+ * before it computes the camera, so the first rendered frame after a resize is
+ * already on the new curve. Resizes that pile up inside one frame collapse to
+ * the last size.
+ */
+const resizeState = { pending: false, sawRealSize: false };
+const viewport = { w: innerWidth, h: innerHeight };
+function applyViewport(w, h) {
+  viewport.w = w; viewport.h = h;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+  buildCurves(w, h);      // new aspect ratio => new keyframe positions and look targets
+  relayoutBelt();         // rock/dust positions derive from the new curve samples
+  lenis.resize();         // refresh Lenis' limit for the new document height, synchronously
+  alignCameraNow();       // current scroll progress must map onto the new curve immediately
+  ScrollTrigger.refresh();
+  if (flight) retargetFlight();
+}
+function flushViewport() {
+  if (!resizeState.pending) return;
+  resizeState.pending = false;
+  // The browser reports `resize` before the new box may be live; trust the
+  // authoritative window size, and ignore duplicate sizes.
+  const w = innerWidth, h = innerHeight;
+  if (w === viewport.w && h === viewport.h) return;
+  applyViewport(w, h);
+}
+function queueViewport() {
+  // Sizes are read at flush time, so overlapping requests collapse into a single
+  // rebuild of the newest size — no stale intermediate instance sets remain.
+  if (resizeState.pending) return;
+  resizeState.pending = true;
+  requestAnimationFrame(flushViewport); // fallback when no frame is ticking (e.g. loader)
+}
+addEventListener('resize', () => { resizeState.sawRealSize = true; queueViewport(); });
+// Orientation flips on mobile sometimes report before the layout box settles.
+if (screen && screen.orientation) {
+  screen.orientation.addEventListener('change', () => setTimeout(() => { resizeState.sawRealSize = true; queueViewport(); }, 60));
+}
+// Belt-and-braces: a resize the page missed an event for is still drained on
+// the next rendered frame. Polling only starts once a real resize was seen, so
+// a frame whose reported size happens to lag the window cannot force a rebuild.
+function checkViewportDrift() {
+  if (!resizeState.sawRealSize) return;
+  if (innerWidth !== viewport.w || innerHeight !== viewport.h) queueViewport();
+}
+
+// Snap the camera (and the scroll-linked progress) onto the current curves.
+// `camT` is reset to the scroll-derived target so no easing frame lerps from a
+// stale position and the very next render is already correct.
+function alignCameraNow() {
+  const { t } = targetT();
+  camT = t;
+  // snapCam: the frame that follows must render this pose without easing toward it.
+  snapCam = true;
+  posCurve.getPoint(camT, tmpPos);
+  lookCurve.getPoint(camT, tmpLook);
+  placeCamera(tmpPos, tmpLook);
+}
+function placeCamera(pos, look) {
+  camera.position.copy(pos);
+  camera.lookAt(look);
+  camera.rotateZ(0);
+  camera.fov = 45;
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+  sky.position.copy(camera.position);
+}
+// A chapter jump interrupted by a re-layout: aim the remainder of the flight at
+// the destination's new document position so it lands on the new path. Lenis
+// re-resolves element targets against the refreshed layout and eases from the
+// *current* animated scroll, so the flight continues rather than restarting.
+function retargetFlight() {
+  const { token, target, duration, easing, startedAt } = flight;
+  const elapsed = Math.max(0, (performance.now() - startedAt) / 1000);
+  const remaining = Math.max(0.35, duration - elapsed);
+  flight = { token, target, duration: remaining, easing, startedAt: performance.now() };
+  lenis.scrollTo(target, {
+    duration: remaining,
+    easing,
+    onComplete: () => { if (flight && flight.token === token) flight = null; },
+  });
+}
+
 function frame(now) {
   const dt = Math.min((now - last) / 1000, 0.1);
   last = now;
   uTime.value = (now - clockStart) / 1000;
 
+  // Drain a pending resize before anything reads the camera or the curves.
+  flushViewport();
+  checkViewportDrift();
+
   const { t, f } = targetT();
-  camT += (t - camT) * Math.min(1, dt * (reduced ? 20 : 5));
+  // After a re-layout the camera was already placed on the new curve at the
+  // current progress; adopt that pose immediately rather than easing from a
+  // pre-resize position (which would read as a jump in the other direction).
+  if (snapCam) { camT = t; snapCam = false; }
+  else camT += (t - camT) * Math.min(1, dt * (reduced ? 20 : 5));
   const vel = reduced ? 0 : Math.min(Math.abs(lenis.velocity) / 45, 1);
   velS += (vel - velS) * Math.min(1, dt * 4);
 
@@ -382,7 +592,7 @@ function frame(now) {
   // asteroids tumble only while nearby
   if (camera.position.z < -150 && camera.position.z > -340) {
     const mesh = belt.mesh;
-    for (let i = 0; i < mesh.count; i++) {
+    for (let i = 0; i < belt.count; i++) {
       const d = belt.data[i]; d.angle += d.speed * dt;
       bq.setFromAxisAngle(d.axis, d.angle);
       mesh.setMatrixAt(i, bm.compose(d.pos, bq, bs.setScalar(d.scale)));
@@ -429,15 +639,89 @@ function frame(now) {
   }
 }
 
-/* ---------------- boot ---------------- */
-addEventListener('resize', () => {
-  camera.aspect = innerWidth / innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
-  composer.setSize(innerWidth, innerHeight);
-  buildCurves();
-  ScrollTrigger.refresh();
-});
+/* ---------------- diagnostics (read-only, used by tests/acceptance.*) ---------------- */
+window.__odyssey = {
+  // Camera state plus the curve's desired position/look for the *current*
+  // progress, so a mismatch is a visible drift or pop.
+  snapshot() {
+    const { t, f } = targetT();
+    const want = posCurve.getPoint(t, new THREE.Vector3());
+    return {
+      aspect: innerWidth / innerHeight,
+      portrait: portraitMode(innerWidth, innerHeight),
+      progress: t,
+      f,
+      pos: camera.position.toArray(),
+      want: want.toArray(),
+      curveGap: camera.position.distanceTo(want),
+      beltCount: belt.mesh ? belt.mesh.count : 0,
+      beltData: belt.data.length,
+      dustCount: belt.dustCount,
+      layoutCount: belt.layoutCount,
+      beltOpacity: belt.mesh ? belt.mesh.material.opacity : 0,
+      rocks: belt.data.map((d, i) => ({
+        pos: d.pos.toArray(), scale: d.scale, axis: d.axis.toArray(), speed: d.speed, angle: d.angle,
+        color: belt.mesh && belt.mesh.instanceColor
+          ? [belt.mesh.instanceColor.array[i * 3], belt.mesh.instanceColor.array[i * 3 + 1], belt.mesh.instanceColor.array[i * 3 + 2]]
+          : null,
+      })),
+      flight: flight ? { index: flight.index, token: flight.token } : null,
+    };
+  },
+  // World-space minimum clearance between the belt rocks and the flight path.
+  beltClearance() {
+    const pts = posCurve.getPoints(600);
+    let min = Infinity;
+    for (const d of belt.data) {
+      let best = Infinity;
+      for (const p of pts) best = Math.min(best, p.distanceToSquared(d.pos));
+      if (best < min) min = best;
+    }
+    return Math.sqrt(min);
+  },
+  // Distance from the camera to the chapter's target body and that body's
+  // radius — lets a test assert the framing relationship survived a rotation.
+  frame() {
+    const { t, f } = targetT();
+    const idx = Math.min(N - 1, Math.max(0, Math.round(f)));
+    const k = KEYFRAMES[idx];
+    const body = k && k.body ? BODIES[k.body] : null;
+    const center = k && k.pos ? v3(k.pos) : body ? v3(body.c) : null;
+    const radius = body ? body.r ?? body.rs : 0;
+    const cam = posCurve.getPoint(t, new THREE.Vector3());
+    return { index: idx, body: k ? k.body ?? null : null, progress: t, center: center && center.toArray(), radius, dist: center ? cam.distanceTo(center) : null };
+  },
+  // Sample the rendered camera position for `frames` frames; flags a frame-to-
+  // frame move over `jump` as a visible pop.
+  sampleCamera(frames = 8, jump = 0.5) {
+    const samples = [];
+    let seen = 0;
+    gsap.ticker.add(function watch() {
+      const p = camera.position.clone();
+      if (samples.length) samples[samples.length - 1].jump = samples[samples.length - 1].pos.distanceTo(p) > jump;
+      samples.push({ pos: p, jump: false });
+      if (++seen >= frames) gsap.ticker.remove(watch);
+    });
+    return { read: () => samples.map((s) => ({ pos: s.pos.toArray(), jump: s.jump })) };
+  },
+  // Raw instance-matrix buffer (16 floats per rock): lets a test measure motion
+  // without depending on any sampling timing.
+  instanceMatrices: () => (belt.mesh ? Array.from(belt.mesh.instanceMatrix.array.slice(0, belt.count * 16)) : []),
+  // World position of the current chapter's target body (for framing checks).
+  bodyOf: (name) => (BODIES[name] ? { c: BODIES[name].c, r: BODIES[name].r } : null),
+};
+window.__odyssey.command = {
+  flyTo,
+  // Seek by normalized progress. The document height (and Lenis' limit) can
+  // change as reveals settle, so read the limit fresh at call time, drive the
+  // native scroll position directly, and let Lenis' own native-scroll handler
+  // sync its animated value. Wait a couple of frames for the camera follow.
+  scrollToProgress: (x) => {
+    lenis.resize(); // refresh the limit for the current document height
+    const target = Math.round(THREE.MathUtils.clamp(x, 0, 1) * lenis.limit);
+    window.scrollTo(0, target); // fires Lenis' native-scroll sync
+  },
+};
 
 async function boot() {
   const countEl = document.querySelector('.loader__count'), bar = document.querySelector('.loader__bar span');
@@ -466,6 +750,7 @@ async function boot() {
       // deep link: ?at=4 starts at chapter 4
       const at = new URLSearchParams(location.search).get('at');
       if (at !== null && sections[+at]) { lenis.scrollTo(sections[+at], { immediate: true, force: true }); camT = +at / (N - 1); }
+      alignCameraNow(); // the first visible frame must already sit on the curve
     }, '-=1.6');
 }
 boot();

@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ODYSSEY — Acceptance (resize &amp; belt re-layout)</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; background: #0b0d12; color: #e8ecf5; font: 14px/1.5 ui-monospace, monospace; }
+    header { padding: 18px 22px; border-bottom: 1px solid #2a3040; display: flex; gap: 18px; align-items: center; }
+    h1 { font-size: 14px; margin: 0; letter-spacing: .08em; text-transform: uppercase; }
+    button { background: #6fc3ff; color: #04050a; border: 0; padding: 9px 16px; border-radius: 4px; font: 600 12px ui-monospace, monospace; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: progress; }
+    main { display: flex; gap: 18px; padding: 18px 22px; align-items: flex-start; }
+    iframe { border: 1px solid #2a3040; background: #04050a; flex: none; }
+    #log { width: 460px; max-height: 640px; overflow: auto; border: 1px solid #2a3040; border-radius: 4px; padding: 12px; background: #0e1118; }
+    .pass { color: #6df3a7; } .fail { color: #ff7a86; } .note { color: #8b94a8; }
+    #summary { font-weight: 700; padding-top: 8px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Acceptance — viewport resize re-layout</h1>
+    <button id="run">Run checks</button>
+    <span id="summary" class="note">idle</span>
+  </header>
+  <main>
+    <iframe id="app" src="../index.html" width="1440" height="900" title="Odyssey under test"></iframe>
+    <div id="log" class="note">Press “Run checks”. The app is driven through its read-only <code>window.__odyssey</code> diagnostics; this page never touches app internals.</div>
+  </main>
+
+  <script type="module">
+    const frame = document.getElementById('app');
+    const log = document.getElementById('log');
+    const summary = document.getElementById('summary');
+    const runBtn = document.getElementById('run');
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    let failures = 0, total = 0;
+
+    function record(name, ok, detail = '') {
+      total++; if (!ok) failures++;
+      const line = document.createElement('div');
+      line.className = ok ? 'pass' : 'fail';
+      line.textContent = `${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  ·  ' + detail : ''}`;
+      log.append(line);
+    }
+    const api = () => frame.contentWindow.__odyssey;
+
+    // Resizing the iframe is exactly what a phone rotation / window drag does:
+    // the app sees a new innerWidth/innerHeight and its own `resize` event.
+    const setSize = async (w, h) => {
+      frame.width = w; frame.height = h;
+      await sleep(520); // let the swap happen + one settle window
+    };
+    const snap = () => api().snapshot();
+    const settle = async (maxMs = 3000) => {
+      const start = performance.now();
+      let s = snap();
+      while (s.curveGap > 0.05 && performance.now() - start < maxMs) {
+        await sleep(150);
+        s = snap();
+      }
+      return s;
+    };
+    const clearance = () => api().beltClearance();
+    const frameInfo = () => api().frame();
+    const setProgress = async (x) => { frame.contentWindow.__odyssey.command.scrollToProgress(x); await sleep(600); };
+    const walk = (n, jump) => api().sampleCamera(n, jump).read();
+    async function run() {
+      runBtn.disabled = true;
+      log.textContent = ''; failures = 0; total = 0;
+      summary.textContent = 'running…';
+
+      try {
+        await frame.contentWindow.document.readyState;
+        for (let i = 0; i < 60 && !(api() && frame.contentWindow.document.body.classList.contains('is-ready')); i++) await sleep(500);
+        if (!api()) { record('app booted with diagnostics', false, 'window.__odyssey missing'); throw new Error('boot'); }
+        record('app booted with diagnostics', true);
+
+        // ---- A. landscape baseline -----------------------------------------------
+        await setSize(1440, 900);
+        await setProgress(0.05);
+        const a = await settle();
+        record('A1 landscape curve branch', !a.portrait && Math.abs(a.aspect - 1.6) < 0.01, `aspect=${a.aspect.toFixed(3)}`);
+        record('A2 camera sits on the curve', a.curveGap < 0.3, `gap=${a.curveGap.toFixed(3)}`);
+        record('A3 belt clears the flight path', (await clearance()) >= 5.9, `clearance=${(await clearance()).toFixed(2)}`);
+        const baseRocks = a.rocks;
+
+        // ---- B. rotate to portrait: full re-layout -----------------------------
+        await setProgress(0.42); // inside the belt, the busiest chapter
+        const before = await settle();
+        await setSize(820, 1180);
+        const b = await settle();
+        record('B1 portrait branch after rotation', b.portrait, `aspect=${b.aspect.toFixed(3)}`);
+        record('B2 camera snapped onto the NEW curve', b.curveGap < 0.3, `gap=${b.curveGap.toFixed(3)}`);
+        record('B3 the curve itself changed', Math.hypot(...b.want.map((v, i) => v - before.want[i])) > 5);
+        record('B4 belt rebuilt against the new curve', b.layoutCount > before.layoutCount, `layouts ${before.layoutCount}→${b.layoutCount}`);
+        record('B5 belt clears the new flight path', (await clearance()) >= 5.9, `clearance=${(await clearance()).toFixed(2)}`);
+        record('B6 rock count unchanged (no duplicates / leftovers)', b.beltCount === before.beltCount && b.beltData === before.beltData, `${before.beltCount}→${b.beltCount}`);
+        record('B7 dust count unchanged', b.dustCount === before.dustCount);
+        const moved = b.rocks.filter((r, i) => Math.hypot(...r.pos.map((v, k) => v - baseRocks[i].pos[k])) > 0.01).length;
+        record('B8 rock positions were re-placed', moved > 0.5 * b.rocks.length, `${moved}/${b.rocks.length} moved`);
+        const kept = b.rocks.every((r, i) => r.scale === baseRocks[i].scale && r.speed === baseRocks[i].speed
+          && r.axis.every((v, k) => v === baseRocks[i].axis[k])
+          && r.color.every((v, k) => Math.abs(v - baseRocks[i].color[k]) < 1e-9));
+        record('B9 scale / axis / speed / colour preserved', kept);
+
+        // ---- C. framing vs planets ---------------------------------------------
+        await setSize(1440, 900); await setProgress(0 / 7); await settle();
+        const fLand = await frameInfo();
+        record('C1 Earth framed at a sane distance (landscape)', fLand.index === 0 && fLand.dist > fLand.radius * 1.5 && fLand.dist < fLand.radius * 6, `idx=${fLand.index} dist=${fLand.dist.toFixed(1)} r=${fLand.radius}`);
+        await setSize(820, 1180); await setProgress(0 / 7); await settle();
+        const fPort = await frameInfo();
+        record('C2 Earth framed at a sane distance (portrait)', fPort.index === 0 && fPort.dist > fPort.radius * 1.5 && fPort.dist < fPort.radius * 8, `idx=${fPort.index} dist=${fPort.dist.toFixed(1)} r=${fPort.radius}`);
+        await setSize(1440, 900); await setProgress(4 / 7); await settle();
+        const fJup = await frameInfo();
+        record('C3 camera stays outside Jupiter', fJup.index === 4 && fJup.dist > fJup.radius * 1.4, `idx=${fJup.index} dist=${fJup.dist.toFixed(1)} r=${fJup.radius}`);
+
+        // ---- D. rapid consecutive resizes ---------------------------------------
+        await setSize(1440, 900);
+        await setProgress(0.5);
+        const pre = await settle();
+        // An iframe resize is applied between frames, so the app sees it on the
+        // run it drains at its next tick; the sample window must outlast that.
+        const sampler = api().sampleCamera(40, 0.5);
+        for (const [w, h] of [[1000, 700], [700, 1000], [1200, 800], [800, 1200], [1440, 900]]) {
+          frame.width = w; frame.height = h;
+          await sleep(25);
+        }
+        await sleep(900);
+        const samples = sampler.read();
+        const after = await settle();
+        record('D1 last size wins', Math.abs(after.aspect - 1.6) < 0.01, `aspect=${after.aspect.toFixed(3)}`);
+        record('D2 no runaway belt layouts', after.layoutCount - pre.layoutCount <= 6, `layouts +${after.layoutCount - pre.layoutCount}`);
+        record('D3 rock count stable', after.beltCount === pre.beltCount, `${pre.beltCount}→${after.beltCount}`);
+        record('D4 camera back on curve', after.curveGap < 0.3, `gap=${after.curveGap.toFixed(3)}`);
+        record('D5 belt clears path', (await clearance()) >= 5.9, `clearance=${(await clearance()).toFixed(2)}`);
+        record('D6 no flicker storm (bounded discrete pops)', samples.filter((s) => s.jump).length <= 6, `${samples.filter((s) => s.jump).length}/${samples.length} pops`);
+        record('D7 rock identity preserved through the storm',
+          after.rocks.every((x, i) => x.scale === pre.rocks[i].scale && x.axis.every((v, k) => v === pre.rocks[i].axis[k])));
+
+        // ---- E. rotate during a chapter jump ------------------------------------
+        await setSize(820, 1180);
+        await setProgress(0.0);
+        frame.contentWindow.__odyssey.command.flyTo(frame.contentWindow.document.querySelectorAll('.chapter')[6], { index: 6, duration: 2.6 });
+        await sleep(700);
+        const mid = await snap();
+        record('E1 jump is in flight', !!mid.flight, JSON.stringify(mid.flight));
+        await setSize(1440, 900);
+        await sleep(2800);
+        const end = await settle();
+        const endFrame = await frameInfo();
+        record('E2 jump completed and cleared', !end.flight, JSON.stringify(end.flight));
+        record('E3 ended on the Sgr A* chapter', endFrame.index === 6, `index=${endFrame.index}`);
+        record('E4 end camera on the NEW landscape curve', !end.portrait && end.curveGap < 0.3, `gap=${end.curveGap.toFixed(3)}`);
+        record('E5 scroll lands on the chapter after re-layout', Math.abs(end.progress - 6 / 7) < 0.05, `progress=${end.progress.toFixed(3)}`);
+
+        // ---- F. belt behaviour unchanged ---------------------------------------
+        await setSize(1440, 900);
+        await setProgress(0.0);
+        const far = await settle();
+        await setProgress(0.45);
+        const near = await settle();
+        record('F1 belt faded out at Earth, in near the belt', far.beltOpacity < 0.05 && near.beltOpacity > 0.5, `far=${far.beltOpacity.toFixed(2)} near=${near.beltOpacity.toFixed(2)}`);
+        record('F2 camera reaches the belt region', near.pos[2] < -150 && near.pos[2] > -340, `z=${near.pos[2].toFixed(1)}`);
+        const tumbleNear = await (async () => {
+          const first = api().instanceMatrices();
+          let changed = 0;
+          for (let i = 0; i < 6; i++) {
+            await sleep(120);
+            const next = api().instanceMatrices();
+            let moved = 0;
+            for (let k = 0; k < next.length; k += 16) {
+              if (!first.slice(k, k + 16).every((v, j) => Math.abs(v - next[k + j]) < 1e-9)) moved++;
+            }
+            changed = Math.max(changed, moved);
+          }
+          return changed;
+        })();
+        record('F3 rocks tumble while nearby', tumbleNear > 0.4 * near.beltCount, `${tumbleNear} spinning`);
+        await setProgress(0.0); await settle();
+        const firstFar = api().instanceMatrices();
+        let changedFar = 0;
+        for (let i = 0; i < 6; i++) {
+          await sleep(120);
+          const next = api().instanceMatrices();
+          for (let k = 0; k < next.length; k += 16) {
+            if (!firstFar.slice(k, k + 16).every((v, j) => Math.abs(v - next[k + j]) < 1e-9)) changedFar++;
+          }
+        }
+        record('F4 rocks stay still far from the belt', changedFar < 0.05 * far.beltCount, `${changedFar} spinning`);
+      } catch (err) {
+        record('harness completed without exception', false, String(err && err.message || err));
+      }
+
+      summary.textContent = `${total - failures}/${total} passed${failures ? ' — FAILURES' : ''}`;
+      summary.className = failures ? 'fail' : 'pass';
+      runBtn.disabled = false;
+      console.log(`ACCEPTANCE ${failures ? 'FAIL' : 'PASS'} ${total - failures}/${total}`);
+      window.__acceptance = { total, failures };
+    }
+
+    runBtn.addEventListener('click', run);
+    // Auto-run when opened directly (handy for a browser-only check).
+    run();
+  </script>
+</body>
+</html>
