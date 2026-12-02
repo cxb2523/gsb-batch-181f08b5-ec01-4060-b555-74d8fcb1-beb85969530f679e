@@ -13,6 +13,16 @@
     _version = dummy.version;
   }
 
+  // One entry per DOM container (keyed by its id). The container owns a
+  // single QwertyHancock instance, shared by every MIDI port opened on it.
+  //   { id, qwerty, ports: [port, ...] }
+  var _keyboards = {};
+
+  function _find(id) {
+    if (id && _keyboards.hasOwnProperty(id)) return _keyboards[id];
+    return null;
+  }
+
   function Engine() {
     _init();
   }
@@ -27,17 +37,49 @@
   }
 
   Engine.prototype._openIn = function(port, name) {
+    var arg = this._arg || {};
+    var id = arg.id || 'keyboard';
+    var entry = _find(id);
+
     try {
-      var qwerty = new QwertyHancock(this._arg);
-      qwerty.keyDown = function (note, frequency) {
-        port._emit(JZZ.MIDI(0x90, note, 127));
+      if (!entry) {
+        // First port on this container: build the shared keyboard.
+        var qwerty = new QwertyHancock(arg);
+        entry = { id: id, qwerty: qwerty, ports: [] };
+        _keyboards[id] = entry;
+      }
+
+      if (entry.ports.indexOf(port) < 0) entry.ports.push(port);
+
+      // One pair of callbacks per container: fan each key event out to
+      // every port currently open on the container.
+      entry.qwerty.keyDown = function (note, frequency) {
+        var msg = JZZ.MIDI(0x90, note, 127);
+        for (var i = 0; i < entry.ports.length; i++) {
+          entry.ports[i]._emit(msg);
+        }
       };
-      qwerty.keyUp = function (note, frequency) {
-        port._emit(JZZ.MIDI(0x80, note, 127));
+      entry.qwerty.keyUp = function (note, frequency) {
+        var msg = JZZ.MIDI(0x80, note, 127);
+        for (var i = 0; i < entry.ports.length; i++) {
+          entry.ports[i]._emit(msg);
+        }
+      };
+
+      // Closing a port removes it from the fan-out list; once the last port
+      // is gone the shared keyboard is destroyed and all listeners removed.
+      port._close = function() {
+        var idx = entry.ports.indexOf(port);
+        if (idx >= 0) entry.ports.splice(idx, 1);
+        if (!entry.ports.length) {
+          entry.qwerty.destroy();
+          delete _keyboards[entry.id];
+        }
       };
     }
     catch (e) {
       port._crash(e.toString());
+      return;
     }
     port._info = this._info(name);
     port._resume();
