@@ -113,6 +113,10 @@
     var info = _clone(this._orig._info);
     if (typeof info.engine == 'undefined') info.engine = 'none';
     if (typeof info.sysex == 'undefined') info.sysex = true;
+    if (typeof this._orig._isInput != 'undefined') {
+      info.state = this._orig._available === false ? 'disconnected' : 'connected';
+      info.connection = this._orig._bad ? 'closed' : 'open';
+    }
     return info;
   };
   _R.prototype.name = function() { return this.info().name; };
@@ -120,6 +124,9 @@
   function _close(obj) {
     if (this._bad) obj._crash(this._err());
     else {
+      // _M port: drop every internal connection and message callback so that
+      // closed ports neither receive messages nor keep the process alive
+      _portClosed(this);
       this._break('Closed');
       obj._resume();
     }
@@ -268,6 +275,28 @@
         _schedule(function() { _fireW(diff); });
       }
     }
+    // keep the availability state of opened MIDI-In ports in sync with the port list
+    if (_openInPorts.length) {
+      var alive = [];
+      for (i = 0; i < _openInPorts.length; i++) {
+        x = _openInPorts[i];
+        if (x._bad) continue;
+        var present = false;
+        for (j = 0; j < _jzz._info.inputs.length; j++) if (_jzz._info.inputs[j].name === x.name()) { present = true; break; }
+        if (present) {
+          x._available = true;
+          alive.push(x);
+        }
+        else {
+          // device removed: detach completely so a replug of the same name
+          // cannot resurrect this port or its old listeners
+          x._available = false;
+          _detachPort(x);
+          _deadInPorts.push(x);
+        }
+      }
+      _openInPorts = alive;
+    }
     _insW = _jzz._info.inputs;
     _outsW = _jzz._info.outputs;
   }
@@ -338,11 +367,21 @@
   };
 
   function _openMidiIn(port, arg) {
+    port._orig._isInput = true;
     if (this._bad) port._crash(this._err());
     else {
       var arr = _filterList(arg, _ins);
       if (!arr.length) { _notFound(port, arg); return; }
-      var pack = function(x) { return function() { x.engine._openIn(this, x.name); }; };
+      var pack = function(x) {
+        return function() {
+          x.engine._openIn(this, x.name);
+          if (!this._bad) {
+            this._orig._available = true;
+            _pop(_deadInPorts, this._orig);
+            _push(_openInPorts, this._orig);
+          }
+        };
+      };
       for (var i = 0; i < arr.length; i++) arr[i] = pack(arr[i]);
       port._slip(_tryAny, [arr]);
       port._resume();
@@ -388,8 +427,33 @@
     _R.apply(this);
     this._handles = [];
     this._outs = [];
+    this._available = true;
   }
   _M.prototype = new _R();
+  // Input ports: false until _openIn succeeds; output ports stay undefined
+  _M.prototype._isInput = false;
+  // Fully detach a MIDI port: drop engine client registration, every
+  // connection/message callback and mark it unavailable, so it can neither
+  // receive messages nor keep the process alive.
+  // The callback/connection arrays are cleared on the next tick so that
+  // messages already queued before the close still drain; _available flips
+  // immediately, making any later send/connect fail at once.
+  function _portClosed(port) {
+    var orig = port._orig;
+    if (!orig._handles) return;
+    if (orig._impl && orig._impl.clients) _pop(orig._impl.clients, orig);
+    if (orig._isInput) {
+      orig._available = false;
+      _pop(_openInPorts, orig);
+      _push(_deadInPorts, orig);
+    }
+    if (!orig._detachPending) {
+      orig._detachPending = true;
+      _schedule(function() {
+        _detachPort(orig);
+      });
+    }
+  }
   _M.prototype._filter = function(msg) {
     if (this._orig._mpe) {
       var out;
@@ -409,7 +473,14 @@
     return msg;
   };
   _M.prototype._receive = function(msg) { this._emit(this._filter(msg)); };
-  function _receive(msg) { if (!this._bad) this._receive(msg); }
+  function _receive(msg) {
+    // a broken (closed) chain reports its existing error; an input whose
+    // device is gone gives an explicit error instead of silently dropping.
+    // Soft-break (not crash) so the chain can still be closed cleanly.
+    if (this._bad) this._crash(this._err());
+    else if (this._orig._isInput && this._orig._available === false) this._break('MIDI-In is not available');
+    else this._receive(msg);
+  }
   _M.prototype.send = function() {
     this._push(_receive, [_midi.apply(null, arguments)]);
     return this._thenable();
@@ -426,6 +497,9 @@
   };
   function _midi(msg) { return msg.isMidi2 ? new UMP(msg) : MIDI.apply(null, arguments); }
   _M.prototype._emit = function(msg) {
+    // a detached/unavailable port delivers nothing; a merely broken chain
+    // still forwards to connected widgets (historical lenient behavior)
+    if (this._orig._available === false) return;
     var i, m;
     for (i = 0; i < this._handles.length; i++) {
       m = _midi(msg);
@@ -442,6 +516,12 @@
     return this._thenable();
   };
   function _connect(arg) {
+    // an input whose device has been removed rejects without being stored;
+    // a merely broken (closed) chain still stores the connection like before
+    if (!this._bad && this._orig._available === false) {
+      this._break(this._orig._isInput ? 'MIDI-In is not available' : 'MIDI-Out is not available');
+      return;
+    }
     if (_func(arg)) _push(this._orig._handles, arg);
     else _push(this._orig._outs, arg);
   }
@@ -650,6 +730,20 @@
   var _engine = { _outs: [], _ins: [], _close: _nop };
   var _virtual = { _outs: [], _ins: [] };
   var _plugged = [];
+  // root objects of all currently opened MIDI-In ports, for hot-plug tracking
+  var _openInPorts = [];
+  // input ports whose device disappeared; must not be resurrected on replug
+  var _deadInPorts = [];
+  // synchronously drop a port's widget connections and message callbacks
+  function _detachPort(orig) {
+    var k;
+    for (k = 0; k < orig._outs.length; k++) {
+      if (orig._outs[k] && orig._outs[k].disconnect) orig._outs[k].disconnect(orig);
+    }
+    orig._handles = [];
+    orig._outs = [];
+    orig._detachPending = false;
+  }
 
   // Node.js
   function _tryNODE() {
@@ -949,6 +1043,7 @@
     _engine._closeIn = function(port) {
       var impl = port._impl;
       _pop(impl.clients, port._orig);
+      _portClosed(port);
       if (!impl.clients.length && impl.open) {
         impl.open = false;
         impl.plugin.MidiInClose();
@@ -1115,6 +1210,7 @@
     _engine._closeIn = function(port) {
       var impl = port._impl;
       _pop(impl.clients, port._orig);
+      _portClosed(port);
       if (!impl.clients.length) {
         if (impl.dev) {
           impl.dev.onmidimessage = null;
@@ -1254,6 +1350,7 @@
     _engine._closeIn = function(port) {
       var impl = port._impl;
       _pop(impl.clients, port._orig);
+      _portClosed(port);
       if (!impl.clients.length && impl.open) {
         impl.open = false;
         document.dispatchEvent(new CustomEvent('jazz-midi', { detail: ['closein', impl.plugin.id] }));
@@ -1367,6 +1464,8 @@
       _openIn: function(port) {
         port._pause();
         port._info = _clone(info);
+        port._orig._isInput = true;
+        port._orig._available = true;
         port._close = function() { widget.disconnect(port); };
         widget.connect(port);
         port._resume();
@@ -3789,12 +3888,14 @@
 
   JZZ.lib.openMidiOut = function(name, engine) {
     var port = new _M();
+    port._orig._isInput = false;
     engine._openOut(port);
     port._info = engine._info(name);
     return port;
   };
   JZZ.lib.openMidiIn = function(name, engine) {
     var port = new _M();
+    port._orig._isInput = true;
     engine._openIn(port);
     port._info = engine._info(name);
     return port;

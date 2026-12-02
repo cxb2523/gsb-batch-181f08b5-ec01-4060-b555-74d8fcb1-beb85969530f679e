@@ -31,7 +31,9 @@ export default [
                 describe: "readonly",
                 it: "readonly",
                 before: "readonly",
-                after: "readonly"
+                after: "readonly",
+                beforeEach: "readonly",
+                afterEach: "readonly"
             }
         }
     }
