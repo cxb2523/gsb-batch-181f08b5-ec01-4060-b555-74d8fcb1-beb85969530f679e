@@ -19,6 +19,16 @@ export interface TiledSurfaceDirtySnapshot {
   tiles: TileCoord[]
 }
 
+/**
+ * A copy of the surface's pending-dirty bookkeeping.
+ *
+ * Used by stroke cancellation: a discarded stroke must leave the surface's
+ * "needs upload" state exactly as it found it, so dirty tiles that existed
+ * before the stroke are preserved and tiles dirtied only by the stroke are
+ * dropped.
+ */
+export type TiledSurfaceDirtyState = TiledSurfaceDirtySnapshot
+
 export interface TiledSurfaceOptions {
   width: number
   height: number
@@ -214,6 +224,26 @@ export class TiledSurface {
     for (const coord of this.tilesForRect(normalized))
       this.dirtyTiles.add(tileKey(coord.tileX, coord.tileY))
     this.dirtyRect = union(this.dirtyRect, normalized)
+  }
+
+  /**
+   * Snapshot the pending dirty set so a caller can roll it back later.
+   *
+   * Returns a deep copy; mutating the returned value never affects the surface.
+   */
+  captureDirtyState(): TiledSurfaceDirtyState {
+    return {
+      rect: { ...this.dirtyRect },
+      tiles: [...this.dirtyTiles].map(parseTileKey).sort(compareTileCoords),
+    }
+  }
+
+  /** Replace the pending dirty set with a previously captured snapshot. */
+  restoreDirtyState(state: TiledSurfaceDirtyState): void {
+    this.dirtyTiles.clear()
+    for (const coord of state.tiles)
+      this.dirtyTiles.add(tileKey(coord.tileX, coord.tileY))
+    this.dirtyRect = { ...state.rect }
   }
 
   flushDirty(): TiledSurfaceDirtySnapshot {

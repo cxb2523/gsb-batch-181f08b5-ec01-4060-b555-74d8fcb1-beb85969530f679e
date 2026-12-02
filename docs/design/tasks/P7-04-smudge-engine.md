@@ -28,6 +28,8 @@ P7 的核心。smudge / color-mixing 笔刷维护一个**颜色桶（smudge buck
 
 **已落地（2026-06-30）**：`SmudgeEngine` 复用 `SimpleBrushEngine` 产几何 dab，并通过 `prepareDab(dab, sample)` 维护 smudge bucket、计算沉积色；`saier/src/brush` 检测 smudge 引擎后逐 dab 执行 `sampleRegion(layerId, fromCircle(localDab), { dab }) → prepareDab → paintDab`，因此同批第 N+1 颗 dab 能看到第 N 颗刚写入的 CPU tile 像素。默认预设新增 `smudge` / `blender`，RenderTexture 后端因无 `sampleRegion` 走明确门控。
 
+**补充（2026-12-03，跨瓦片连续性 + 完整撤销 / 取消）**：取色 rect 由 `dabSampleRect(dab)`（= dab 的整圆包围盒，而非笔尖中心）统一给出，`TiledSurface.sampleRegion` 内部经 `readRegion` 跨相邻瓦片读回，因此 256 瓦片上跨越 `x=256` 的横向描边取色连续、与单瓦片内等价。撤销侧 `TilePatchRecorder` 仍在首颗写入前快照每个瓦片，`endStroke` 生成覆盖整条笔画实际触及瓦片的 `TilePatch[]`。新增 `SurfaceBackend.discardStroke?` / `TilePatchRecorder.discardStroke()`：中途放弃时把每个已触及瓦片还原为笔画前像素，并把 `TiledSurface` 的待上传脏区簿记恢复到 `beginStroke` 时的快照（`captureDirtyState` / `restoreDirtyState`），不再残留半截像素或脏瓦片。
+
 ## Steps
 
 1. **引擎**：实现 `SmudgeEngine implements BrushEngine`（集成层逐 dab 传入 sample），按上式维护 `bucket`、读 `persistence` / `smudge` / `colorAmount`；`beginStroke` 初始化桶（建议首点采样初始化，或透明起手，二选一并测）。
@@ -42,6 +44,9 @@ P7 的核心。smudge / color-mixing 笔刷维护一个**颜色桶（smudge buck
 - [x] 两色交界**自然过渡**（边界采样到中间色并沉积）。
 - [x] smudge 描边可独立 undo / redo，像素一致。
 - [x] 取色看到同批内刚落的上一 dab（交错路径生效）；同输入确定性。
+- [x] 256 瓦片上跨 `x=256` 的横向描边取色连续，与单瓦片内等价（平移不变 / 无边界阶跃，见 `smudge-cross-tile.spec.ts`）。
+- [x] `endStroke` 快照覆盖整条笔画触及的瓦片；undo 还原、redo 复现逐像素一致。
+- [x] `discardStroke`（endStroke 前放弃）把已触瓦片像素与待上传脏区恢复到笔画前状态。
 
 ## Out of scope
 

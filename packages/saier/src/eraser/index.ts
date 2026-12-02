@@ -266,9 +266,14 @@ export class PainterEraser {
   cancelStroke() {
     const layerId = this.strokeLayerId
     if (this.dragging && layerId) {
-      const patch = this.painter.surface.endStroke(layerId)
-      if (!isEmpty(patch.rect))
-        this.painter.surface.applyPatch(patch, 'undo')
+      if (this.painter.surface.discardStroke) {
+        this.painter.surface.discardStroke(layerId)
+      }
+      else {
+        const patch = this.painter.surface.endStroke(layerId)
+        if (!isEmpty(patch.rect))
+          this.painter.surface.applyPatch(patch, 'undo')
+      }
       this.painter.flushSurfaceUploads()
     }
     this.dragging = false

@@ -1,4 +1,5 @@
 import type { BrushDab, CompositeMode, DirtyRect, StrokePatch, TilePatch } from '../types'
+import type { TiledSurfaceDirtyState } from './TiledSurface'
 import { clampToSize, empty, fromCircle, isEmpty, union } from '../math'
 import { rasterizeDab } from './rasterizer'
 import { TiledSurface, tileKey } from './TiledSurface'
@@ -14,6 +15,11 @@ export interface TilePatchRecorderOptions {
  * It snapshots each tile only once, just before the first dab in the stroke
  * can touch it. `endStroke` pairs those before snapshots with after snapshots
  * from the same tiles, so undo/redo only copies dirty tiles.
+ *
+ * It also owns stroke **cancellation**: {@link discardStroke} restores every
+ * touched tile to its pre-stroke pixels and puts the surface's pending-dirty
+ * bookkeeping back exactly where it was, so abandoning a stroke leaves neither
+ * half-painted pixels nor stray dirty tiles.
  */
 export class TilePatchRecorder {
   readonly layerId: string
@@ -22,6 +28,8 @@ export class TilePatchRecorder {
   private readonly before = new Map<string, Uint8Array>()
   private dirty: DirtyRect = empty()
   private maxAlphaSurface: TiledSurface | null = null
+  /** dirty bookkeeping captured at `beginStroke` for cancellation */
+  private dirtyBefore: TiledSurfaceDirtyState = { rect: empty(), tiles: [] }
 
   constructor(options: TilePatchRecorderOptions) {
     this.layerId = options.layerId
@@ -32,6 +40,7 @@ export class TilePatchRecorder {
     this.before.clear()
     this.dirty = empty()
     this.maxAlphaSurface = null
+    this.dirtyBefore = this.surface.captureDirtyState()
   }
 
   paintDab(dab: BrushDab, mode: CompositeMode, lockAlpha = false): DirtyRect {
@@ -45,12 +54,48 @@ export class TilePatchRecorder {
     return dirty
   }
 
+  /**
+   * Abandon the in-progress stroke.
+   *
+   * Every tile captured by the stroke is rewritten with its pre-stroke pixels
+   * (tiles that did not exist before are dropped again), then the pending dirty
+   * set is restored. Tiles that were already uploaded mid-stroke must be
+   * re-uploaded to show the restored pixels, so they are marked dirty again.
+   * The recorder is reset and ready for a new stroke.
+   */
+  discardStroke(): void {
+    if (this.before.size === 0) {
+      this.resetStrokeState()
+      return
+    }
+
+    // Tiles still pending upload were never flushed, so their display already
+    // shows the pre-stroke pixels. Anything touched but no longer pending was
+    // uploaded mid-stroke and needs a refresh after we restore it.
+    const pending = this.surface.captureDirtyState()
+    const pendingKeys = new Set(pending.tiles.map(coord => tileKey(coord.tileX, coord.tileY)))
+    const uploadedKeys = [...this.before.keys()].filter(key => !pendingKeys.has(key))
+
+    for (const [key, data] of this.before) {
+      const [tileX, tileY] = parseTileKey(key)
+      this.surface.writeTileData(tileX, tileY, new Uint8ClampedArray(data))
+    }
+
+    this.surface.restoreDirtyState(this.dirtyBefore)
+    for (const key of uploadedKeys) {
+      const [tileX, tileY] = parseTileKey(key)
+      this.surface.markDirty(this.surface.tileRect(tileX, tileY))
+    }
+
+    this.resetStrokeState()
+  }
+
   endStroke(): StrokePatch {
     if (this.maxAlphaSurface)
       this.commitMaxAlphaSurface()
 
     if (this.before.size === 0 || isEmpty(this.dirty)) {
-      this.beginStroke()
+      this.resetStrokeState()
       return {
         layerId: this.layerId,
         rect: empty(),
@@ -71,7 +116,7 @@ export class TilePatchRecorder {
     })
 
     const rect = this.dirty
-    this.beginStroke()
+    this.resetStrokeState()
 
     return {
       layerId: this.layerId,
@@ -105,6 +150,14 @@ export class TilePatchRecorder {
         toUint8Array(this.surface.cloneTileData(coord.tileX, coord.tileY)),
       )
     }
+  }
+
+  private resetStrokeState(): void {
+    this.maxAlphaSurface?.clear()
+    this.before.clear()
+    this.dirty = empty()
+    this.maxAlphaSurface = null
+    this.dirtyBefore = { rect: empty(), tiles: [] }
   }
 
   private paintIntoStrokeSurface(dab: BrushDab, mode: CompositeMode, lockAlpha: boolean): DirtyRect {

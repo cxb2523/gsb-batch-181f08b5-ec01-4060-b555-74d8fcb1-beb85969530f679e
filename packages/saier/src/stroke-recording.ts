@@ -16,6 +16,7 @@ import type { Painter } from './painter'
 import {
   clonePreset,
   createBrushEngineFromPreset,
+  dabSampleRect,
   empty,
   fromCircle,
   hashTiledSurfaceRegion,
@@ -345,7 +346,15 @@ export class PainterStrokeRecording {
     }
     catch (error) {
       if (strokeOpen) {
-        this.painter.surface.endStroke(commit.layerId)
+        // Abandoned replay must not leave half-painted pixels or dirty tiles.
+        if (this.painter.surface.discardStroke) {
+          this.painter.surface.discardStroke(commit.layerId)
+        }
+        else {
+          const patch = this.painter.surface.endStroke(commit.layerId)
+          if (!isEmpty(patch.rect))
+            this.painter.surface.applyPatch(patch, 'undo')
+        }
         this.painter.refreshDerivedDisplays(dirty)
         this.painter.flushSurfaceUploads()
       }
@@ -411,7 +420,7 @@ export class PainterStrokeRecording {
         const sample = sampleRegion.call(
           this.painter.surface,
           commit.layerId,
-          fromCircle(localDab.x, localDab.y, localDab.radius),
+          dabSampleRect(localDab),
           { dab: localDab },
         )
         this.painter.surface.paintDab(commit.layerId, engine.prepareDab(localDab, sample), 'normal')

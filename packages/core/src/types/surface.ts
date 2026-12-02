@@ -84,6 +84,17 @@ export interface SurfaceBackend {
   /** commit the stroke, returning a before/after patch for undo */
   endStroke: (layerId: string) => StrokePatch
 
+  /**
+   * Abandon the in-progress stroke without producing a patch.
+   *
+   * Every pixel the stroke touched is restored to its pre-stroke value and the
+   * backend's pending-dirty bookkeeping returns to what it was at
+   * `beginStroke`, so a cancelled stroke leaves no half-painted pixels and no
+   * stray dirty tiles. Backends that cannot roll back may omit it; callers then
+   * fall back to `endStroke` + `applyPatch(..., 'undo')`.
+   */
+  discardStroke?: (layerId: string) => void
+
   applyPatch: (patch: StrokePatch, dir: 'undo' | 'redo') => void
 
   /**

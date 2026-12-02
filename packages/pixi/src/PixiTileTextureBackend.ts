@@ -260,6 +260,16 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     return patch
   }
 
+  discardStroke(layerId: string): void {
+    const layer = this.getLayer(layerId)
+    if (this.activeLayerId !== layerId)
+      return
+
+    layer.recorder.discardStroke()
+    this.endActiveStroke()
+    this.scheduleFlush()
+  }
+
   applyPatch(patch: StrokePatch, dir: 'undo' | 'redo'): void {
     const layer = this.getLayer(patch.layerId)
     layer.recorder.applyPatch(patch, dir)

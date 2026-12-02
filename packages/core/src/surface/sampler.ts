@@ -1,9 +1,22 @@
 import type { DirtyRect, RGBA, SurfaceSampleRegionOptions } from '../types'
+import type { BrushDab } from '../types/brush'
 import { sampleBrushTipAlpha } from '../brush/tips'
+import { fromCircle } from '../math/rect'
 
 export interface AveragePremultipliedOptions extends SurfaceSampleRegionOptions {
   /** Document-space rect represented by the pixel buffer. Required for dab weights. */
   rect?: DirtyRect
+}
+
+/**
+ * The document-space pixel rect a dab reads for color pickup.
+ *
+ * This is the dab's full footprint (`fromCircle`), **not** a single point: a
+ * smudge dab must average everything under the tip, and it must be able to read
+ * across tile boundaries. Callers clamp it to the surface as needed.
+ */
+export function dabSampleRect(dab: Pick<BrushDab, 'x' | 'y' | 'radius'>): DirtyRect {
+  return fromCircle(dab.x, dab.y, dab.radius)
 }
 
 /**

@@ -6,6 +6,7 @@ export {
 export {
   averagePremultiplied,
   type AveragePremultipliedOptions,
+  dabSampleRect,
 } from './sampler'
 
 export {
@@ -18,6 +19,7 @@ export {
   type TileDocOrigin,
   TiledSurface,
   type TiledSurfaceDirtySnapshot,
+  type TiledSurfaceDirtyState,
   type TiledSurfaceOptions,
   tileKey,
   type TileVisitor,

@@ -15,8 +15,8 @@ import type * as PIXI from 'pixi.js'
 import type { Painter } from '../painter'
 import {
   createBrushEngineFromPreset,
+  dabSampleRect,
   DEFAULT_BRUSH_PRESET_ID,
-  fromCircle,
   isEmpty,
   isSmudgeBrushEngine,
   isTickableBrushEngine,
@@ -452,9 +452,14 @@ export class PainterBrush {
   cancelStroke() {
     const layerId = this.strokeLayerId
     if (this.dragging && layerId) {
-      const patch = this.painter.surface.endStroke(layerId)
-      if (!isEmpty(patch.rect))
-        this.painter.surface.applyPatch(patch, 'undo')
+      if (this.painter.surface.discardStroke) {
+        this.painter.surface.discardStroke(layerId)
+      }
+      else {
+        const patch = this.painter.surface.endStroke(layerId)
+        if (!isEmpty(patch.rect))
+          this.painter.surface.applyPatch(patch, 'undo')
+      }
       this.painter.flushSurfaceUploads()
     }
     this.dragging = false
@@ -559,10 +564,12 @@ export class PainterBrush {
         if (!sampleRegion)
           throw new Error('Smudge brush requires a surface backend with sampleRegion')
 
+        // Sample the dab's whole document-space footprint (across tile edges),
+        // then paint the dab before moving on, so the next dab sees it.
         const sample = sampleRegion.call(
           this.painter.surface,
           layerId,
-          fromCircle(localDab.x, localDab.y, localDab.radius),
+          dabSampleRect(localDab),
           { dab: localDab },
         )
         this.painter.surface.paintDab(layerId, this.engine.prepareDab(localDab, sample), 'normal')
