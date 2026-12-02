@@ -1,6 +1,7 @@
 import type { Matrix3, ShapePath } from 'three'
 import type { SVGLoader } from 'three/addons/loaders/SVGLoader.js'
 import type { MultiPolygon, Point, Polyline, StrokeStyle } from 'unstroke'
+import type { SvgGradient } from '~/types/three-types'
 import { differenceMultiPolygons, multiPolygonToPathData, nonzeroRings, strokePolyline, unionRings, xorRings } from 'unstroke'
 import { resolveSvgPaint } from './paint'
 
@@ -95,7 +96,7 @@ function localPolylines(path: ShapePath, node: SVGElement, loader: SVGLoader): P
 }
 
 /** Generated paths carry combined paint opacity, so reset the loader's inherited element opacity. */
-function appendRegion(group: Element, region: MultiPolygon, color: string, opacity: number) {
+function appendRegion(group: Element, region: MultiPolygon, color: string, opacity: number, gradient?: SvgGradient) {
   for (const polygon of region) {
     const path = group.ownerDocument.createElementNS(svgNamespace, 'path')
     path.setAttribute('d', multiPolygonToPathData([polygon], { curves: false, precision: 8 }))
@@ -103,6 +104,9 @@ function appendRegion(group: Element, region: MultiPolygon, color: string, opaci
     path.setAttribute('fill-opacity', String(opacity))
     path.setAttribute('opacity', '1')
     path.setAttribute('fill-rule', 'evenodd')
+    // Expanded paths lose their original element; embed full gradient provenance so the loader never re-resolves a bare url(#id).
+    if (gradient)
+      path.setAttribute('data-source-gradient', JSON.stringify(gradient))
     group.append(path)
   }
 }
@@ -149,16 +153,16 @@ export function expandStrokes(svg: string, loader: SVGLoader, drawFills: boolean
       const rings = lines.map(line => line.points).filter(points => points.length >= 3)
       fill = style.fillRule === 'evenodd' ? xorRings(rings) : nonzeroRings(rings)
     }
-    const paints = [
-      { region: fill, color: fillPaint.gradient ? style.fill : fillPaint.color, opacity: fillOpacity, opaque: fillPaint.opaque },
-      { region: stroke, color: strokePaint.gradient ? style.stroke! : strokePaint.color, opacity: strokeOpacity, opaque: strokePaint.opaque },
+    const paints: { region: MultiPolygon, color: string, opacity: number, opaque: boolean, gradient?: SvgGradient }[] = [
+      { region: fill, color: fillPaint.color, opacity: fillOpacity, opaque: fillPaint.opaque, gradient: fillPaint.gradient },
+      { region: stroke, color: strokePaint.color, opacity: strokeOpacity, opaque: strokePaint.opaque, gradient: strokePaint.gradient },
     ]
     if (strokeBeforeFill(node))
       paints.reverse()
     if (paints[1].opacity === 1 && paints[1].opaque)
       paints[0].region = differenceMultiPolygons(paints[0].region, paints[1].region)
     for (const paint of paints)
-      appendRegion(group, paint.region, paint.color, paint.opacity)
+      appendRegion(group, paint.region, paint.color, paint.opacity, paint.gradient)
     node.replaceWith(group)
   }
 

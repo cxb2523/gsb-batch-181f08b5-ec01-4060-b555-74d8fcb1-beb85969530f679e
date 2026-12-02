@@ -12,4 +12,6 @@ Instance positions can contain length units, unlike SVG transform arguments. Res
 
 Resolve currentColor before separating a paint's color and alpha. Use CSS color normalization for RGB/HSL and hex alpha syntax, then multiply the alpha by the paint and element opacity. Three.js Color discards alpha, so pass only the color into generated paths and carry opacity separately. Invisible strokes must leave the original fill intact.
 
+Gradient strokes keep their full provenance, not just the average color. The stroke's resolved `SvgGradient` travels with its region through expansion and is embedded on each generated path as a `data-source-gradient` JSON attribute (see [svg-gradients.md](./svg-gradients.md)); the loader restores it onto the extruded part so gradient strokes support ramp sampling, auto reset and solid replacement exactly like gradient fills.
+
 Resolve paint-order from presentation attributes and inline styles, including ancestor inheritance and abbreviated orders such as `stroke`. Inline declarations override presentation attributes, while `normal` resets an inherited order. Keep these semantics covered in `test/svgStrokes.test.ts`, alongside unit-bearing instances and transparent/translucent colors. See the [SVG painting specification](https://www.w3.org/TR/SVG2/painting.html#PaintOrder).

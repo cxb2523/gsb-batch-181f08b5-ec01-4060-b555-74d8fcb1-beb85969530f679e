@@ -387,7 +387,11 @@ function handleColorChange(index: number, color: string) {
   }
 }
 
-/** Match batch color editing while retaining a meaningful position only on the same source ramp. */
+/**
+ * Batch ramp sampling only travels with the initiating gradient.
+ * Same-source parts keep the sampled position; other gradients return to their own
+ * automatic average, and solid parts have no ramp and stay untouched.
+ */
 function handleGradientColorChange(index: number, position: number) {
   const gradient = svgShapes.value[index].sourceGradient
   if (!gradient)
@@ -397,9 +401,18 @@ function handleGradientColorChange(index: number, position: number) {
   const indices = shouldBatchEdit(index) ? selectedShapeIndices.value : [index]
   for (const i of indices) {
     const item = svgShapes.value[i]
-    item.color = markRaw(color.clone())
-    item.colorOverridden = true
-    item.gradientPosition = item.sourceGradient?.id === gradient.id ? position : undefined
+    if (!item.sourceGradient)
+      continue
+    if (item.sourceGradient.id === gradient.id) {
+      item.color = markRaw(color.clone())
+      item.colorOverridden = true
+      item.gradientPosition = position
+    }
+    else {
+      item.color = markRaw(new Color(getGradientPaint(item.sourceGradient).color))
+      item.colorOverridden = false
+      item.gradientPosition = undefined
+    }
   }
 }
 

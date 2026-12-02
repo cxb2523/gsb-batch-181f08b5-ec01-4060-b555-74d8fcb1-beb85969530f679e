@@ -151,10 +151,13 @@ describe('gradient color editing', () => {
       await inputs[1].trigger('click', { ctrlKey: true })
       await inputs[2].trigger('click', { ctrlKey: true })
       await wrapper.get('input[type="range"]').setValue('0.25')
-      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['bf0040', 'bf0040', 'bf0040'])
+      // The same-source part keeps the sampled color; the other gradient returns to its
+      // own average; the solid part has no ramp and is left untouched.
+      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['bf0040', '80ff00', '008000'])
       expect(shapes().map(shape => shape.gradientPosition)).toEqual([0.25, undefined, undefined])
+      expect(shapes()[1].colorOverridden).toBe(false)
       await wrapper.get('button[aria-label="Reset print color for shape 1"]').trigger('click')
-      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['800080', '80ff00', 'bf0040'])
+      expect(shapes().map(shape => shape.color.getHexString())).toEqual(['800080', '80ff00', '008000'])
       expect(shapes()[1].colorOverridden).toBe(false)
     }
     finally {

@@ -1,4 +1,4 @@
-import type { ShapeWithColor } from '~/types/three-types'
+import type { ShapeWithColor, SvgGradient } from '~/types/three-types'
 import fixPathDirections from 'fix-path-directions'
 import { Color } from 'three'
 import { SVGLoader } from 'three/addons/loaders/SVGLoader.js'
@@ -68,6 +68,22 @@ export interface SvgLoaderOptions {
   customShapes?: (shapes: ShapeWithColor[], index: number) => ShapeWithColor[]
 }
 
+/** Stroke-expanded paths embed their original gradient; trust it instead of re-resolving a url(#id) against the edited document. */
+function readEmbeddedGradient(node: SVGElement): SvgGradient | undefined {
+  const raw = node.getAttribute('data-source-gradient')
+  if (!raw)
+    return
+  try {
+    const gradient = JSON.parse(raw) as SvgGradient
+    if (gradient && typeof gradient.id === 'string' && Array.isArray(gradient.stops))
+      return gradient
+  }
+  catch (error) {
+    if (import.meta.env.DEV)
+      console.warn('[useSvgLoader] Invalid embedded gradient provenance', error)
+  }
+}
+
 export function useSvgLoader() {
   const loader = new SVGLoader()
 
@@ -86,9 +102,14 @@ export function useSvgLoader() {
     if (markup && (drawStrokes || drawFillShapes)) {
       const svgParsed = loader.parse(normalizePathDirections(markup))
       for (const path of svgParsed.paths) {
+        const node = path.userData!.node as SVGElement
         const style = path.userData?.style as { fill?: string, fillOpacity?: number, opacity?: number } | undefined
         const fillColor = style?.fill || defaultColor
-        const paint = resolveSvgPaint(path.userData!.node as SVGElement, fillColor, defaultColor)
+        const embeddedGradient = readEmbeddedGradient(node)
+        // Expanded regions already bake element and stop opacity into fill-opacity, so the paint itself contributes no extra alpha.
+        const paint = embeddedGradient
+          ? { color: fillColor, gradient: embeddedGradient, opacity: 1 }
+          : resolveSvgPaint(node, fillColor, defaultColor)
         const opacity = (style?.fillOpacity ?? 1) * (style?.opacity ?? 1) * paint.opacity
         if (opacity <= 0)
           continue
