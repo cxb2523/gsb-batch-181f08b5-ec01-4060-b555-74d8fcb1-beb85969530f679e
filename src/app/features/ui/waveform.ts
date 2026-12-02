@@ -1,23 +1,51 @@
 import { getMusicPlayerInstance } from "@/app/stores/adapters";
 import { getAppCoreInstance } from "@/app/stores/AppCoreImpl";
 import { seekToProgress } from "@/app/use-cases";
+import { tryResolveCurrentTrackAudio } from "@/app/use-cases/current-track-audio";
 import { decodeWaveformForCurrentTrack } from "@/app/use-cases/decode-waveform";
 import { PLUME_CONSTANTS } from "@/domain/plume";
 import { PLUME_CSS_CLASSES, PLUME_ELEM_SELECTORS } from "@/infra/elements/plume";
 import { getString } from "@/shared/i18n";
 
 // Peaks are cached per track and survive clearWaveform (track navigation back reuses the cache).
+// The key is the track's identity, so a cache entry can never leak from one track position
+// (or one page/collection) to another that happens to share the same ordinal.
 const peaksCache = new Map<string, Float32Array>();
-let decodeAbortFlag = false;
 
-// Track number as cache key — unique within a page session.
-const getCacheKey = (): string => {
-  const { trackNumber } = getAppCoreInstance().getState();
-  return trackNumber != null ? `t${trackNumber}` : "t0";
-};
+// In-flight decodes, keyed by track identity. Repeated triggers for the same track (e.g. the
+// player canvas and the fullscreen clone) share one fetch/decode instead of fetching again.
+const pendingDecodes = new Map<string, Promise<Float32Array | null>>();
+
+// Requests are isolated by (track identity × generation). `activeTrackKey` follows the track
+// loaded in the player; whenever it changes, `decodeGeneration` is bumped so results captured
+// for the previous track are discarded — no cache write, no store change, no redraw.
+let activeTrackKey: string | null = null;
+let decodeGeneration = 0;
+
+// Per-canvas ownership token: the latest trigger (or clear) owns the canvas. Older completions
+// must not touch its classes, aria label, or pixels.
+let canvasTokenSeq = 0;
+const canvasRequestTokens = new WeakMap<HTMLCanvasElement, number>();
 
 export const clearPeaksCache = (): void => {
   peaksCache.clear();
+  pendingDecodes.clear();
+  activeTrackKey = null;
+  decodeGeneration += 1; // invalidates any decode still in flight
+};
+
+/**
+ * Builds the cache/request key for the track currently loaded in the player.
+ * The track URL is the primary identity so a cache entry cannot collide between different
+ * tracks, pages or collections that reuse the same ordinal. The track counter is only a
+ * best-effort fallback for environments where the audio adapter is unavailable (e.g. tests).
+ */
+const getCacheKey = (): string => {
+  const info = tryResolveCurrentTrackAudio();
+  if (info?.trackUrl) return `url:${info.trackUrl}`;
+
+  const { trackNumber } = getAppCoreInstance().getState();
+  return trackNumber != null ? `num:${trackNumber}` : "num:unknown";
 };
 
 export const createWaveformCanvas = (): HTMLCanvasElement => {
@@ -66,14 +94,29 @@ export const triggerWaveformDecode = async (canvas: HTMLCanvasElement): Promise<
   const appState = getAppCoreInstance().getState();
 
   if (!appState.featureFlags.waveform) {
+    canvasRequestTokens.delete(canvas); // revoke any in-flight draw for this canvas
     canvas.classList.add(PLUME_CSS_CLASSES.featureHidden);
     return;
   }
 
   const cacheKey = getCacheKey();
 
+  // Track identity changed: bump the generation so any decode still in flight for the
+  // previous track is invalidated (no cache write, no draw), even before this one resolves.
+  if (cacheKey !== activeTrackKey) {
+    activeTrackKey = cacheKey;
+    decodeGeneration += 1;
+  }
+  const generation = decodeGeneration;
+
+  // This trigger takes ownership of the canvas; an older decode on the same canvas must not
+  // later overwrite its classes, aria label or pixels.
+  const token = ++canvasTokenSeq;
+  canvasRequestTokens.set(canvas, token);
+
   // Fast path: peaks already cached for this track — skip decode and render immediately.
   if (peaksCache.has(cacheKey)) {
+    canvas.classList.remove(PLUME_CSS_CLASSES.waveformLoading);
     canvas.classList.remove(PLUME_CSS_CLASSES.featureHidden);
     const progressFraction =
       appState.currentTime != null && appState.duration ? appState.currentTime / appState.duration : 0;
@@ -87,17 +130,36 @@ export const triggerWaveformDecode = async (canvas: HTMLCanvasElement): Promise<
   }
 
   // Show loading state while decode runs (CSS pulse + aria label; no canvas drawing)
-  decodeAbortFlag = false;
   canvas.classList.remove(PLUME_CSS_CLASSES.featureHidden);
   canvas.classList.add(PLUME_CSS_CLASSES.waveformLoading);
   canvas.ariaLabel = getString("ARIA__WAVEFORM_CANVAS__LOADING");
 
-  const peaks = await decodeWaveformForCurrentTrack();
+  // Reuse an in-flight decode for this track (e.g. the fullscreen clone shares the fetch).
+  let decodePromise = pendingDecodes.get(cacheKey);
+  if (!decodePromise) {
+    decodePromise = decodeWaveformForCurrentTrack();
+    pendingDecodes.set(cacheKey, decodePromise);
+    void decodePromise.finally(() => {
+      if (pendingDecodes.get(cacheKey) === decodePromise) pendingDecodes.delete(cacheKey);
+    });
+  }
+
+  let peaks: Float32Array | null;
+  try {
+    peaks = await decodePromise;
+  } catch {
+    peaks = null; // treat a rejected decode the same as a failed one
+  }
+
+  // Another trigger or a clear took ownership of this canvas while we were waiting.
+  if (canvasRequestTokens.get(canvas) !== token) return;
+  canvasRequestTokens.delete(canvas);
 
   canvas.classList.remove(PLUME_CSS_CLASSES.waveformLoading);
   canvas.ariaLabel = getString("ARIA__WAVEFORM_CANVAS");
 
-  if (decodeAbortFlag) {
+  // The player moved to another track during the decode: discard the result entirely.
+  if (!isCurrentRequest(cacheKey, generation)) {
     canvas.classList.add(PLUME_CSS_CLASSES.featureHidden);
     return;
   }
@@ -114,8 +176,14 @@ export const triggerWaveformDecode = async (canvas: HTMLCanvasElement): Promise<
   renderWaveform(canvas, peaks, progressFraction, getAccentColor());
 };
 
+// A request is still current when the player is still on the same track and no newer
+// generation was started since it was issued.
+const isCurrentRequest = (trackKey: string, generation: number): boolean =>
+  generation === decodeGeneration && trackKey === activeTrackKey && trackKey === getCacheKey();
+
 export const clearWaveform = (canvas: HTMLCanvasElement): void => {
-  decodeAbortFlag = true;
+  // Revoke this canvas's ownership so any in-flight decode cannot draw or cache its result.
+  canvasRequestTokens.delete(canvas);
   // Peaks cache is preserved — navigation back to this track skips the decode.
 
   canvas.classList.remove(PLUME_CSS_CLASSES.waveformLoading);

@@ -1,8 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { detectBpmForAllTracks, detectBpmForTrack } from "@/app/use-cases/detect-bpm";
+import {
+  abandonBpmDetection,
+  abandonBpmDetectionForTrackNumber,
+  clearBpmRequestState,
+  detectBpmForAllTracks,
+  detectBpmForTrack,
+} from "@/app/use-cases/detect-bpm";
 import { BPM_FETCH_ACTION } from "@/domain/bpm-audio-messages";
-import { CORE_ACTIONS } from "@/domain/ports/app-core";
+import { CORE_ACTIONS, coreActions } from "@/domain/ports/app-core";
 import { FakeAppCore } from "../../fakes/FakeAppCore";
 
 // Hoisted so the same vi.fn() references are available inside vi.mock factories
@@ -42,6 +48,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   fakeAppCore = new FakeAppCore();
   fakeTrackAudio = makeFakeTrackAudio();
+  clearBpmRequestState();
 
   mockSendMessage.mockResolvedValue({ ok: true, data: FAKE_DATA });
   mockAnalyze.mockResolvedValue(128);
@@ -132,6 +139,162 @@ describe("detectBpmForTrack", () => {
     await detectBpmForTrack(TRACK_URL, AUDIO_URL);
 
     expect(fakeAudioContextClose).toHaveBeenCalledOnce();
+  });
+});
+
+describe("track-switch isolation", () => {
+  const TRACK_ONE = "/track/one";
+  const TRACK_TWO = "/track/two";
+
+  const setupTwoTracks = (currentTrackNumber: string): void => {
+    fakeAppCore = new FakeAppCore({ trackNumber: currentTrackNumber });
+    fakeTrackAudio.getTrackAudioInfos.mockReturnValue([
+      { trackNumber: 1, trackUrl: TRACK_ONE, audioStreamUrl: "https://audio-one.mp3" },
+      { trackNumber: 2, trackUrl: TRACK_TWO, audioStreamUrl: "https://audio-two.mp3" },
+    ]);
+  };
+
+  it("discards a detection result when the player switched tracks mid-detection", async () => {
+    setupTwoTracks("1/2");
+
+    let resolveAnalysis!: (bpm: number) => void;
+    mockAnalyze.mockReturnValue(new Promise((r) => (resolveAnalysis = r)));
+
+    const detection = detectBpmForTrack(TRACK_ONE, "https://audio-one.mp3");
+
+    // User switches to track 2 while track 1 is still being analyzed.
+    fakeAppCore.dispatch(coreActions.setTrackNumber("2/2"));
+    abandonBpmDetectionForTrackNumber("1/2");
+
+    resolveAnalysis(128);
+    await detection;
+
+    // Track 1's late success must not land: no value, no persistent cache write.
+    expect(fakeAppCore.getState().trackBpms[TRACK_ONE]).toEqual({ bpm: null, loading: false, error: true });
+    expect(fakeTrackAudio.setCachedBpm).not.toHaveBeenCalled();
+  });
+
+  it("discards a stale failure when the player switched tracks mid-detection", async () => {
+    setupTwoTracks("1/2");
+
+    let rejectAnalysis!: (error: Error) => void;
+    mockAnalyze.mockReturnValue(
+      new Promise((_resolve, reject) => {
+        rejectAnalysis = reject;
+      })
+    );
+
+    const detection = detectBpmForTrack(TRACK_ONE, "https://audio-one.mp3");
+    fakeAppCore.dispatch(coreActions.setTrackNumber("2/2"));
+    abandonBpmDetectionForTrackNumber("1/2");
+
+    rejectAnalysis(new Error("Analysis failed"));
+    await detection;
+
+    // The old request is resolved out of "detecting" but its error is not re-applied on top
+    // of anything the new track may have set.
+    expect(fakeAppCore.getState().trackBpms[TRACK_TWO]).toBeUndefined();
+    expect(fakeAppCore.getState().trackBpms[TRACK_ONE]?.loading).toBe(false);
+    expect(fakeTrackAudio.setCachedBpm).not.toHaveBeenCalled();
+  });
+
+  it("does not leave the new track stuck detecting after the old result lands", async () => {
+    setupTwoTracks("1/2");
+
+    let resolveAnalysis!: (bpm: number) => void;
+    mockAnalyze.mockReturnValue(new Promise((r) => (resolveAnalysis = r)));
+
+    detectBpmForTrack(TRACK_ONE, "https://audio-one.mp3");
+    fakeAppCore.dispatch(coreActions.setTrackNumber("2/2"));
+    abandonBpmDetectionForTrackNumber("1/2");
+
+    // New track starts its own detection (loading on track 2).
+    detectBpmForTrack(TRACK_TWO, "https://audio-two.mp3");
+
+    // Old track 1 analysis resolves: it must not flip track 2 to success/error.
+    resolveAnalysis(128);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(fakeAppCore.getState().trackBpms[TRACK_TWO]).toEqual({ bpm: null, loading: true, error: false });
+    expect(fakeAppCore.getState().trackBpms[TRACK_ONE]?.loading).toBe(false);
+  });
+
+  it("reuses the cached store value instead of refetching when triggered again", async () => {
+    await detectBpmForTrack(TRACK_URL, AUDIO_URL);
+    mockSendMessage.mockClear();
+    fakeTrackAudio.setCachedBpm.mockClear();
+
+    await detectBpmForTrack(TRACK_URL, AUDIO_URL);
+
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(fakeTrackAudio.setCachedBpm).not.toHaveBeenCalled();
+  });
+
+  it("reuses one in-flight detection when the same track is triggered twice", async () => {
+    let resolveFetch!: (value: { ok: boolean; data: number[] }) => void;
+    mockSendMessage.mockReturnValue(new Promise((r) => (resolveFetch = r)));
+
+    const first = detectBpmForTrack(TRACK_URL, AUDIO_URL);
+    const second = detectBpmForTrack(TRACK_URL, AUDIO_URL);
+
+    resolveFetch({ ok: true, data: FAKE_DATA });
+    await Promise.all([first, second]);
+
+    expect(mockSendMessage).toHaveBeenCalledOnce();
+    expect(fakeTrackAudio.setCachedBpm).toHaveBeenCalledOnce();
+    expect(fakeAppCore.getState().trackBpms[TRACK_URL]).toEqual({ bpm: 128, loading: false, error: false });
+  });
+
+  it("does not write to the persistent cache when the request was superseded", async () => {
+    let resolveFirst!: (value: { ok: boolean; data: number[] }) => void;
+    mockSendMessage.mockReturnValueOnce(new Promise((r) => (resolveFirst = r)));
+    mockSendMessage.mockResolvedValue({ ok: true, data: FAKE_DATA });
+
+    // First run for the track, superseded by abandon (as a track switch would do).
+    const first = detectBpmForTrack(TRACK_URL, AUDIO_URL);
+    abandonBpmDetection(TRACK_URL);
+
+    resolveFirst({ ok: true, data: FAKE_DATA });
+    await first;
+
+    expect(fakeTrackAudio.setCachedBpm).not.toHaveBeenCalled();
+    expect(fakeAppCore.getState().trackBpms[TRACK_URL]).toEqual({ bpm: null, loading: false, error: true });
+  });
+
+  it("keeps a previously known BPM when a re-detection is abandoned", async () => {
+    fakeAppCore.dispatch(coreActions.setTrackBpmSuccess(TRACK_URL, 120));
+
+    let resolveFetch!: (value: { ok: boolean; data: number[] }) => void;
+    mockSendMessage.mockReturnValue(new Promise((r) => (resolveFetch = r)));
+    const redetection = detectBpmForTrack(TRACK_URL, AUDIO_URL);
+    abandonBpmDetection(TRACK_URL);
+
+    resolveFetch({ ok: true, data: FAKE_DATA });
+    await redetection;
+
+    expect(fakeAppCore.getState().trackBpms[TRACK_URL]).toEqual({ bpm: 120, loading: false, error: false });
+    expect(fakeTrackAudio.setCachedBpm).not.toHaveBeenCalled();
+  });
+
+  it("does not abandon detection on a single-track page", async () => {
+    fakeAppCore = new FakeAppCore({ trackNumber: "LABEL__TRACK" });
+    fakeTrackAudio.getTrackAudioInfos.mockReturnValue([
+      { trackNumber: 1, trackUrl: TRACK_URL, audioStreamUrl: AUDIO_URL },
+    ]);
+
+    let resolveFetch!: (value: { ok: boolean; data: number[] }) => void;
+    mockSendMessage.mockReturnValue(new Promise((r) => (resolveFetch = r)));
+    const detection = detectBpmForTrack(TRACK_URL, AUDIO_URL);
+
+    // A counter update on a single-track page must not cancel the in-flight detection.
+    abandonBpmDetectionForTrackNumber("LABEL__TRACK");
+
+    resolveFetch({ ok: true, data: FAKE_DATA });
+    await detection;
+
+    expect(fakeAppCore.getState().trackBpms[TRACK_URL]).toEqual({ bpm: 128, loading: false, error: false });
+    expect(fakeTrackAudio.setCachedBpm).toHaveBeenCalledWith(TRACK_URL, 128);
   });
 });
 

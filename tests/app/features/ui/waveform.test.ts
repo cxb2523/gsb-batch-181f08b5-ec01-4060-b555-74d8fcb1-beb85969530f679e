@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { PLUME_CONSTANTS, PLUME_DEFAULTS } from "@/domain/plume";
+import { coreActions } from "@/domain/ports/app-core";
 import { PLUME_CSS_CLASSES } from "@/infra/elements/plume";
 import { FakeAppCore } from "../../../fakes/FakeAppCore";
 
@@ -15,7 +16,11 @@ vi.mock("@/app/use-cases", () => ({ seekToProgress: mockSeekToProgress }));
 vi.mock("@/shared/i18n", () => ({ getString: (k: string) => k }));
 
 const fakeMusicPlayer = {};
-vi.mock("@/app/stores/adapters", () => ({ getMusicPlayerInstance: () => fakeMusicPlayer }));
+let fakeTrackAudioInfos: { trackNumber: number; trackUrl: string; audioStreamUrl: string }[] = [];
+vi.mock("@/app/stores/adapters", () => ({
+  getMusicPlayerInstance: () => fakeMusicPlayer,
+  getTrackAudioInstance: () => ({ getTrackAudioInfos: () => fakeTrackAudioInfos }),
+}));
 
 let fakeAppCore = new FakeAppCore();
 vi.mock("@/app/stores/AppCoreImpl", () => ({ getAppCoreInstance: () => fakeAppCore }));
@@ -56,9 +61,10 @@ beforeEach(() => {
   });
   mockDecodeWaveformForCurrentTrack.mockResolvedValue(null);
 
+  fakeTrackAudioInfos = [];
   // Reset all module-level state between tests
   clearPeaksCache();
-  clearWaveform(makeCanvas()); // resets decodeAbortFlag
+  clearWaveform(makeCanvas()); // revokes any in-flight decode for that canvas
 });
 
 describe("createWaveformCanvas", () => {
@@ -478,6 +484,194 @@ describe("loading state", () => {
 
     expect(canvas.classList.contains(PLUME_CSS_CLASSES.waveformLoading)).toBe(false);
     expect(canvas.classList.contains(PLUME_CSS_CLASSES.featureHidden)).toBe(true);
+  });
+});
+
+describe("track-switch isolation", () => {
+  beforeEach(() => {
+    fakeAppCore = new FakeAppCore({
+      featureFlags: { ...PLUME_DEFAULTS.featureFlags, waveform: true },
+      currentTime: 0,
+      duration: 100,
+      trackNumber: "1/3",
+    });
+    fakeTrackAudioInfos = [
+      { trackNumber: 1, trackUrl: "/track/one", audioStreamUrl: "https://audio-one.mp3" },
+      { trackNumber: 2, trackUrl: "/track/two", audioStreamUrl: "https://audio-two.mp3" },
+    ];
+  });
+
+  it("discards the decode result when the track changes mid-decode", async () => {
+    let resolveFirst!: (peaks: Float32Array | null) => void;
+    mockDecodeWaveformForCurrentTrack.mockReturnValue(new Promise((r) => (resolveFirst = r)));
+
+    const canvas = makeCanvas();
+    const ctx = makeMockCtx();
+    vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+
+    // Start decoding track 1, then switch to track 2 while it is still in flight.
+    const firstDecode = triggerWaveformDecode(canvas);
+    fakeAppCore.dispatch(coreActions.setTrackNumber("2/3"));
+
+    // Track 1's decode resolves late — it must not draw or populate the cache.
+    resolveFirst(fakePeaks);
+    await firstDecode;
+
+    expect(ctx.fillRect).not.toHaveBeenCalled();
+    expect(canvas.classList.contains(PLUME_CSS_CLASSES.featureHidden)).toBe(true);
+    expect(canvas.classList.contains(PLUME_CSS_CLASSES.waveformLoading)).toBe(false);
+  });
+
+  it("does not let a stale decode overwrite the cache entry of the new track", async () => {
+    let resolveFirst!: (peaks: Float32Array | null) => void;
+    let resolveSecond!: (peaks: Float32Array | null) => void;
+    mockDecodeWaveformForCurrentTrack
+      .mockReturnValueOnce(new Promise((r) => (resolveFirst = r)))
+      .mockReturnValueOnce(new Promise((r) => (resolveSecond = r)));
+
+    const canvas = makeCanvas();
+    const ctx = makeMockCtx();
+    vi.spyOn(canvas, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+
+    const firstDecode = triggerWaveformDecode(canvas);
+    fakeAppCore.dispatch(coreActions.setTrackNumber("2/3"));
+    const secondDecode = triggerWaveformDecode(canvas);
+
+    // Resolve the second (current-track) decode, then the stale first one.
+    resolveSecond(fakePeaks);
+    resolveFirst(new Float32Array([0.1, 0.1, 0.1, 0.1]));
+    await Promise.all([firstDecode, secondDecode]);
+
+    expect(ctx.fillRect).toHaveBeenCalledTimes(PEAK_COUNT);
+
+    // Switching back to track 1 must not hit a poisoned cache with the stale peaks.
+    fakeAppCore.dispatch(coreActions.setTrackNumber("1/3"));
+    mockDecodeWaveformForCurrentTrack.mockResolvedValue(new Float32Array([0.9, 0.9, 0.9, 0.9]));
+    const canvasBack = makeCanvas();
+    const ctxBack = makeMockCtx();
+    vi.spyOn(canvasBack, "getContext").mockReturnValue(ctxBack as unknown as CanvasRenderingContext2D);
+    await triggerWaveformDecode(canvasBack);
+
+    expect(mockDecodeWaveformForCurrentTrack).toHaveBeenCalledTimes(3);
+    expect(ctxBack.fillRect).toHaveBeenCalledTimes(PEAK_COUNT);
+  });
+
+  it("hits the cache when returning to an already-decoded track without refetching", async () => {
+    mockDecodeWaveformForCurrentTrack.mockResolvedValue(fakePeaks);
+
+    // Decode track 1.
+    const canvas1 = makeCanvas();
+    vi.spyOn(canvas1, "getContext").mockReturnValue(makeMockCtx() as unknown as CanvasRenderingContext2D);
+    await triggerWaveformDecode(canvas1);
+
+    // Navigate away to track 2 (clears the visible canvas but keeps the cache).
+    clearWaveform(canvas1);
+    fakeAppCore.dispatch(coreActions.setTrackNumber("2/3"));
+
+    // Navigate back to track 1: cache key matches → no new decode.
+    fakeAppCore.dispatch(coreActions.setTrackNumber("1/3"));
+    mockDecodeWaveformForCurrentTrack.mockClear();
+
+    const canvas2 = makeCanvas();
+    const ctx2 = makeMockCtx();
+    vi.spyOn(canvas2, "getContext").mockReturnValue(ctx2 as unknown as CanvasRenderingContext2D);
+    await triggerWaveformDecode(canvas2);
+
+    expect(mockDecodeWaveformForCurrentTrack).not.toHaveBeenCalled();
+    expect(ctx2.fillRect).toHaveBeenCalledTimes(PEAK_COUNT);
+  });
+
+  it("reuses one in-flight decode when the same track is triggered twice", async () => {
+    let resolveDecode!: (peaks: Float32Array | null) => void;
+    mockDecodeWaveformForCurrentTrack.mockReturnValue(new Promise((r) => (resolveDecode = r)));
+
+    const canvasA = makeCanvas();
+    const ctxA = makeMockCtx();
+    vi.spyOn(canvasA, "getContext").mockReturnValue(ctxA as unknown as CanvasRenderingContext2D);
+    const canvasB = makeCanvas();
+    const ctxB = makeMockCtx();
+    vi.spyOn(canvasB, "getContext").mockReturnValue(ctxB as unknown as CanvasRenderingContext2D);
+
+    const decodeA = triggerWaveformDecode(canvasA);
+    const decodeB = triggerWaveformDecode(canvasB); // same track (main + fullscreen clone)
+
+    resolveDecode(fakePeaks);
+    await Promise.all([decodeA, decodeB]);
+
+    expect(mockDecodeWaveformForCurrentTrack).toHaveBeenCalledOnce();
+    expect(ctxA.fillRect).toHaveBeenCalledTimes(PEAK_COUNT);
+    expect(ctxB.fillRect).toHaveBeenCalledTimes(PEAK_COUNT);
+  });
+
+  it("does not cache a failed decode, so a later trigger refetches", async () => {
+    mockDecodeWaveformForCurrentTrack.mockResolvedValue(null);
+    const canvas = makeCanvas();
+    vi.spyOn(canvas, "getContext").mockReturnValue(makeMockCtx() as unknown as CanvasRenderingContext2D);
+    await triggerWaveformDecode(canvas);
+
+    // A second trigger for the same track must attempt the decode again (nothing cached).
+    mockDecodeWaveformForCurrentTrack.mockResolvedValue(fakePeaks);
+    const canvas2 = makeCanvas();
+    const ctx2 = makeMockCtx();
+    vi.spyOn(canvas2, "getContext").mockReturnValue(ctx2 as unknown as CanvasRenderingContext2D);
+    await triggerWaveformDecode(canvas2);
+
+    expect(mockDecodeWaveformForCurrentTrack).toHaveBeenCalledTimes(2);
+    expect(ctx2.fillRect).toHaveBeenCalledTimes(PEAK_COUNT);
+  });
+
+  it("does not cache skipped over-long tracks", async () => {
+    fakeAppCore = new FakeAppCore({
+      featureFlags: { ...PLUME_DEFAULTS.featureFlags, waveform: true },
+      currentTime: 0,
+      duration: PLUME_CONSTANTS.WAVEFORM_MAX_DURATION_SECONDS + 1,
+      trackNumber: "1/3",
+    });
+    const canvas = makeCanvas();
+    await triggerWaveformDecode(canvas);
+
+    // Now make it short again: the lack of a cache entry forces a real decode.
+    fakeAppCore = new FakeAppCore({
+      featureFlags: { ...PLUME_DEFAULTS.featureFlags, waveform: true },
+      currentTime: 0,
+      duration: 100,
+      trackNumber: "1/3",
+    });
+    mockDecodeWaveformForCurrentTrack.mockResolvedValue(fakePeaks);
+    const canvas2 = makeCanvas();
+    const ctx2 = makeMockCtx();
+    vi.spyOn(canvas2, "getContext").mockReturnValue(ctx2 as unknown as CanvasRenderingContext2D);
+    await triggerWaveformDecode(canvas2);
+
+    expect(mockDecodeWaveformForCurrentTrack).toHaveBeenCalledOnce();
+    expect(ctx2.fillRect).toHaveBeenCalledTimes(PEAK_COUNT);
+  });
+
+  it("keys the cache by track identity so equal ordinals on different tracks do not collide", async () => {
+    // Track 1 decodes to peaks A.
+    mockDecodeWaveformForCurrentTrack.mockResolvedValue(fakePeaks);
+    const canvas1 = makeCanvas();
+    vi.spyOn(canvas1, "getContext").mockReturnValue(makeMockCtx() as unknown as CanvasRenderingContext2D);
+    await triggerWaveformDecode(canvas1);
+
+    // A different page/collection reusing ordinal 1 but a different track URL.
+    fakeAppCore = new FakeAppCore({
+      featureFlags: { ...PLUME_DEFAULTS.featureFlags, waveform: true },
+      currentTime: 0,
+      duration: 100,
+      trackNumber: "1/3",
+    });
+    fakeTrackAudioInfos = [{ trackNumber: 1, trackUrl: "/track/other", audioStreamUrl: "https://audio-other.mp3" }];
+    const differentPeaks = new Float32Array([0.05, 0.05, 0.05, 0.05]);
+    mockDecodeWaveformForCurrentTrack.mockResolvedValue(differentPeaks);
+
+    const canvas2 = makeCanvas();
+    const ctx2 = makeMockCtx();
+    vi.spyOn(canvas2, "getContext").mockReturnValue(ctx2 as unknown as CanvasRenderingContext2D);
+    await triggerWaveformDecode(canvas2);
+
+    expect(mockDecodeWaveformForCurrentTrack).toHaveBeenCalledTimes(2);
+    expect(ctx2.fillRect).toHaveBeenCalledTimes(PEAK_COUNT);
   });
 });
 

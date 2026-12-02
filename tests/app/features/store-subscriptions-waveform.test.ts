@@ -11,6 +11,10 @@ vi.mock("@/app/features/ui/waveform", () => ({
   syncWaveformPlayhead: mockSyncWaveformPlayhead,
 }));
 vi.mock("@/app/features/ui/bpm-display", () => ({ syncBpmDisplay: vi.fn() }));
+const mockAbandonBpmDetectionForTrackNumber = vi.hoisted(() => vi.fn());
+vi.mock("@/app/use-cases/detect-bpm", () => ({
+  abandonBpmDetectionForTrackNumber: mockAbandonBpmDetectionForTrackNumber,
+}));
 vi.mock("@/app/features/ui/playback", () => ({ applyPlaybackControlsSize: vi.fn() }));
 vi.mock("@/app/features/ui/loop", () => ({ syncLoopBtn: vi.fn() }));
 vi.mock("@/app/features/ui/volume", () => ({ syncMuteBtn: vi.fn() }));
@@ -139,6 +143,17 @@ describe("trackNumber subscription — waveform gating", () => {
     fakeAppCore.dispatch(coreActions.setTrackNumber("1"));
 
     expect(vi.mocked(syncBpmDisplay)).toHaveBeenCalled();
+  });
+
+  it("abandons the previous track's in-flight BPM detection on track change", () => {
+    makeCanvas();
+    cleanup = setupStoreSubscriptions();
+    fakeAppCore.dispatch(coreActions.setTrackNumber("1"));
+    mockAbandonBpmDetectionForTrackNumber.mockClear();
+
+    fakeAppCore.dispatch(coreActions.setTrackNumber("2"));
+
+    expect(mockAbandonBpmDetectionForTrackNumber).toHaveBeenCalledWith("1");
   });
 });
 

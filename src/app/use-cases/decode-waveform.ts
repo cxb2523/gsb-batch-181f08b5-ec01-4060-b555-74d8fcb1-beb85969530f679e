@@ -1,8 +1,7 @@
-import { getTrackAudioInstance } from "@/app/stores/adapters";
+import { resolveCurrentTrackAudioInfo, tryGetTrackAudioInfos } from "@/app/use-cases/current-track-audio";
 import { getAppCoreInstance } from "@/app/stores/AppCoreImpl";
 import { BPM_FETCH_ACTION, type BpmFetchResponse } from "@/domain/bpm-audio-messages";
 import { PLUME_CONSTANTS } from "@/domain/plume";
-import type { TrackAudioInfo } from "@/domain/ports/track-audio";
 import { inferBrowserApi } from "@/shared/browser";
 import { AudioFetchError } from "@/shared/errors";
 import { getString } from "@/shared/i18n";
@@ -40,23 +39,10 @@ const downsampleToPeaks = (samples: Float32Array, peakCount: number): Float32Arr
   return peaks;
 };
 
-const resolveCurrentTrackAudioInfo = (infos: TrackAudioInfo[]): TrackAudioInfo | null => {
-  if (infos.length === 1) return infos[0];
-
-  const trackNumberText = getAppCoreInstance().getState().trackNumber;
-  if (!trackNumberText) return null;
-
-  const match = trackNumberText.match(/(\d+)/);
-  if (!match) return null;
-
-  const currentNum = Number(match[1]);
-  return infos.find((info) => info.trackNumber === currentNum) ?? null;
-};
-
 export const decodeWaveformForCurrentTrack = async (): Promise<Float32Array | null> => {
-  const trackAudio = getTrackAudioInstance();
-  const infos = trackAudio.getTrackAudioInfos();
-  const currentInfo: TrackAudioInfo | null = resolveCurrentTrackAudioInfo(infos);
+  const infos = tryGetTrackAudioInfos();
+  const { trackNumber } = getAppCoreInstance().getState();
+  const currentInfo = resolveCurrentTrackAudioInfo(infos, trackNumber);
 
   if (!currentInfo?.audioStreamUrl) return null;
 

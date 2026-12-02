@@ -11,6 +11,7 @@ import { clearWaveform, syncWaveformPlayhead, triggerWaveformDecode } from "@/ap
 import { getMusicPlayerInstance } from "@/app/stores/adapters";
 import { getAppCoreInstance } from "@/app/stores/AppCoreImpl";
 import { getGuiInstance } from "@/app/stores/GuiImpl";
+import { abandonBpmDetectionForTrackNumber } from "@/app/use-cases/detect-bpm";
 import {
   LOOP_MODE,
   PLAYBACK_SPEED_DEFAULT,
@@ -259,9 +260,13 @@ export const setupStoreSubscriptions = (): CleanupCallback => {
     appCore.subscribe("trackBpms", (trackBpms) => {
       syncBpmDisplay(trackBpms);
     }),
-    appCore.subscribe("trackNumber", () => {
+    appCore.subscribe("trackNumber", (_trackNumber, prevTrackNumber) => {
       const appState = appCore.getState();
       syncBpmDisplay(appState.trackBpms);
+
+      // The player left the previous track: retire its in-flight BPM detection so a stale
+      // result cannot overwrite the new track's state or leave it stuck "detecting".
+      abandonBpmDetectionForTrackNumber(prevTrackNumber);
 
       if (appState.featureFlags.waveform) {
         // Snapshot visible canvases before clearing — clearWaveform adds featureHidden, so the filter must run first.
