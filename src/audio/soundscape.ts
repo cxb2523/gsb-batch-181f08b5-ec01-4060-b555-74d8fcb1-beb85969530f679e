@@ -21,7 +21,9 @@ export interface SoundView { cx: number; cy: number; scale: number; viewW: numbe
 // Where a voice sounds: a zone, or the dev harness's solo voice in the view centre.
 type Source = Pick<Zone, 'id' | 'type' | 'panel' | 'x' | 'y' | 'r'> & { poiTitle?: string | null };
 interface Bed { bed: Voice; fade: GainNode; music: Voice | null; musicFade: GainNode }
-interface Active { zone: Source; voice: Voice; fade: GainNode; panner: StereoPannerNode; gain: number; pan: number; dying: boolean }
+// `mode` stamps the mode the voice was built for: 'period' voices carry the
+// instrument parts, 'nature' voices never do. update() rebuilds stale voices.
+interface Active { zone: Source; voice: Voice; fade: GainNode; panner: StereoPannerNode; gain: number; pan: number; mode: SoundMode; dying: boolean }
 
 const MAX_VOICES = 12;
 const MAX_PER_TYPE = 2;
@@ -214,6 +216,13 @@ export class Soundscape {
     for (const w of wanted) {
       keep.add(w.zone.id);
       let a = this.active.get(w.zone.id);
+      if (a && a.mode !== this._mode) {
+        // the mode flipped since this voice was built, so it carries the wrong
+        // parts (instruments in 'period', none in 'nature'): let it fade and
+        // rebuild it for the current mode right away
+        this.release(w.zone.id, a, MODE_TC, 2000);
+        a = undefined;
+      }
       if (!a) a = this.spawn(w.zone);
       a.gain = w.gain; a.pan = w.pan;
       a.fade.gain.setTargetAtTime(w.gain, now, tc);
@@ -235,12 +244,15 @@ export class Soundscape {
 
   spawn(zone: Source): Active {
     const ctx = this.ctx!;
-    const voice = createVoice(zone.type, ctx, hashSeed(zone.id), { music: this._mode === 'period' });
+    // built for the mode current at spawn time: 'period' enables the
+    // instrument parts, 'nature' never instantiates them
+    const mode = this._mode;
+    const voice = createVoice(zone.type, ctx, hashSeed(zone.id), { music: mode === 'period' });
     const fade = gainNode(ctx, 0);
     const panner = ctx.createStereoPanner();
     const bus = this.master!.sections[zone.panel]?.bus || this.master!.sections.garden.bus;
     voice.out.connect(fade).connect(panner).connect(bus);
-    const a: Active = { zone, voice, fade, panner, gain: 0, pan: 0, dying: false };
+    const a: Active = { zone, voice, fade, panner, gain: 0, pan: 0, mode, dying: false };
     this.active.set(zone.id, a);
     return a;
   }
@@ -250,7 +262,14 @@ export class Soundscape {
     a.dying = true;
     this.active.delete(id);
     a.fade.gain.setTargetAtTime(0, this.ctx!.currentTime, tc);
-    setTimeout(() => { a.voice.dispose(); try { a.panner.disconnect(); } catch { /* detached */ } }, disposeMs);
+    // The delayed dispose must only ever touch the voice released here. A new
+    // voice may already live under the same zone id (a mode flip or a quick
+    // out-and-back respawned it before the timer fires); it is a different
+    // Active with its own voice, fade and panner, and keeps playing.
+    setTimeout(() => {
+      a.voice.dispose();
+      try { a.panner.disconnect(); } catch { /* detached */ }
+    }, disposeMs);
   }
 
   // Snapshot for the dev harness
