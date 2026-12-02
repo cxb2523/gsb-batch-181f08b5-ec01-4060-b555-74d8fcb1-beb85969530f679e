@@ -93,6 +93,18 @@ export class AdlMidiCore {
         this._audioBufferPtr = null;
         /** @private @type {number|undefined} */
         this._defaultEmulator = undefined;
+        /** @private @type {number} Index of the active embedded bank (-1 = custom bank data) */
+        this._currentBank = 0;
+        /** @private @type {boolean} Shadow state: loop enabled (no C-API getter) */
+        this._loopEnabled = false;
+        /** @private @type {number} Shadow state: loop count (no C-API getter) */
+        this._loopCount = -1;
+        /** @private @type {boolean} Shadow state: loop-hooks-only mode (no C-API getter) */
+        this._loopHooksOnly = false;
+        /** @private @type {boolean[]} Shadow state: per-channel enabled flags (no C-API getter) */
+        this._channelEnabled = new Array(16).fill(true);
+        /** @private @type {Map<number, number>} Shadow state: per-track options (no C-API getter) */
+        this._trackOptions = new Map();
     }
 
     /**
@@ -116,6 +128,14 @@ export class AdlMidiCore {
         if (this._defaultEmulator !== undefined) {
             this._module._adl_switchEmulator(this._player, this._defaultEmulator);
         }
+
+        // Reset shadow state to match a freshly initialized player
+        this._currentBank = 0;
+        this._loopEnabled = false;
+        this._loopCount = -1;
+        this._loopHooksOnly = false;
+        this._channelEnabled.fill(true);
+        this._trackOptions.clear();
 
         return true;
     }
@@ -172,7 +192,107 @@ export class AdlMidiCore {
      */
     setBank(bank) {
         this._ensurePlayer();
-        return this._module._adl_setBank(this._player, bank) === 0;
+        const ok = this._module._adl_setBank(this._player, bank) === 0;
+        if (ok) {
+            this._currentBank = bank;
+        }
+        return ok;
+    }
+
+    /**
+     * Safely switch the FM bank while a MIDI file is loaded/playing.
+     *
+     * Unlike {@link setBank} (a thin wrapper over the C API), this method makes
+     * bank switching a safe, repeatable operation during playback:
+     *
+     * 1. Snapshots the playback position, loop settings, per-channel enabled
+     *    flags and per-track options.
+     * 2. Validates the bank index and applies the new bank. If the index is
+     *    invalid or the underlying call fails, nothing is modified and the
+     *    method returns `false` — the previous bank and playback state are
+     *    left fully intact (no half-switched state).
+     * 3. Performs a full reset so sounding voices from the old bank are
+     *    finished and every channel re-resolves its instruments against the
+     *    new bank.
+     * 4. Restores the snapshotted state and seeks back to the original
+     *    position, so playback continues where it left off.
+     *
+     * Bank-unrelated configuration (sample rate, chip count, emulator, etc.)
+     * is never touched. Calling this after {@link close} throws the same
+     * "not initialized" error as every other player method.
+     *
+     * @param {number} bank - Embedded bank index (0 to getBankCount()-1)
+     * @returns {boolean} True if the bank was switched, false if the index was
+     *                    invalid or the underlying call failed (state unchanged)
+     */
+    switchBank(bank) {
+        this._ensurePlayer();
+
+        // Validate before touching anything
+        if (!Number.isInteger(bank) || bank < 0 || bank >= this._module._adl_getBanksCount()) {
+            return false;
+        }
+
+        // Snapshot playback and configuration state
+        const position = this._module._adl_positionTell(this._player);
+        const wasAtEnd = this._module._adl_atEnd(this._player) !== 0;
+        const loopEnabled = this._loopEnabled;
+        const loopCount = this._loopCount;
+        const loopHooksOnly = this._loopHooksOnly;
+        const channelEnabled = this._channelEnabled.slice();
+        const trackOptions = Array.from(this._trackOptions.entries());
+
+        // Apply the new bank. On failure, nothing else has been modified.
+        if (this._module._adl_setBank(this._player, bank) !== 0) {
+            return false;
+        }
+        this._currentBank = bank;
+
+        // Full reset: finishes voices still sounding with old-bank instruments
+        // and re-resolves every channel's instruments against the new bank.
+        this._module._adl_reset(this._player);
+
+        // Restore configuration that the reset may have cleared
+        this._module._adl_setLoopEnabled(this._player, loopEnabled ? 1 : 0);
+        this._module._adl_setLoopCount(this._player, loopCount);
+        this._module._adl_setLoopHooksOnly(this._player, loopHooksOnly ? 1 : 0);
+        for (let ch = 0; ch < 16; ch++) {
+            this._module._adl_setChannelEnabled(this._player, ch, channelEnabled[ch] ? 1 : 0);
+        }
+        for (const [track, options] of trackOptions) {
+            this._module._adl_setTrackOptions(this._player, track, options);
+        }
+
+        // Resume playback from the original position
+        if (!wasAtEnd && position > 0) {
+            this._module._adl_positionSeek(this._player, position);
+        }
+
+        return true;
+    }
+
+    /**
+     * Get the index of the currently active embedded bank.
+     *
+     * @returns {number} Bank index, or -1 if a custom bank was loaded via
+     *                   {@link loadBankData}
+     */
+    get currentBank() {
+        return this._currentBank;
+    }
+
+    /**
+     * Get the name of the currently active bank.
+     *
+     * @returns {string|null} Bank name, 'Custom bank' for banks loaded via
+     *                        {@link loadBankData}, or null if unknown
+     */
+    getCurrentBankName() {
+        if (this._currentBank === -1) {
+            return 'Custom bank';
+        }
+        const bank = this.getEmbeddedBanks().find(b => b.id === this._currentBank);
+        return bank ? bank.name : null;
     }
 
     /**
@@ -191,6 +311,9 @@ export class AdlMidiCore {
         const result = this._module._adl_openBankData(this._player, ptr, bytes.length);
 
         this._module._free(ptr);
+        if (result === 0) {
+            this._currentBank = -1; // custom bank, not an embedded index
+        }
         return result === 0;
     }
 
@@ -861,6 +984,7 @@ export class AdlMidiCore {
     setLoopEnabled(enabled) {
         this._ensurePlayer();
         this._module._adl_setLoopEnabled(this._player, enabled ? 1 : 0);
+        this._loopEnabled = !!enabled;
     }
 
     /**
@@ -871,6 +995,7 @@ export class AdlMidiCore {
     setLoopCount(count) {
         this._ensurePlayer();
         this._module._adl_setLoopCount(this._player, count);
+        this._loopCount = count;
     }
 
     /**
@@ -881,6 +1006,7 @@ export class AdlMidiCore {
     setLoopHooksOnly(enabled) {
         this._ensurePlayer();
         this._module._adl_setLoopHooksOnly(this._player, enabled ? 1 : 0);
+        this._loopHooksOnly = !!enabled;
     }
 
     /**
@@ -944,7 +1070,15 @@ export class AdlMidiCore {
      */
     setTrackOptions(track, options) {
         this._ensurePlayer();
-        return this._module._adl_setTrackOptions(this._player, track, options) === 0;
+        const ok = this._module._adl_setTrackOptions(this._player, track, options) === 0;
+        if (ok && options !== 0) {
+            if (options === TrackOption.ON) {
+                this._trackOptions.delete(track); // ON is the default state
+            } else {
+                this._trackOptions.set(track, options);
+            }
+        }
+        return ok;
     }
 
     /**
@@ -956,7 +1090,11 @@ export class AdlMidiCore {
      */
     setChannelEnabled(channel, enabled) {
         this._ensurePlayer();
-        return this._module._adl_setChannelEnabled(this._player, channel, enabled ? 1 : 0) === 0;
+        const ok = this._module._adl_setChannelEnabled(this._player, channel, enabled ? 1 : 0) === 0;
+        if (ok && channel >= 0 && channel < 16) {
+            this._channelEnabled[channel] = !!enabled;
+        }
+        return ok;
     }
 
     /**
