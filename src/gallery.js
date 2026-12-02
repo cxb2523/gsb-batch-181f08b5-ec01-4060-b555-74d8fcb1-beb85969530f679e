@@ -46,13 +46,15 @@ function frameEnvironment(renderer) {
   panel(.62, 7.4, [-1.1, 3.4, -4.9], '#ffffff', 9)
   panel(.34, 6.2, [3.6, -1.4, -3.8], '#ffe4b4', 6.5)
   panel(6.4, 1.1, [0, -3.9, 2.7], '#ffd6a1', 2.8)
-  const texture = pmrem.fromScene(studio, .015).texture
+  const envTarget = pmrem.fromScene(studio, .015)
+  const texture = envTarget.texture
   studio.traverse(object => {
     object.geometry?.dispose()
     object.material?.dispose()
   })
   pmrem.dispose()
-  return texture
+  // 同时保留 PMREM 渲染目标本身，销毁时才能释放帧缓冲，而不只是释放贴图
+  return { texture, target: envTarget }
 }
 
 // 细密横向拉丝，让平面反射带一点真实金属的粗糙感
@@ -110,7 +112,8 @@ function metalFrame(envMap, brushed) {
       return { pivot, box, art }
     },
     dispose() {
-      for (const resource of [rail, lip, plate, artPlane, seal, gold, polished, backing, engraving, brushed, envMap])resource.dispose()
+      // envMap（相框反射环境）由 makeGallery 持有并随其 PMREM 目标一起释放
+      for (const resource of [rail, lip, plate, artPlane, seal, gold, polished, backing, engraving, brushed]) resource.dispose()
     },
   }
 }
@@ -124,7 +127,8 @@ export function makeGallery(reduce, renderer) {
   const desired = new T.Vector3(), preview = new T.Vector3()
   const facing = new T.Quaternion(), desiredRotation = new T.Quaternion(), pitch = new T.Quaternion()
   const up = new T.Vector3(0, 1, 0)
-  const envMap = frameEnvironment(renderer)
+  const env = frameEnvironment(renderer)
+  const envMap = env.texture
   const maxAnisotropy = renderer.capabilities.getMaxAnisotropy()
   const frameModel = metalFrame(envMap, brushedMetal())
   const loader = new T.TextureLoader()
@@ -134,13 +138,24 @@ export function makeGallery(reduce, renderer) {
   let lastHitAt = 0
   let holdClock = 0
   let nextPosition = 0
+  // 输入源中断（手丢失 / 摄像头关闭 / 指针取消后的手部回退）保护：
+  // interruptedId 是被中断的那张照片，interruptAnchor 是中断瞬间回退指针的 NDC 位置
+  let interruptedId = null
+  const interruptAnchor = new T.Vector2()
+  let interruptAt = 0
+  const INTERRUPT_MOVE_SQ = .16 * .16
+  const INTERRUPT_WINDOW = .8
+  let galleryDisposed = false
 
   function update(items) {
     const current = new Set(items.map(item => item.id))
     for (const [id, card] of cards) {
       if (current.has(id)) continue
+      // 先标记死亡：任何晚到的加载回调都不得再把贴图贴回这个相框
+      card.dead = true
       root.remove(card.group)
       card.art.material.map?.dispose()
+      card.art.material.map = null
       card.art.material.dispose()
       cards.delete(id)
     }
@@ -157,10 +172,12 @@ export function makeGallery(reduce, renderer) {
       frame.box.userData.id = item.id
       group.add(frame.pivot)
       root.add(group)
-      const card = {...frame, group, home, index, angle, id: item.id, flipTime: 1}
+      const card = {...frame, group, home, index, angle, id: item.id, flipTime: 1, dead: false}
       cards.set(item.id, card)
       loader.load(item.url, texture => {
-        if (cards.get(item.id) !== card) {
+        // 三重校验：相册已销毁、卡片已被移除/替换、map 中已不是这张卡片，
+        // 都说明这个异步回调晚于移除到达 —— 丢弃并释放晚到的贴图
+        if (galleryDisposed || card.dead || cards.get(item.id) !== card) {
           texture.dispose()
           return
         }
@@ -185,6 +202,7 @@ export function makeGallery(reduce, renderer) {
     if (!cards.has(grabbed)) grabbed = null
     if (!cards.has(releasedPhoto)) releasedPhoto = null
     if (!cards.has(selected)) selected = null
+    if (interruptedId && !cards.has(interruptedId)) interruptedId = null
   }
 
   function hitTest(camera, x, y) {
@@ -204,17 +222,42 @@ export function makeGallery(reduce, renderer) {
   function frame(camera, input, time, dt, orbitAngle) {
     // time 在“减少动效”模式下不推进，抓取宽限单独计时
     holdClock += dt
-    if (grabbedByHand) {
+    const isHand = input.hand === true
+
+    // 输入源中断优先处理：手部抓取中若控制源从手势描述符回退为指针
+    // （手离开画面后追踪器回到 idle、摄像头关闭/报错、手势控制器卸载、
+    // 或场景的手势新鲜度看门狗判定结果停更），立即结束抓取。这里不走
+    // “正常松手”的 releasedPhoto 冷却，也不启动 pinchLostAt 宽限，
+    // 避免中断后宽限逻辑把照片继续钉在抓取预览位。
+    // 注意：握拳(fist)时 input.active 为 false 但 input.hand 仍在，
+    // 那属于在线手势切换，仍走下面的正常松手/宽限语义。
+    if (grabbed && grabbedByHand && !isHand) {
+      const interrupted = grabbed
+      grabbed = null
+      grabbedByHand = false
+      pinchLostAt = null
+      releasedPhoto = null
+      hovered = null
+      if (interrupted) {
+        interruptedId = interrupted
+        interruptAnchor.set(input.x ?? 0, input.y ?? 0)
+        interruptAt = holdClock
+      }
+    } else if (grabbed && grabbedByHand) {
       if (input.pinch) pinchLostAt = null
       else if (pinchLostAt === null) pinchLostAt = holdClock
     }
-    // 手势识别偶尔会漏掉一帧捏合，短暂宽限内仍视为抓着照片
-    const pinchGrace = grabbedByHand && pinchLostAt !== null && holdClock - pinchLostAt < .1
-    const holding = grabbedByHand
-      ? input.hand && (input.pinch || pinchGrace)
-      : !input.hand && input.pinch
+    // 手势识别偶尔会漏掉一帧捏合，短暂宽限内仍视为抓着照片；
+    // 该宽限只在手部输入源仍在线时有效（中断分支已先行清理）
+    const pinchGrace = grabbed && grabbedByHand && pinchLostAt !== null && holdClock - pinchLostAt < .1
+    const holding = grabbed
+      ? (grabbedByHand
+        ? isHand && (input.pinch || pinchGrace)
+        : !isHand && input.pinch)
+      : false
     if (grabbed && !holding) {
       if (grabbedByHand) {
+        // 正常松手（捏合张开超过宽限）：记录冷却锚点，防止光标抖动立刻重新抓回
         releasedPhoto = grabbed
         releasePoint.set(input.x, input.y)
         hovered = null
@@ -224,11 +267,19 @@ export function makeGallery(reduce, renderer) {
       pinchLostAt = null
     }
     const target = !grabbed && input.active ? hitTest(camera, input.x, input.y) : null
-    if (input.hand && releasedPhoto && (input.pinch || (input.active && target !== releasedPhoto && releasePoint.distanceToSquared(pointer) > .14**2))) {
+    if (isHand && releasedPhoto && (input.pinch || (input.active && target !== releasedPhoto && releasePoint.distanceToSquared(pointer) > .14**2))) {
       releasedPhoto = null
     }
-    const canHover = input.active && !grabbed && !(input.hand && releasedPhoto)
-    const hit = canHover ? target : null
+    // 中断回落保护：被中断的照片在回退指针明显移动、再次捏合或保护窗结束前，
+    // 不允许被旧坐标立刻重新命中——此时照片还停在抓取预览位，重新悬停会把它
+    // 永久钉在那里。指针真正移动后即恢复正常悬停语义。
+    if (interruptedId) {
+      const moved = input.active && interruptAnchor.distanceToSquared(pointer) > INTERRUPT_MOVE_SQ
+      if (input.pinch || moved || holdClock - interruptAt > INTERRUPT_WINDOW) interruptedId = null
+    }
+    const canHover = input.active && !grabbed && !(isHand && releasedPhoto)
+    let hit = canHover ? target : null
+    if (hit && hit === interruptedId) hit = null
     if (!canHover) {
       hovered = null
     } else if (hit) {
@@ -244,8 +295,9 @@ export function makeGallery(reduce, renderer) {
     }
     if (input.pinch && hovered && !grabbed) {
       grabbed = hovered
-      grabbedByHand = Boolean(input.hand)
+      grabbedByHand = Boolean(isHand)
       pinchLostAt = null
+      interruptedId = null
     }
     const selection = tapped || grabbed || hovered
     if (selection && selection !== selected && !reduce) cards.get(selection).flipTime = 0
@@ -282,8 +334,18 @@ export function makeGallery(reduce, renderer) {
   return {
     root, update, frame, tap,
     dispose() {
+      if (galleryDisposed) return
+      galleryDisposed = true
+      interruptedId = null
+      releasedPhoto = null
+      grabbed = null
+      hovered = null
+      tapped = null
+      selected = null
       update([])
       frameModel.dispose()
+      env.target.dispose()
+      envMap.dispose()
     },
   }
 }

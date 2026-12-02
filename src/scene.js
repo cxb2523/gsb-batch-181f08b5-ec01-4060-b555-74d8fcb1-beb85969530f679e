@@ -231,10 +231,14 @@ export function createWorld(element, options) {
     if(!reduce)time+=dt
     controls.update()
     const current=hand.current
-    const control=current.present && !mouse.pinch
+    // 手势结果长时间没有更新（识别引擎停发、摄像头帧中断等）时，即使最后一帧
+    // 仍是 pinch，也按输入源中断处理：回退到指针控制，gallery 会可靠结束抓取
+    const handStale=current.present && typeof current.at==='number' && now-current.at>1000
+    const handLive=current.present && !handStale && !mouse.pinch
+    const control=handLive
       ? {x:current.x*2-1,y:1-current.y*2,active:current.gesture!=='fist',pinch:current.gesture==='pinch',hand:true}
       : mouse
-    const handBurst=current.present && (current.gesture==='pinch'||current.gesture==='open')
+    const handBurst=handLive && (current.gesture==='pinch'||current.gesture==='open')
     const burst=mouse.pinch || handBurst
     spread=fit(spread,burst?1:0,burst?7.6:5.9,dt)
     if(burst && spread>.999)spread=1
@@ -258,6 +262,8 @@ export function createWorld(element, options) {
     photos: gallery.update,
     setMode(next){ mode=next },
     dispose(){
+      // 重复销毁（React 严格模式/验证脚本多次调用）必须幂等，不得抛错
+      if(disposed)return
       disposed=true
       cancelAnimationFrame(frameId)
       observer.disconnect()
@@ -280,6 +286,8 @@ export function createWorld(element, options) {
       output?.dispose()
       composer?.dispose()
       renderer.dispose()
+      // 释放 WebGL 上下文本身，避免反复建场后上下文/显存泄漏
+      renderer.forceContextLoss?.()
       surface.remove()
     },
   }

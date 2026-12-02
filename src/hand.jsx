@@ -29,11 +29,13 @@ export function HandController({ currentHand, onStatus }) {
   const [expanded,setExpanded]=useState(true)
   const [status,setStatus]=useState('loading')
   useEffect(()=>{
-    let stream, engine, interval, cancelled=false, sending=false, lastTime=-1
+    let stream, engine, interval, cancelled=false, sending=false, lastTime=-1, failed=false
     const trackHand=createHandTracker()
     const video=videoRef.current, canvas=canvasRef.current, context=canvas.getContext('2d')
     const updateStatus=value=>{if(!cancelled){setStatus(value);onStatus(value)}}
     function publish(value) {
+      // 时间戳供 scene 判定手势结果是否停更（引擎/摄像头中断）
+      try { value.at=performance.now() } catch {}
       currentHand.current=value
       if(ring.current){
         ring.current.style.display=value.present && value.gesture!=='fist'?'block':'none'
@@ -54,7 +56,8 @@ export function HandController({ currentHand, onStatus }) {
       }
     }
     function handleError() {
-      if(cancelled)return
+      if(cancelled||failed)return
+      failed=true
       clearInterval(interval)
       stopStream()
       publish(idleHand)
@@ -96,6 +99,9 @@ export function HandController({ currentHand, onStatus }) {
         if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera unavailable')
         stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false})
         if(cancelled){stopStream();return}
+        // 摄像头被系统/用户意外关闭或设备拔出时，轨道会触发 ended：
+        // 立即发布 idleHand，让 3D 侧可靠结束抓取
+        for(const track of stream.getVideoTracks()) track.addEventListener('ended', handleError)
         video.srcObject=stream
         await Promise.all([loadHands(),video.play()])
         if(cancelled)return
