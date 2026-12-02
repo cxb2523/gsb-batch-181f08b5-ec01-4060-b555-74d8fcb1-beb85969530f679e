@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>beats audio pipeline test</title>
+<link rel="stylesheet" href="../engine/lyric-code.css">
+<style>
+  #result { position: fixed; right: 8px; top: 8px; z-index: 99999; max-width: 46vw; max-height: 92vh; overflow: auto;
+            background: rgba(0,0,0,.82); border: 1px solid #444; font: 12px/1.5 monospace; padding: 8px; white-space: pre-wrap; }
+  #result .p { color: #7dffb0; } #result .f { color: #ff7d7d; font-weight: 700; } #summary { color: #fff; margin-top: 6px; }
+</style>
+</head>
+<body>
+<div id="result"></div>
+<script src="./harness.js"></script>
+<script>
+  // Song WITH a precomputed beats table + pulse: dropped audio must never build an FFT analyser.
+  // AUDIO_SRC points at a missing file so the click-to-start gate path is also exercised.
+  window.SONG = {
+    title: "beats-test", artist: "harness",
+    audio: "does-not-exist.mp3",
+    start: -4.3, shake: 0.9, typos: true,
+    colors: { accent: "#ff8fbf", cursor: "#ffffff", keys: "205,205,228", glow: "255,160,205" },
+    tabs: ["beats.js"], file: "beats.js", problems: "0 replies",
+    decoys: ["alpha", "beta", "gamma", "delta"],
+    beats: [[0.5, .8], [2.0, .9], [3.5, 1], [5.0, .7], [6.5, .9]],
+    pulse: { from: 0.5, every: 0.7, glow: 0.28, until: 12 },
+    lrc: `
+[00:00.00] alpha line one here
+[00:04.00] beta second lyric line
+[00:08.00] gamma third one now
+[00:12.00] delta fourth line sings
+[00:16.00]`,
+  };
+</script>
+<script src="../engine/lyric-code.js"></script>
+<script src="./beats-test.js"></script>
+</body>
+</html>

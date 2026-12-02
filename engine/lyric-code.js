@@ -69,7 +69,10 @@
 
   // ================= state =================
   let lines = [], first = 0, last = 0, lyricFirst = 0;
-  let audio = null, audioLive = false, analyser = null, freq = null, beatIdx = 0;
+  // audio pipeline: one HTMLAudioElement + (optionally) one Web Audio graph per source.
+  // audioLive means the element is genuinely playing and its currentTime is the master clock.
+  let audio = null, audioLive = false, audioCtx = null, analyser = null, freq = null, beatIdx = 0;
+  let objectUrl = null;                       // blob: URL owned by the current source (revoked on swap)
   let clockStart = null, paused = false, pausedAt = 0, started = false;
   let rendered = [], fired = new Set(), lastKey = "", lastT = -1;
 
@@ -234,43 +237,91 @@
     $("hint").style.display = "block";
   }
 
-  // web-audio analyser for live beat detection (skipped for file:// pages, where it would mute the audio)
-  function attachAnalyser(el) {
-    try {
-      const ac = new (window.AudioContext || window.webkitAudioContext)();
-      const src = ac.createMediaElementSource(el);
-      analyser = ac.createAnalyser(); analyser.fftSize = 1024; analyser.smoothingTimeConstant = 0.6;
-      src.connect(analyser); analyser.connect(ac.destination);
-      freq = new Uint8Array(analyser.frequencyBinCount);
-    } catch (_) { analyser = null; }
-  }
-  function useAudio(el) {
-    audio = el;
-    // when the audio runs out, the clock carries on from the end (for the ending)
-    audio.addEventListener("ended", () => { audioLive = false; paused = false; clockStart = now() - audio.duration; });
+  // ================= audio source pipeline =================
+  // One source at a time. Switching sources fully tears down the old element and Web Audio
+  // graph (including closing the AudioContext) before a new pipeline is built.
+  function detachAudio() {
+    const el = audio, ctx = audioCtx, url = objectUrl;
+    audio = null; audioLive = false; audioCtx = null; analyser = null; freq = null; objectUrl = null;
+    if (el) {
+      try { el.pause(); } catch (_) {}
+      el.removeAttribute("src");          // detach before load() so no new fetch starts
+      try { el.load(); } catch (_) {}     // cancels in-flight decode/network for this element
+    }
+    if (ctx) { try { ctx.close(); } catch (_) {} }
+    if (url) { try { URL.revokeObjectURL(url); } catch (_) {} }
   }
 
-  // drop an audio file anywhere onto the window to sync live playback + beat detection
+  // FFT analysis only when the song has no precomputed beat table, and never for a file://
+  // element (routing a file:// MediaElement through a MediaElementSource would silence it).
+  // Blob URLs from drag-and-drop are always safe to analyse.
+  function wantAnalyser(url) {
+    return !BEATS.length && /^blob:/i.test(url || "");
+  }
+
+  function attachAnalyser(el) {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new Ctx();
+      const src = ctx.createMediaElementSource(el);
+      const an = ctx.createAnalyser();
+      an.fftSize = 1024; an.smoothingTimeConstant = 0.6;
+      src.connect(an); an.connect(ctx.destination);
+      audioCtx = ctx; analyser = an;
+      freq = new Uint8Array(an.frequencyBinCount);
+      if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    } catch (_) { audioCtx = null; analyser = null; freq = null; }
+  }
+
+  // Build a fresh pipeline for `url`. Any previous source is released first.
+  function buildAudio(url, { withAnalyser = false } = {}) {
+    detachAudio();
+    const el = new Audio();
+    el.preload = "auto";
+    el.src = url;
+    audio = el; objectUrl = /^blob:/i.test(url) ? url : null;
+    el.addEventListener("error", () => {
+      // unreadable/corrupt source: fall back to the internal clock instead of freezing
+      if (audio === el) detachAudio();
+    });
+    // when the track ends the internal clock keeps running from the end (for the ending sequence)
+    el.addEventListener("ended", () => {
+      if (audio !== el) return;
+      const dur = Number.isFinite(el.duration) ? el.duration : 0;
+      audioLive = false; paused = false; clockStart = now() - dur;
+    });
+    if (withAnalyser && wantAnalyser(url)) attachAnalyser(el);
+    return el;
+  }
+
+  // Start the element at song time `t`. On failure the source is dropped and the clock carries on.
+  function startAudio(el, t) {
+    try { el.currentTime = Math.max(0, t); } catch (_) {}
+    const p = el.play();
+    if (p && p.then) p.then(
+      () => { if (audio === el) audioLive = true; },
+      () => { if (audio === el) detachAudio(); }
+    ); else audioLive = true;
+  }
+
+  // drop an audio file anywhere onto the window to swap sources and sync to the current time
   addEventListener("dragover", e => e.preventDefault());
   addEventListener("drop", e => {
     e.preventDefault();
     const f = [...e.dataTransfer.files].find(f => f.type.startsWith("audio/") || /\.(mp3|m4a|wav|ogg|flac|aac)$/i.test(f.name));
     if (!f) return;
-    if (audio) audio.pause();
-    useAudio(new Audio(URL.createObjectURL(f)));
-    if (!BEATS.length && location.protocol !== "file:") attachAnalyser(audio);
+    const resumeT = started ? songTime() : startTime();   // preserve the current song position
+    const el = buildAudio(URL.createObjectURL(f), { withAnalyser: true });
     const gate = $("gate");
     if (gate) gate.remove();
-    if (!started) {
-      begin();
-    } else {
-      const t = songTime();
-      if (t >= 0) {
-        audio.currentTime = t;
-        audioLive = true;
-        audio.play();
-      }
-    }
+    const kick = () => {
+      const t = Math.max(0, resumeT);
+      try { el.currentTime = t; } catch (_) {}
+      if (!paused && started) startAudio(el, t);          // gesture chain: play() inside the drop
+    };
+    if (el.readyState >= 1) kick();
+    else el.addEventListener("loadedmetadata", kick, { once: true });
+    if (!started) begin();                                // boot the clock/visuals; syncAudio joins in after the lead-in
   });
 
   // ================= clock =================
@@ -285,19 +336,28 @@
   // the clock runs the silent lead-in (negative time); the audio takes over once the song reaches 0
   function syncAudio() {
     if (!audio || audioLive || paused || !started) return;
-    const t = clockTime(), dur = audio.duration || Infinity;
-    if (t < 0 || t >= dur - 0.05) return;
-    audioLive = true;
-    audio.currentTime = t;
+    const t = clockTime();
+    if (!Number.isFinite(audio.duration) || t < 0 || t >= audio.duration - 0.05) return;   // not ready / lead-in / past end
+    try { audio.currentTime = t; } catch (_) {}
     const p = audio.play();
-    if (p && p.catch) p.catch(() => { audioLive = false; clockStart = now() - t; audio = null; });   // no audio: keep going on the clock
+    if (p && p.catch) p.catch(() => { if (audio) audioLive = false; });   // retry next frame; error event tears down if the source is dead
   }
+  // recover if the element unexpectedly stalls (decode hiccup, buffering) while it should be playing
+  function watchAudio() {
+    const el = audio;
+    if (!el || !audioLive || paused) return;
+    if (el.paused || el.ended) audioLive = false;   // syncAudio() restarts it, or the ended handler moved the clock on
+  }
+  // jump the timeline to t: audio currentTime and the internal clock are always moved together
   function seek(t) {
-    if (!audio) { t = Math.max(startTime(), t); if (paused) pausedAt = t; else clockStart = now() - t; return; }
-    t = Math.max(Math.min(0, startTime()), t);
-    const wasPaused = audioLive ? audio.paused : paused;
-    audio.pause(); audioLive = false;
-    clockStart = now() - t; paused = wasPaused; pausedAt = t;
+    t = Math.max(startTime(), t);
+    if (audio) {
+      audio.pause(); audioLive = false;
+      if (Number.isFinite(audio.duration) && t >= 0 && t < audio.duration) {
+        try { audio.currentTime = t; } catch (_) {}
+      }
+    }
+    if (paused) pausedAt = t; else clockStart = now() - t;
     syncAudio();
   }
   // optional ?t=SECONDS in the URL jumps straight to that point of the song (no power-on animation)
@@ -312,12 +372,7 @@
     syncAudio();
   }
   // preload optional local audio; falls back seamlessly to the internal clock if absent
-  if (AUDIO_SRC) {
-    const el = new Audio(AUDIO_SRC);
-    el.preload = "auto";
-    el.addEventListener("error", () => { if (audio === el) { audio = null; audioLive = false; } });
-    useAudio(el);
-  }
+  if (AUDIO_SRC) buildAudio(AUDIO_SRC);
   function armGate() {
     const gate = $("gate");
     gate.classList.add("ready");
@@ -326,12 +381,14 @@
       removeEventListener("pointerdown", go); removeEventListener("keydown", go, true);
       if (e) { e.preventDefault(); e.stopPropagation(); }
       gate.remove();
-      if (audio) {
-        if (!BEATS.length && location.protocol !== "file:") attachAnalyser(audio);
-        audio.muted = true;
-        const p = audio.play();
-        const unmute = () => { if (!audioLive) { audio.pause(); audio.currentTime = 0; } audio.muted = false; };
-        if (p && p.then) p.then(unmute, () => { audio.muted = false; }); else unmute();
+      const el = audio;
+      if (el) {
+        // FFT only makes sense without a beat table; file:// elements stay untouched to avoid muting
+        if (!analyser && !BEATS.length && location.protocol !== "file:") attachAnalyser(el);
+        el.muted = true;                                   // silent unlock within the user gesture
+        const p = el.play();
+        const unmute = () => { if (!audioLive) { el.pause(); try { el.currentTime = 0; } catch (_) {} } el.muted = false; };
+        if (p && p.then) p.then(unmute, () => { el.muted = false; }); else unmute();
       }
       begin();
     };
@@ -341,8 +398,15 @@
     if (!started) return;
     if (e.code === "Space") {
       e.preventDefault();
-      if (audio && audioLive) { audio.paused ? audio.play() : audio.pause(); }
-      else if (paused) { clockStart = now() - pausedAt; paused = false; syncAudio(); } else { pausedAt = clockTime(); paused = true; }
+      if (!paused) {                                       // pause: freeze both sources at one position
+        pausedAt = songTime();
+        paused = true;
+        if (audio) { audio.pause(); audioLive = false; }
+      } else {                                             // resume: restart both from pausedAt
+        paused = false;
+        clockStart = now() - pausedAt;
+        if (audio) syncAudio();
+      }
     }
     if (e.code === "ArrowRight") seek(songTime() + 5);
     if (e.code === "ArrowLeft") seek(songTime() - 5);
@@ -553,6 +617,7 @@
     const T = now(), dt = Math.min(0.25, T - lastFrame); lastFrame = T;
 
     if (started && lines.length) {
+      watchAudio();
       syncAudio();
       const t = songTime();
       if (t < lastT - 0.05) {                         // seeked backwards: reset
@@ -631,7 +696,8 @@
       if (idx < 0) panTarget = 0;
       renderEnding(t);
 
-      if (analyser && audio && !audio.paused) {
+      // spectrum is read only while an analysed source is genuinely playing
+      if (analyser && audio && audioLive && !audio.paused && !audio.ended && audioCtx && audioCtx.state === "running") {
         analyser.getByteFrequencyData(freq);
         let bass = 0; for (let b = 1; b < 12; b++) bass += freq[b]; bass /= 11 * 255;
         beatAvg += (bass - beatAvg) * Math.min(1, dt * 2.5);

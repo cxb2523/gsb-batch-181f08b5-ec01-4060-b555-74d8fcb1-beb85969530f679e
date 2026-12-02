@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>no-beats audio pipeline test</title>
+<link rel="stylesheet" href="../engine/lyric-code.css">
+<style>
+  #result { position: fixed; right: 8px; top: 8px; z-index: 99999; max-width: 46vw; max-height: 92vh; overflow: auto;
+            background: rgba(0,0,0,.82); border: 1px solid #444; font: 12px/1.5 monospace; padding: 8px; white-space: pre-wrap; }
+  #result .p { color: #7dffb0; } #result .f { color: #ff7d7d; font-weight: 700; } #summary { color: #fff; margin-top: 6px; }
+</style>
+</head>
+<body>
+<div id="result"></div>
+<script src="./harness.js"></script>
+<script>
+  // Song WITHOUT a beats table: drag-and-drop audio must take the FFT/AnalyserNode path.
+  window.SONG = {
+    title: "nobeats-test", artist: "harness",
+    start: 0, shake: 0.9, typos: true,
+    colors: { accent: "#ff8fbf", cursor: "#ffffff", keys: "205,205,228", glow: "255,160,205" },
+    tabs: ["nobeats.js"], file: "nobeats.js", problems: "0 replies",
+    decoys: ["alpha", "beta", "gamma", "delta"],
+    lrc: `
+[00:00.00] alpha line one here
+[00:04.00] beta second lyric line
+[00:08.00] gamma third one now
+[00:12.00] delta fourth line sings
+[00:16.00] alpha five alive again
+[00:20.00] beta six wants your eyes
+[00:24.00] gamma seven fine smoke
+[00:28.00] delta eight the end now
+[00:32.00]`,
+  };
+</script>
+<script src="../engine/lyric-code.js"></script>
+<script src="./nobeats-test.js"></script>
+</body>
+</html>
