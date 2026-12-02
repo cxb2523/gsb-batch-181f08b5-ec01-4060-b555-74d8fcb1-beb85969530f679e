@@ -2,7 +2,7 @@
 	import { onMount, untrack } from "svelte";
 	import type { Snippet } from "svelte";
 	import { HtmlAudio, type Track } from "$lib/html-audio.js";
-	import { AudioStore, calculateNextIndex, setAudioContext } from "$lib/audio-store.svelte.js";
+	import { AudioStore, setAudioContext } from "$lib/audio-store.svelte.js";
 
 	interface Props {
 		tracks?: Track[];
@@ -11,7 +11,7 @@
 	}
 
 	// storageKey defaults to DEFAULT_STORAGE_KEY; pass `null` to disable persistence
-	let { tracks = [], storageKey = 'audio:ui:store', children }: Props = $props();
+	let { tracks = [], storageKey = "audio:ui:store", children }: Props = $props();
 
 	// ─── Create instances & set context ───────────────────────────────────────
 	const htmlAudio = new HtmlAudio();
@@ -40,9 +40,7 @@
 		const q = untrack(() => audioStore.queue);
 		const cqi = untrack(() => audioStore.currentQueueIndex);
 		const changed =
-			q.length === 0 ||
-			q.length !== t.length ||
-			q.some((track, i) => track.id !== t[i]?.id);
+			q.length === 0 || q.length !== t.length || q.some((track, i) => track.id !== t[i]?.id);
 		if (changed) {
 			audioStore.queue = [...t];
 			if (!untrack(() => audioStore.currentTrack)) audioStore.currentTrack = t[0] ?? null;
@@ -82,15 +80,26 @@
 
 	function preloadNextTrack() {
 		if (!preloadAudio) return;
-		const nextIdx = calculateNextIndex({
-			queue: audioStore.queue,
-			currentQueueIndex: audioStore.currentQueueIndex,
-			shuffleEnabled: audioStore.shuffleEnabled,
-			repeatMode: audioStore.repeatMode,
-		});
-		if (nextIdx === -1 || nextIdx >= audioStore.queue.length) return;
+		// Nothing is selected (e.g. the current track was just removed): there is
+		// no "next" track, so drop any previously preloaded source.
+		if (!audioStore.currentTrack) {
+			if (preloadAudio.src) preloadAudio.src = "";
+			return;
+		}
+		// Reuse the exact same index computation as next(): the store is the
+		// single source of truth so preload can never target a deleted/wrong track.
+		const nextIdx = audioStore.getNextIndex();
+		if (nextIdx === -1 || nextIdx >= audioStore.queue.length) {
+			// Nothing valid to preload — drop any previously preloaded source so
+			// a deleted track is not kept warm.
+			if (preloadAudio.src) preloadAudio.src = "";
+			return;
+		}
 		const next = audioStore.queue[nextIdx];
-		if (!next || next.id === audioStore.currentTrack?.id) return;
+		if (!next || next.id === audioStore.currentTrack?.id) {
+			if (preloadAudio.src) preloadAudio.src = "";
+			return;
+		}
 		preloadTrack(next);
 	}
 
@@ -273,7 +282,15 @@
 
 		// ── Restore persisted state ───────────────────────────────────────────────
 		(async () => {
-			if (!audioStore.currentTrack || audioStore.currentTime <= 0) return;
+			// Only restore when the saved track still resolves to a real queue
+			// position; otherwise loadFromStorage() already set index -1 and the
+			// player must stay idle (no auto-play).
+			if (
+				!audioStore.currentTrack ||
+				audioStore.currentQueueIndex === -1 ||
+				audioStore.currentTime <= 0
+			)
+				return;
 			isRestoring = true;
 			const track = audioStore.currentTrack;
 			const audioDur = audio.duration || audioStore.duration || 0;
@@ -298,6 +315,10 @@
 				isRestoring = false;
 			}
 		})();
+
+		// The preload element now exists — perform the initial preload immediately.
+		// Subsequent refreshes are driven reactively by the preload $effect below.
+		preloadNextTrack();
 
 		return () => {
 			ctrl.abort();
@@ -368,10 +389,23 @@
 		htmlAudio.setMuted(audioStore.isMuted);
 	});
 
-	/** Reset preload audio when queue changes drastically */
+	/**
+	 * Refresh the preloaded track whenever the inputs of "what plays next" change:
+	 * queue membership/order, current index, shuffle, repeat mode or current track.
+	 * Safe before mount — preloadNextTrack() no-ops until preloadAudio exists — and
+	 * an explicit call at the end of onMount covers the initial preload.
+	 */
 	$effect(() => {
-		const qLen = audioStore.queue.length; // track reactively
-		if (qLen === 0 && preloadAudio) preloadAudio.src = "";
+		// Read every dependency reactively (queue ids cover add/remove AND reorder).
+		const queueSignature = audioStore.queue.map((t) => String(t.id)).join("|");
+		void [
+			queueSignature,
+			audioStore.currentQueueIndex,
+			audioStore.shuffleEnabled,
+			audioStore.repeatMode,
+			audioStore.currentTrack?.id,
+		];
+		preloadNextTrack();
 	});
 
 	/** Persist state to localStorage (debounced; currentTime excluded from reactivity) */

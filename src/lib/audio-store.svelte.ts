@@ -107,13 +107,38 @@ export class AudioStore {
 			if (d.shuffleEnabled !== undefined) this.shuffleEnabled = d.shuffleEnabled;
 			if (d.currentTime !== undefined) this.currentTime = d.currentTime;
 			if (d.insertMode !== undefined) this.insertMode = d.insertMode;
-			if (d.currentQueueIndex !== undefined) this.currentQueueIndex = d.currentQueueIndex;
+			this.currentQueueIndex = this.resolveRestoredIndex(d.currentQueueIndex);
+			// Restored state is never auto-played; the provider reloads the track
+			// paused and lets the user press play.
+			this.isPlaying = false;
+			this.isLoading = false;
+			this.isBuffering = false;
 			if (this.duration > 0) {
 				this.progress = (this.currentTime / this.duration) * 100;
 			}
 		} catch {
 			/* ignore */
 		}
+	}
+
+	/**
+	 * Validates a persisted currentQueueIndex against the restored queue/currentTrack.
+	 * Falls back to locating the current track by id when the saved index is out of
+	 * bounds or points at a different track. Returns -1 (no active selection) when
+	 * the track cannot be found at all.
+	 */
+	private resolveRestoredIndex(savedIndex: unknown): number {
+		if (!this.currentTrack || this.queue.length === 0) return -1;
+		if (
+			typeof savedIndex === "number" &&
+			Number.isInteger(savedIndex) &&
+			savedIndex >= 0 &&
+			savedIndex < this.queue.length &&
+			this.queue[savedIndex]?.id === this.currentTrack.id
+		) {
+			return savedIndex;
+		}
+		return this.queue.findIndex((t) => t.id === this.currentTrack!.id);
 	}
 
 	saveToStorage(): void {
@@ -167,13 +192,21 @@ export class AudioStore {
 		this.progress = this.duration > 0 ? (valid / this.duration) * 100 : 0;
 	}
 
-	next(): void {
-		const idx = calculateNextIndex({
+	/**
+	 * Single source of truth for "what plays next". Both next() and the
+	 * provider's preload logic must go through this so they can never diverge.
+	 */
+	getNextIndex(): number {
+		return calculateNextIndex({
 			queue: this.queue,
 			currentQueueIndex: this.currentQueueIndex,
 			shuffleEnabled: this.shuffleEnabled,
 			repeatMode: this.repeatMode,
 		});
+	}
+
+	next(): void {
+		const idx = this.getNextIndex();
 		const track = this.queue[idx];
 		if (idx === -1 || !track) {
 			this.isLoading = false;
@@ -261,23 +294,69 @@ export class AudioStore {
 		}
 	}
 
-	removeFromQueue(trackId: string): void {
-		const idx = this.queue.findIndex((s) => s.id === trackId);
+	removeFromQueue(trackId: string | number): void {
+		const idx = this.queue.findIndex((s) => String(s.id) === String(trackId));
 		if (idx === -1) return;
-		this.queue = this.queue.filter((s) => s.id !== trackId);
+		const isCurrentTrack = idx === this.currentQueueIndex;
+
+		this.queue = this.queue.filter((s) => String(s.id) !== String(trackId));
+
+		if (isCurrentTrack) {
+			// The playing track is gone: stop playback and reset every piece of
+			// state tied to it so the UI cannot keep a stale highlight.
+			this.stopPlaybackAndClearCurrent();
+			return;
+		}
+
 		if (idx < this.currentQueueIndex) this.currentQueueIndex--;
+	}
+
+	/** Stops the audio element and clears all state associated with the current track. */
+	private stopPlaybackAndClearCurrent(): void {
+		this.htmlAudio.pause();
+		this.currentTrack = null;
+		this.currentQueueIndex = -1;
+		this.isPlaying = false;
+		this.isLoading = false;
+		this.isBuffering = false;
+		this.isError = false;
+		this.errorMessage = null;
+		this.currentTime = 0;
+		this.duration = 0;
+		this.progress = 0;
 	}
 
 	clearQueue(): void {
 		this.queue = [];
+		this.stopPlaybackAndClearCurrent();
 	}
 
 	moveInQueue(fromIndex: number, toIndex: number): void {
+		if (
+			fromIndex === toIndex ||
+			fromIndex < 0 ||
+			toIndex < 0 ||
+			fromIndex >= this.queue.length ||
+			toIndex >= this.queue.length
+		) {
+			return;
+		}
 		const q = [...this.queue];
 		const [item] = q.splice(fromIndex, 1);
 		if (!item) return;
 		q.splice(toIndex, 0, item);
 		this.queue = q;
+
+		// Keep the current track's index in sync with its new position.
+		if (this.currentQueueIndex === fromIndex) {
+			this.currentQueueIndex = toIndex;
+		} else if (fromIndex < this.currentQueueIndex && toIndex >= this.currentQueueIndex) {
+			// Moved an earlier item to at/after the current position: shift back.
+			this.currentQueueIndex--;
+		} else if (fromIndex > this.currentQueueIndex && toIndex <= this.currentQueueIndex) {
+			// Moved a later item to at/before the current position: shift forward.
+			this.currentQueueIndex++;
+		}
 	}
 
 	addTracksToEndOfQueue(tracks: Track[]): void {
@@ -318,19 +397,32 @@ export class AudioStore {
 
 	shuffle(): void {
 		if (!this.queue.length || this.queue.length < 2 || !this.currentTrack) return;
-		const rest = this.queue.filter((_, i) => i !== this.currentQueueIndex);
-		const shuffled = [...rest];
-		for (let i = shuffled.length - 1; i > 0; i--) {
-			const j = Math.floor(Math.random() * (i + 1));
-			[shuffled[i], shuffled[j]] = [shuffled[j]!, shuffled[i]!];
+		// Resolve the current track's real position instead of trusting a stale index.
+		const currentRealIndex = this.queue.findIndex((t) => t.id === this.currentTrack?.id);
+		if (currentRealIndex === -1) {
+			this.currentQueueIndex = -1;
+			return;
 		}
-		this.queue = [this.currentTrack, ...shuffled];
-		this.currentQueueIndex = 0;
+		const rest = this.queue.filter((_, i) => i !== currentRealIndex);
+		for (let i = rest.length - 1; i > 0; i--) {
+			const j = Math.floor(Math.random() * (i + 1));
+			[rest[i], rest[j]] = [rest[j]!, rest[i]!];
+		}
+		this.queue = [this.currentTrack, ...rest];
+		// The current track is now first; never hardcode blindly — derive from its id.
+		this.currentQueueIndex = this.queue.findIndex((t) => t.id === this.currentTrack?.id);
 		this.shuffleEnabled = true;
 	}
 
 	unshuffle(): void {
 		this.shuffleEnabled = false;
+		// The queue order is left untouched, but the index must follow the real
+		// current track rather than staying pinned at whatever position shuffle set.
+		if (this.currentTrack) {
+			this.currentQueueIndex = this.queue.findIndex((t) => t.id === this.currentTrack?.id);
+		} else {
+			this.currentQueueIndex = -1;
+		}
 	}
 
 	// ── State actions ───────────────────────────────────────────────────────
