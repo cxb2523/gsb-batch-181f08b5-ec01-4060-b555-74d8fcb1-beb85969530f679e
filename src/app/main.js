@@ -29,6 +29,7 @@ import {
   strikeAmplitudes,
   strikeHeadroom,
 } from '../audio/synth.js';
+import { VoiceBus } from '../audio/voice-bus.js';
 import {
   diskSpectrum,
   rectangleSpectrum,
@@ -261,6 +262,9 @@ const state = {
   muted: false,
   lastWav: null,
   requestId: 0,
+  // The active strike voices. Owned by the VoiceBus once the audio context
+  // exists; kept here too so the Erae LED view can read how many are ringing
+  // without touching audio objects. It is the same array object the bus mutates.
   voices: [],
   // Pitch bend from the Erae tension strip: the target factor, the one the
   // animation has reached, and how fast it gets there (seconds).
@@ -381,6 +385,7 @@ function solve(source, { keepNotice = false } = {}) {
 }
 
 function onSolved(msg) {
+  const replacedDrum = Boolean(state.drum);
   state.drum = { mesh: msg.mesh, modes: msg.modes, eigenvalues: msg.eigenvalues };
   // What the detail slider re-solves: the drum on screen, not a shape that was refused.
   state.solvedSource = state.source;
@@ -394,6 +399,13 @@ function onSolved(msg) {
   state.selectedMode = 0;
   state.cursor = { x: 0, y: 0 };
   state.lastWav = null;
+
+  // A re-solve changes the modal system itself: its frequencies and mode shapes,
+  // which no buffered voice can be retuned into. Voices from the previous drum
+  // are therefore released with a short fade rather than left ringing under the
+  // old shape while the screen shows the new one, and their slots are freed for
+  // strikes on the new drum. The very first solve has no voices to retire.
+  if (replacedDrum && voiceBus) voiceBus.retireVoices();
 
   recomputeFrequencies();
   board.setDrum(state.drum);
@@ -473,37 +485,36 @@ function recomputeFrequencies() {
 // ---------------------------------------------------------------------- audio
 
 let audioCtx = null;
-let masterBus = null;
+let voiceBus = null;
 
 /**
- * One shared limiter that every voice routes through before the destination.
+ * The shared output chain, owned by VoiceBus: every voice routes through one
+ * limiter, one master trim and one hard safety shaper before the destination.
  *
  * `renderStrike`'s tanh is a safety net for a single voice, evaluated before
  * that voice is ever mixed with another. Overlapping strikes - a fast series of
- * taps, several drums ringing in the demo, or just two hits close together -
- * sum *after* that, straight at ctx.destination, which has no limiter of its
- * own: the browser just hard-clamps to [-1, 1]. Measured with real strike
- * cadences, six overlapping voices reach a destination peak of 1.0-1.7, so this
- * was actually clipping, and hard-clamping is worse than tanh's soft knee - it
- * is a flat ceiling rather than a curve, which is where the harshness came from.
+ * taps, several drums ringing, or just two hits close together - sum *after*
+ * that, so without a shared stage the destination just hard-clamps to [-1, 1].
+ * Measured with real strike cadences, six overlapping voices reach a
+ * destination peak of 1.0-1.7, so this was actually clipping, and hard-clamping
+ * is worse than the limiter's soft knee - a flat ceiling rather than a curve,
+ * which is where the harshness came from.
  *
- * The threshold sits at -1 dB, just under full scale, so an ordinary single
- * strike (measured peak around -5 dBFS post-gain) never touches it and the
- * "quieter near the rim" information stays intact. It only engages when the
- * sum of voices actually threatens to clip.
+ * The limiter threshold sits at -1 dB, just under full scale, so an ordinary
+ * single strike (measured peak around -5 dBFS post-trim) never touches it and
+ * the "quieter near the rim" information stays intact; it only engages when the
+ * sum of voices actually threatens to clip. The safety shaper behind it is the
+ * structural guarantee that the bus output cannot exceed full scale whatever
+ * the limiter's timing does.
  */
 function ensureAudio() {
   if (!audioCtx) {
     const Ctor = window.AudioContext || window.webkitAudioContext;
     if (!Ctor) return null;
     audioCtx = new Ctor();
-    masterBus = audioCtx.createDynamicsCompressor();
-    masterBus.threshold.value = -1;
-    masterBus.knee.value = 0;
-    masterBus.ratio.value = 20;
-    masterBus.attack.value = 0.001;
-    masterBus.release.value = 0.1;
-    masterBus.connect(audioCtx.destination);
+    voiceBus = new VoiceBus(audioCtx, { maxVoices: MAX_VOICES });
+    // Hand the bus's own list to the state so the LED view reads live counts.
+    state.voices = voiceBus.active;
   }
   if (audioCtx.state === 'suspended') audioCtx.resume();
   return audioCtx;
@@ -663,38 +674,12 @@ function ring({ amps, taus, kind, x = 0, y = 0, gain = 1, vel = 1, ratio = CONTA
   });
   state.lastWav = { samples, sampleRate: ctx.sampleRate };
 
-  const buffer = ctx.createBuffer(1, samples.length, ctx.sampleRate);
-  buffer.copyToChannel(samples, 0);
-  const src = ctx.createBufferSource();
-  src.buffer = buffer;
-  src.playbackRate.value = state.bend;
-  const out = ctx.createGain();
-  out.gain.value = 0.85;
-  src.connect(out).connect(masterBus);
-
-  // Overlapping strikes are natural - a real drum does not mute itself when you
-  // hit it again - but the pile-up has to be bounded. A voice is kept with its
-  // gain node so the oldest can be faded out instead of cut: stopping a loud
-  // voice mid-cycle is a step in the waveform, which is an audible click.
-  const voice = { src, out };
-  src.addEventListener('ended', () => {
-    const i = state.voices.indexOf(voice);
-    if (i >= 0) state.voices.splice(i, 1);
-  });
-  state.voices.push(voice);
-  while (state.voices.length > MAX_VOICES) {
-    const oldest = state.voices.shift();
-    const now = ctx.currentTime;
-    try {
-      oldest.out.gain.cancelScheduledValues(now);
-      oldest.out.gain.setValueAtTime(oldest.out.gain.value, now);
-      oldest.out.gain.setTargetAtTime(0, now, 0.003);
-      oldest.src.stop(now + 0.03);
-    } catch {
-      /* already finished */
-    }
-  }
-  src.start();
+  // The bus owns the nodes, the cap, eviction and teardown. Every voice connects
+  // to the one shared limiter/trim/safety chain, and the per-voice gain is unity:
+  // the output trim lives once, on the shared chain (VoiceBus.MASTER_TRIM, kept
+  // at the old 0.85 so single-strike loudness is unchanged). The reference pitch
+  // is recorded so a later slider move can retune this voice by the right ratio.
+  voiceBus.addVoice(samples, { refHz: referenceHz() });
 }
 
 /**
@@ -707,10 +692,8 @@ function ring({ amps, taus, kind, x = 0, y = 0, gain = 1, vel = 1, ratio = CONTA
 function setBend(factor, smoothing) {
   state.bend = factor;
   state.bendSmooth = smoothing;
-  if (!audioCtx) return;
-  for (const voice of state.voices) {
-    voice.src.playbackRate.setTargetAtTime(factor, audioCtx.currentTime, smoothing);
-  }
+  if (!voiceBus) return;
+  voiceBus.setBend(factor, smoothing);
 }
 
 /** A mallet lands at (x, y). Every mode responds, in proportion to how much it
@@ -1463,6 +1446,10 @@ els.pitch.addEventListener('input', () => {
     refreshComb();
     if (state.view !== 'struck') restoreModeView();
   }
+  // A pitch move is a uniform tension change: new strikes render at the new
+  // reference, and voices already ringing are retuned smoothly to it rather than
+  // being cut, so what is sounding follows the slider instead of contradicting it.
+  if (voiceBus) voiceBus.setReferencePitch(Number(els.pitch.value), state.bendSmooth);
 });
 
 els.bright.addEventListener('input', () => {
@@ -1473,6 +1460,16 @@ els.bright.addEventListener('input', () => {
 els.mallet.addEventListener('input', () => {
   const v = Number(els.mallet.value);
   els.malletOut.textContent = v < 7 ? 'hard stick' : v > 20 ? 'soft beater' : 'medium';
+});
+
+// The mallet changes the contact model, which a buffered voice cannot retune
+// into: its partials were rendered with the old contact time. On commit, voices
+// started under the old mallet are released with a short fade, and the next
+// strike renders with the new one. `input` only updates the label, so dragging
+// the slider does not kill a voice on every pixel - `change` fires once, on
+// release or keyboard commit.
+els.mallet.addEventListener('change', () => {
+  voiceBus?.retireVoices();
 });
 
 els.drawBtn.addEventListener('click', () => setDrawMode(!state.drawMode));

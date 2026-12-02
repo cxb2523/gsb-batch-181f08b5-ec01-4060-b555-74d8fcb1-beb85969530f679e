@@ -19,6 +19,8 @@ yarn-error.log*
 
 # Browser smoke-test output
 .smoke/
+# Local in-browser acceptance harness for the VoiceBus (served, never shipped).
+.acceptance/
 # The smoke test exercises the WAV export, which downloads into the repo root.
 *.wav
 # Commit message scratch file used when a message is too long for the shell.
