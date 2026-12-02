@@ -37,11 +37,136 @@ import {isAlive} from "./player.js"
 import {currentAndNext} from "./playlist.js"
 import {getSong, updateLyricsOfSong} from "./songs.js"
 
+/**
+ * @typedef {object} LyricsRequestToken
+ * @property {number} id Unique identity of a fetch chain or manual selection.
+ * @property {number} generation Context generation captured at creation.
+ * @property {string} songId Song id that initiated the request.
+ * @property {() => boolean} isCurrent Whether the request still owns the UI.
+ */
+
 /** @type {NodeJS.Timeout|null} */
 let shiftLyricsTimeout = null
 let showingLyrics = false
 /** @type {import("genius-lyrics").Song[]} */
 let lyricsSearchCache = []
+/** Monotonic id assigned to every lyrics request chain and manual pick. */
+let lyricsRequestSeq = 0
+/**
+ * Generation of the active lyrics context. Bumped whenever the current song
+ * changes to a different song or the playlist is cleared, which invalidates
+ * every request identity captured before the bump.
+ */
+let lyricsGeneration = 0
+/**
+ * Song id the lyrics context is currently bound to. Tracked separately from
+ * the playlist state so request ownership works even when playlist state is
+ * mocked or unavailable. The `null` value means no song context, for example
+ * right after the playlist has been cleared.
+ * @type {string|null}
+ */
+let activeLyricsSongId = null
+/**
+ * Sequence of the latest manual Genius search and context invalidation.
+ * Used to drop responses from superseded searches or stale contexts.
+ */
+let manualLyricsSearchSeq = 0
+
+/**
+ * Clear the manual Genius search cache, its rendered result list and the
+ * current selection, so an old list index can never fill the new song editor.
+ */
+export const clearLyricsSearchResults = () => {
+    lyricsSearchCache = []
+    const resultsContainer = document.getElementById("lyrics-results")
+    if (resultsContainer) {
+        resultsContainer.textContent = ""
+    }
+    for (const selected of document.querySelectorAll(
+        "#lyrics-results .selected"
+    )) {
+        selected.classList.remove("selected")
+    }
+}
+
+/**
+ * Create a recognizable request identity for a lyrics operation started by a
+ * song. The same token is passed to the bracket and multi-artist retry so the
+ * whole fetch chain shares one identity and cannot bypass ownership checks.
+ * @param {string} songId
+ * @returns {LyricsRequestToken}
+ */
+const createLyricsRequest = songId => {
+    lyricsRequestSeq += 1
+    const generation = lyricsGeneration
+    /** @type {LyricsRequestToken} */
+    return {
+        generation,
+        "id": lyricsRequestSeq,
+        /** Check whether this identity still owns the active song context. */
+        "isCurrent": () => {
+            if (generation !== lyricsGeneration) {
+                return false
+            }
+            // The live playlist current song is the authoritative ownership
+            // signal when it reports one.
+            const liveCurrentId = currentAndNext().current?.id ?? null
+            if (liveCurrentId !== null) {
+                return liveCurrentId === songId
+            }
+            // No current song in playlist state, such as after a clear or in
+            // a unit harness: fall back to the context tracked by switches.
+            return activeLyricsSongId === null
+                || activeLyricsSongId === songId
+        },
+        songId
+    }
+}
+
+/**
+ * Bind the lyrics context to the current song. When the song id changes, all
+ * in-flight lyrics requests from the previous song are invalidated and the
+ * manual search cache, results and selection are cleared. Re-binding the same
+ * id, for instance when re-showing lyrics after saving, is a no-op.
+ * @param {string|null} songId
+ */
+export const setActiveLyricsSong = songId => {
+    if (songId === activeLyricsSongId) {
+        return
+    }
+    activeLyricsSongId = songId
+    lyricsGeneration += 1
+    manualLyricsSearchSeq += 1
+    clearLyricsSearchResults()
+}
+
+/**
+ * Invalidate every unfinished lyrics request because the playlist was cleared.
+ * Also clears the manual search cache, rendered list and selected entry.
+ */
+export const invalidateLyricsRequests = () => {
+    activeLyricsSongId = null
+    lyricsGeneration += 1
+    manualLyricsSearchSeq += 1
+    clearLyricsSearchResults()
+}
+
+/**
+ * Write lyrics into the sidebar, fullscreen pane and the editor.
+ * Every caller must have verified the request token is still current first.
+ * @param {string} lyrics
+ * @param {HTMLElement} songInfoEl
+ * @param {HTMLElement} fsLyricsEl
+ * @param {HTMLTextAreaElement} lyricsEditEl
+ */
+const displayLyricsInViews = (
+    lyrics, songInfoEl, fsLyricsEl, lyricsEditEl
+) => {
+    songInfoEl.textContent = lyrics
+    fsLyricsEl.textContent = lyrics
+    lyricsEditEl.value = lyrics
+    showingLyrics = true
+}
 
 /**
  * Short alias for lowercasing a string.
@@ -62,31 +187,41 @@ export const sanitizeLyrics = lyrics => {
 }
 
 /**
- * Fetch lyrics for a given song TODO.
+ * Fetch lyrics for a given song.
+ * Each top-level call receives a request identity; the retry without
+ * brackets/multi-artists reuses the same token, so every write and
+ * notification is only accepted while the initiating song is still current.
  * @param {import("./songs.js").Song} req
  * @param {boolean} force
  * @param {import("./songs.js").Song|null} originalReq
+ * @param {LyricsRequestToken|null} [request]
  */
-export const fetchLyrics = async(req, force = false, originalReq = null) => {
+export const fetchLyrics = async(
+    req, force = false, originalReq = null, request = null
+) => {
     const songInfoEl = document.getElementById("song-info")
     const fsLyricsEl = document.getElementById("fs-lyrics")
     const lyricsEditEl = document.getElementById("lyrics-edit-field")
     if (!songInfoEl || !fsLyricsEl || !isHTMLTextAreaElement(lyricsEditEl)) {
         return
     }
-    // Use cache
+    // A retry passes its parent token; a fresh fetch creates a new identity.
+    const token = request ?? createLyricsRequest(req.id)
+    // Use cache: cached lyrics are shown immediately for the active song.
     const cachedLyrics = getSong(req.id, req.path)?.lyrics
     if (cachedLyrics && !force) {
-        songInfoEl.textContent = cachedLyrics
-        fsLyricsEl.textContent = cachedLyrics
-        lyricsEditEl.textContent = cachedLyrics
-        showingLyrics = true
+        if (token.isCurrent()) {
+            displayLyricsInViews(
+                cachedLyrics, songInfoEl, fsLyricsEl, lyricsEditEl)
+        }
         return
     }
     if (!req.artist || !req.title) {
         return
     }
-    // Find it in a local file
+    // Find it in a local file. Local lyrics are deterministic data belonging
+    // to the requested song, so they are always stored in that song's cache;
+    // the visible panes are only updated if this request is still current.
     const txtPath = req.path.replace(/\.[^ .]+$/g, ".txt")
     const txtId = req.id.replace(/\.[^ .]+$/g, ".txt")
     const files = [
@@ -99,13 +234,11 @@ export const fetchLyrics = async(req, force = false, originalReq = null) => {
     for (const file of files) {
         const lyrics = sanitizeLyrics(readFile(file))
         if (lyrics) {
-            if (currentAndNext().current?.id === req.id) {
-                songInfoEl.textContent = lyrics
-                fsLyricsEl.textContent = lyrics
-                lyricsEditEl.value = lyrics
-                showingLyrics = true
-            }
             updateLyricsOfSong(req.id, req.path, lyrics)
+            if (token.isCurrent()) {
+                displayLyricsInViews(
+                    lyrics, songInfoEl, fsLyricsEl, lyricsEditEl)
+            }
             return
         }
     }
@@ -120,6 +253,11 @@ export const fetchLyrics = async(req, force = false, originalReq = null) => {
             req.title} ${req.artist}`, "info")
         /** @type {(import("genius-lyrics").Song & {score?: number})[]} */
         const results = await genius.songs.search(`${req.title} ${req.artist}`)
+        // The search took long enough for a switch/clear to happen: the
+        // result belongs to a stale identity, drop it before any UI/cache use.
+        if (!token.isCurrent()) {
+            return
+        }
         for (const s of results) {
             s.score = compareStrings(low(s.title), low(req.title))
                 + compareStrings(low(s.artist.name), low(req.artist))
@@ -151,13 +289,15 @@ export const fetchLyrics = async(req, force = false, originalReq = null) => {
             if (!song.instrumental) {
                 lyrics = sanitizeLyrics(await song.lyrics())
             }
-            if (currentAndNext().current?.id === req.id) {
-                songInfoEl.textContent = lyrics
-                fsLyricsEl.textContent = lyrics
-                lyricsEditEl.value = lyrics
-                showingLyrics = true
+            // The full lyrics download may also outlive the song switch.
+            if (!token.isCurrent()) {
+                return
             }
-            updateLyricsOfSong(req.id, req.path, lyrics)
+            displayLyricsInViews(
+                lyrics, songInfoEl, fsLyricsEl, lyricsEditEl)
+            // Only cache and announce a match when the initiator is current,
+            // otherwise the late result must not touch cache or notifications.
+            await updateLyricsOfSong(req.id, req.path, lyrics)
             notify(`Found matching lyrics for: ${req.title} ${
                 req.artist}`, "success", false)
             return
@@ -165,24 +305,29 @@ export const fetchLyrics = async(req, force = false, originalReq = null) => {
         notify(`Failed to find matching song lyrics in Genius results for: ${
             req.title} ${req.artist}`)
     } catch(error) {
-        notify(`Failed to fetch lyrics from Genius for: ${
-            req.title} ${req.artist}`)
-        console.warn(error)
+        if (token.isCurrent()) {
+            notify(`Failed to fetch lyrics from Genius for: ${
+                req.title} ${req.artist}`)
+            console.warn(error)
+        }
     }
-    // Retry without text between brackets in song title and single artist
+    // Retry without text between brackets in song title and single artist.
+    // The retry is part of the same request identity and runs the same
+    // ownership checks, so a late retry result is discarded after a switch.
     if (originalReq) {
         return
     }
-    if (currentAndNext().current?.id === req.id) {
-        const reqWithoutExtraText = JSON.parse(JSON.stringify(req))
-        reqWithoutExtraText.artist = req.artist.replace(/\(.*\)/g, "")
-            .split(" featuring ", 1)[0].split(" feat. ", 1)[0]
-            .split(" ft. ", 1)[0].split(" & ", 1)[0].trim()
-        reqWithoutExtraText.title = req.title.replace(/\(.*\)/g, "").trim()
-        if (reqWithoutExtraText.artist !== req.artist
-            || reqWithoutExtraText.title !== req.title) {
-            fetchLyrics(reqWithoutExtraText, force, req)
-        }
+    if (!token.isCurrent()) {
+        return
+    }
+    const reqWithoutExtraText = JSON.parse(JSON.stringify(req))
+    reqWithoutExtraText.artist = req.artist.replace(/\(.*\)/g, "")
+        .split(" featuring ", 1)[0].split(" feat. ", 1)[0]
+        .split(" ft. ", 1)[0].split(" & ", 1)[0].trim()
+    reqWithoutExtraText.title = req.title.replace(/\(.*\)/g, "").trim()
+    if (reqWithoutExtraText.artist !== req.artist
+        || reqWithoutExtraText.title !== req.title) {
+        fetchLyrics(reqWithoutExtraText, force, req, token)
     }
 }
 
@@ -256,27 +401,40 @@ export const selectLyricsFromResults = async() => {
         return
     }
     const index = [...resultsContainer.children].indexOf(selected)
-    if (lyricsSearchCache[index]) {
-        const editor = document.getElementById("lyrics-edit-field")
-        if (!isHTMLTextAreaElement(editor)) {
+    const cacheEntry = lyricsSearchCache[index]
+    if (!cacheEntry) {
+        return
+    }
+    const editor = document.getElementById("lyrics-edit-field")
+    if (!isHTMLTextAreaElement(editor)) {
+        return
+    }
+    // Bind this manual pick to the song context active when it was started.
+    const contextSongId = currentAndNext().current?.id
+        ?? activeLyricsSongId ?? ""
+    const token = createLyricsRequest(contextSongId)
+    const previousLyrics = editor.value
+    editor.value = "Fetching lyrics..."
+    try {
+        let lyrics = "[Instrumental]"
+        if (!cacheEntry.instrumental) {
+            lyrics = sanitizeLyrics(await cacheEntry.lyrics())
+        }
+        // A song switch or playlist clear during the lyrics download must
+        // not let the old result overwrite the new song's editor buffer.
+        if (!token.isCurrent()) {
             return
         }
-        const previousLyrics = editor.value
-        editor.value = "Fetching lyrics..."
-        const cacheEntry = lyricsSearchCache[index]
-        try {
-            if (cacheEntry.instrumental) {
-                editor.value = "[Instrumental]"
-            } else {
-                editor.value = sanitizeLyrics(await cacheEntry.lyrics())
-            }
-        } catch(error) {
-            notify(`Failed to fetch lyrics from Genius for: ${
-                cacheEntry.title} ${cacheEntry.artist.name}`)
-            editor.value = previousLyrics
-            console.warn(error)
-        }
+        editor.value = lyrics
         editor.scrollTo(0, 0)
+    } catch(error) {
+        if (!token.isCurrent()) {
+            return
+        }
+        notify(`Failed to fetch lyrics from Genius for: ${
+            cacheEntry.title} ${cacheEntry.artist.name}`)
+        editor.value = previousLyrics
+        console.warn(error)
     }
 }
 
@@ -287,6 +445,13 @@ export const searchLyrics = async() => {
     if (!searchString || !resultsContainer) {
         return
     }
+    // Identity for this manual search; a switch/clear invalidates it and a
+    // newer search supersedes it, so late responses never rebuild the list.
+    const contextSongId = currentAndNext().current?.id
+        ?? activeLyricsSongId ?? ""
+    const token = createLyricsRequest(contextSongId)
+    manualLyricsSearchSeq += 1
+    const searchSeq = manualLyricsSearchSeq
     resultsContainer.textContent = "Searching Genius..."
     const apiKey = getInputValue("setting-apikey") || undefined
     const genius = new geniusLyrics.Client(apiKey)
@@ -294,6 +459,9 @@ export const searchLyrics = async() => {
         notify(`Failed to fetch lyrics from Genius for: ${searchString}`)
         console.warn(error)
     })
+    if (searchSeq !== manualLyricsSearchSeq || !token.isCurrent()) {
+        return
+    }
     lyricsSearchCache = results || []
     resultsContainer.textContent = ""
     if (results) {
@@ -324,6 +492,9 @@ export const resetShowingLyrics = () => {
  * @param {string} id
  */
 export const showLyrics = async id => {
+    // Bind this song as the active lyrics context; a changed id invalidates
+    // older fetch chains and clears stale manual search results/selection.
+    setActiveLyricsSong(id)
     if (showingLyrics) {
         resetShowingLyrics()
     }

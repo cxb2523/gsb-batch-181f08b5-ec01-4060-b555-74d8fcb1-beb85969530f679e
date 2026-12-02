@@ -30,7 +30,12 @@ import {
     writeJSON
 } from "../util.js"
 import {generateSongElement, switchFocus} from "./dom.js"
-import {resetShowingLyrics, showLyrics} from "./lyrics.js"
+import {
+    invalidateLyricsRequests,
+    resetShowingLyrics,
+    setActiveLyricsSong,
+    showLyrics
+} from "./lyrics.js"
 import {displayCurrentSong, load, queue, stopPlayback} from "./player.js"
 import {getSong, query, scanner} from "./songs.js"
 
@@ -436,6 +441,10 @@ export const openSelectedRule = () => {
 export const playFromPlaylist = async(switchNow = true) => {
     const {current, next} = currentAndNext()
     if (current) {
+        // Bind lyrics ownership to the song now becoming current. This bumps
+        // the request generation on a real song change, invalidating late
+        // results from the previous song and clearing its search selection.
+        setActiveLyricsSong(current.id)
         if (switchNow) {
             await load(current.path)
             showLyrics(current.id)
@@ -751,6 +760,9 @@ export const clearPlaylist = async() => {
     generatePlaylistView()
     await displayCurrentSong(null)
     resetShowingLyrics()
+    // Invalidate every unfinished lyrics fetch and wipe the manual search
+    // cache/selection so stale lists or late results cannot be reused.
+    invalidateLyricsRequests()
 }
 
 export const importList = () => {
