@@ -2,6 +2,7 @@ import type { SoundName, SoundOptions } from "../schema"
 import { amount, RECIPES } from "./sound-recipes"
 
 type AudioGraph = { context: AudioContext; master: GainNode; noise: AudioBuffer }
+type StopVoice = () => void
 
 const START_OFFSET_SECONDS = 0.005
 const PITCH_SPREAD = 0.06
@@ -43,12 +44,16 @@ let graph: AudioGraph | null = null
 let volume = 0.55
 let idleTimer = 0
 let quietAt = 0
+// Bumped whenever every voice must be silenced; stale resume/idle callbacks compare against it.
+let generation = 0
+const activeVoices = new Set<StopVoice>()
 
-function suspendWhenQuiet(context: AudioContext, length: number): void {
+function suspendWhenQuiet(context: AudioContext, length: number, epoch: number): void {
   quietAt = Math.max(quietAt, context.currentTime + length)
   window.clearTimeout(idleTimer)
   const waitSeconds = Math.max(MIN_IDLE_SECONDS, quietAt - context.currentTime + IDLE_MARGIN_SECONDS)
   idleTimer = window.setTimeout(() => {
+    if (epoch !== generation) return
     if (context.state === "running") context.suspend()
   }, waitSeconds * 1000)
 }
@@ -79,19 +84,46 @@ export function play(name: SoundName, options: SoundOptions = {}): () => void {
     panner?.disconnect()
   }
   let stopped = false
-  const start = () => {
-    if (stopped) return
+  const epoch = generation
+  const cancel = (): void => {
+    activeVoices.delete(stop)
+  }
+  const start = (): void => {
+    // A stopAll() (or the per-voice stop) while resume() was pending must not start this voice.
+    if (stopped || epoch !== generation) {
+      cancel()
+      return
+    }
     const pitch = (1 + (Math.random() - 0.5) * PITCH_SPREAD) * sizePitch(options.size)
     const length = recipe({ context, bus, noise, startAt: context.currentTime + START_OFFSET_SECONDS }, { pitch, still: prefersStillness(), options })
-    window.setTimeout(release, (length + BUS_RELEASE_SECONDS) * 1000)
-    suspendWhenQuiet(context, length)
+    window.setTimeout(() => {
+      release()
+      cancel()
+    }, (length + BUS_RELEASE_SECONDS) * 1000)
+    suspendWhenQuiet(context, length, epoch)
   }
-  if (context.state === "running") start()
-  else context.resume().then(start, () => {})
-  return () => {
+  const stop: StopVoice = () => {
     if (stopped) return
     stopped = true
+    activeVoices.delete(stop)
     bus.gain.setTargetAtTime(0, context.currentTime, STOP_FADE_SECONDS)
     window.setTimeout(release, STOP_DISCONNECT_MS)
   }
+  activeVoices.add(stop)
+  if (context.state === "running") start()
+  else
+    context.resume().then(start, () => {
+      cancel()
+    })
+  return stop
+}
+
+export function stopAll(): void {
+  generation++
+  window.clearTimeout(idleTimer)
+  quietAt = 0
+  const voices = [...activeVoices]
+  activeVoices.clear()
+  for (const stop of voices) stop()
+  if (graph && graph.context.state === "running") void graph.context.suspend()
 }
