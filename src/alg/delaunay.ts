@@ -36,35 +36,57 @@ export default class Delaunay {
         return new Delaunay(new Float64Array(points));
     }
     constructor(points: Float64Array) {
-        this._delaunator = new Delaunator(points);
+        this.points = points;
         this.inedges = new Int32Array(points.length / 2);
         this._hullIndex = new Int32Array(points.length / 2);
-        this.points = this._delaunator.coords;
+        this._delaunator = new Delaunator(this.points);
         this._init();
     }
+    /**
+     * Completely rebuild the triangulation, half-edges, hull index and the
+     * incoming-edge index from the current {@link points}. The points array
+     * may have been mutated in place (coordinate edits) or replaced
+     * (add/remove points), so a fresh Delaunator is created against the
+     * current array: its coordinate view aliases `points` and its scratch
+     * buffers are sized for the current point count. The collinear jitter
+     * path in {@link _init} may replace `_delaunator` once more, and that
+     * replacement is the instance used by every later query and update.
+     */
     update() {
-        this._delaunator.update();
+        if (!(this.points instanceof Float64Array))
+            this.points = new Float64Array(this.points as ArrayLike<number>);
+        this._delaunator = new Delaunator(this.points);
         this._init();
         return this;
     }
     _init() {
         const d = this._delaunator,
-            points = this.points;
+            points = this.points,
+            n = points.length >> 1;
+
+        // The incoming-edge and hull-position indices are per point. Reallocate
+        // whenever the point count changed so a shrink leaves no stale slots and
+        // a grow cannot write past the old arrays.
+        if (this.inedges.length !== n) this.inedges = new Int32Array(n);
+        if (this._hullIndex.length !== n) this._hullIndex = new Int32Array(n);
 
         // check for collinear
         if (d.hull && d.hull.length > 2 && collinear(d)) {
-            this.collinear = Int32Array.from({ length: points.length / 2 }, (_, i) => i).sort(
+            this.collinear = Int32Array.from({ length: n }, (_, i) => i).sort(
                 (i, j) => points[2 * i] - points[2 * j] || points[2 * i + 1] - points[2 * j + 1],
             ); // for exact neighbors
             const e = this.collinear[0],
                 f = this.collinear[this.collinear.length - 1],
                 bounds = [points[2 * e], points[2 * e + 1], points[2 * f], points[2 * f + 1]],
                 r = 1e-8 * Math.hypot(bounds[3] - bounds[1], bounds[2] - bounds[0]);
-            for (let i = 0, n = points.length / 2; i < n; ++i) {
+            for (let i = 0; i < n; ++i) {
                 const p = jitter(points[2 * i], points[2 * i + 1], r);
                 points[2 * i] = p[0];
                 points[2 * i + 1] = p[1];
             }
+            // The jittered coordinates live in `points`; build the triangulation
+            // on a new Delaunator and publish it as the active instance so the
+            // next update/query never falls back to the pre-jitter instance.
             this._delaunator = new Delaunator(points);
         } else {
             delete this.collinear;
@@ -104,6 +126,10 @@ export default class Delaunay {
 
     *neighbors(i: number) {
         const { inedges, hull, _hullIndex, halfedges, triangles, collinear } = this;
+
+        // Indices are relative to the current point set; after a shrink an
+        // index from an older, larger set must not produce stale neighbors.
+        if (!Number.isInteger(i) || i < 0 || i >= this.points.length / 2) return;
 
         // degenerate case with several collinear points
         if (collinear) {

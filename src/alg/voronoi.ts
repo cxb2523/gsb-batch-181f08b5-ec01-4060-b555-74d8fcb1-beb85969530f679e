@@ -1,6 +1,17 @@
 import Delaunay from './delaunay';
 const epsilon = 1e-6;
 
+// Shared Voronoi edges are normally represented by bit-identical coordinates
+// propagated from the circumcenter cache. On near-collinear jittered input,
+// however, two cells may clip the same long circumcenter segment through
+// different arithmetic paths and differ by a few ULPs; accept such a tiny
+// relative gap as the same vertex.
+function sameEdgeVertex(ax: number, ay: number, bx: number, by: number) {
+    const tx = 1e-9 * Math.max(1, Math.abs(ax), Math.abs(bx));
+    const ty = 1e-9 * Math.max(1, Math.abs(ay), Math.abs(by));
+    return Math.abs(ax - bx) <= tx && Math.abs(ay - by) <= ty;
+}
+
 class Polygon {
     _: any[];
     constructor() {
@@ -47,14 +58,17 @@ export class Voronoi {
     _init() {
         const {
             delaunay: { points, hull, triangles },
-            vectors,
         } = this;
 
-        // Compute circumcenters.
-        const circumcenters = (this.circumcenters = this._circumcenters.subarray(
-            0,
-            (triangles.length / 3) * 2,
-        ));
+        // Compute circumcenters. There are exactly two floats per triangle;
+        // allocate a fresh, exact-size cache on every rebuild. Reusing a
+        // fixed backing array via subarray keeps stale circumcenters of
+        // removed triangles alive when the triangulation shrinks and can
+        // also truncate the view when the triangulation grows.
+        const circumcenters =
+            (this.circumcenters =
+            this._circumcenters =
+                new Float64Array((triangles.length / 3) * 2));
         for (let i = 0, j = 0, n = triangles.length, x, y; i < n; i += 3, j += 2) {
             const t1 = triangles[i] * 2;
             const t2 = triangles[i + 1] * 2;
@@ -91,10 +105,13 @@ export class Voronoi {
             circumcenters[j + 1] = y;
         }
 
-        // Compute exterior cell rays.
+        // Compute exterior cell rays. Four floats per point (two ray
+        // directions per hull slot); reallocate for the current point count
+        // so rays of deleted hull points cannot survive a shrink.
+        const vectors = (this.vectors = new Float64Array(points.length * 2));
         let h = hull[hull.length - 1];
         let p0,
-            p1 = h * 4;
+            p1 = (h ?? 0) * 4;
         let x0,
             x1 = points[2 * h];
         let y0,
@@ -146,23 +163,29 @@ export class Voronoi {
         }
     }
     contains(i: any, x: number | any, y: number | any) {
+        if (!Number.isInteger(i) || i < 0 || i >= this.delaunay.points.length / 2) return false;
         if (((x = +x), x !== x) || ((y = +y), y !== y)) return false;
         return this.delaunay._step(i, x, y) === i;
     }
     *neighbors(i: any) {
+        if (!Number.isInteger(i) || i < 0 || i >= this.delaunay.points.length / 2) return;
         const ci = this._clip(i);
         if (ci)
             for (const j of this.delaunay.neighbors(i)) {
+                if (j === i) continue; // a cell is never its own neighbor (degenerate singleton)
                 const cj = this._clip(j);
                 // find the common edge
                 if (cj)
                     loop: for (let ai = 0, li = ci.length; ai < li; ai += 2) {
                         for (let aj = 0, lj = cj.length; aj < lj; aj += 2) {
                             if (
-                                ci[ai] == cj[aj] &&
-                                ci[ai + 1] == cj[aj + 1] &&
-                                ci[(ai + 2) % li] == cj[(aj + lj - 2) % lj] &&
-                                ci[(ai + 3) % li] == cj[(aj + lj - 1) % lj]
+                                sameEdgeVertex(ci[ai], ci[ai + 1], cj[aj], cj[aj + 1]) &&
+                                sameEdgeVertex(
+                                    ci[(ai + 2) % li],
+                                    ci[(ai + 3) % li],
+                                    cj[(aj + lj - 2) % lj],
+                                    cj[(aj + lj - 1) % lj],
+                                )
                             ) {
                                 yield j;
                                 break loop;
