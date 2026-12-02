@@ -23,6 +23,14 @@ export class Film {
     this.tiles = new Map();          // j → { 1024: fb, 512: fb, 256: fb }
     this.errors = new Map();
     this.debug = false;
+    // A scene's life has three parts that must move together: its init() state
+    // (this.inited), the bakes it owns (K.bake), and its outro tile (this.tiles).
+    //   1. init:    to initialise a scene, release everything an earlier life left
+    //               behind first, then re-run init — never reuse freed layers.
+    //   2. eviction: if the bake budget took a scene's layers while it is still
+    //               initialised, mark it for re-initialisation and skip its tile.
+    //   3. unload:  drop the scene's state, its bakes and (if baked) its tile.
+    // A tile is only drawn when its scene is initialised and still has live bakes.
   }
 
   setup() {
@@ -72,10 +80,41 @@ export class Film {
     window.__lastError = `${scene.id}: ${e && e.message || e}`;
   }
 
+  /** A scene tried to draw after its bakes were evicted: record it, keep __lastError clean. */
+  noteStale(sc) {
+    if (!this.errors.has(sc.id)) console.error(`[scene ${sc.id}] stale bakes (evicted while initialised) — rebuilding`);
+    this.errors.set(sc.id, 'stale bakes: the bake budget evicted layers of an initialised scene');
+  }
+
   // ------------------------------------------------------------ lifecycle
+  /** Release everything a scene's current life owns: its live surfaces, tile and bakes. */
+  releaseScene(j) {
+    if (j < 0) return;
+    const sc = this.scenes[j];
+    try { sc.dispose?.(K); } catch (e) { this.err(sc, e); }
+    this.dropTile(j);
+    K.dropAllBakes(sc.id);
+    K.unpinBakes(sc.id);
+    this.inited.delete(j);
+  }
+
+  /** Forget a scene's live objects so a re-run init() starts from a clean slate. */
+  forgetScene(j) {
+    const sc = this.scenes[j];
+    if (!sc) return;
+    try { sc.dispose?.(K); } catch (e) { this.err(sc, e); }
+    this.inited.delete(j);
+  }
+
   async initScene(j) {
     if (this.inited.has(j)) return;
     const sc = this.sceneOf(j);
+    if (j >= 0) {
+      // A fresh life: nothing from a previous life may survive — a freed bake
+      // whose framebuffer still hangs off `this.wall`, live canvases, the tile.
+      this.dropTile(j);
+      K.dropAllBakes(sc.id);
+    }
     K._state.scenePrefix = sc.id;
     try {
       if (sc.init) await sc.init(K, { index: j, scene: sc });
@@ -85,17 +124,34 @@ export class Film {
       sc.render = sc.fallback || sc.render;
     }
     this.inited.add(j);
+    if (j >= 0) K.pinBakes(sc.id);
+  }
+
+  /** Drop the outro tile of scene j (all its mip levels). */
+  dropTile(j) {
+    const L = this.tiles.get(j);
+    if (!L) return;
+    this.tiles.delete(j);
+    for (const k of Object.keys(L)) { try { L[k].remove(); } catch {} }
   }
 
   unloadFar(center) {
     for (const j of [...this.inited]) {
       if (j < 0) continue;
-      if (Math.abs(j - center) > 3) {
-        const sc = this.sceneOf(j);
-        try { sc.dispose?.(K); } catch {}
-        K.dropBakes(sc.id);
-        this.inited.delete(j);
-      }
+      if (Math.abs(j - center) > 3) this.releaseScene(j);
+    }
+  }
+
+  /** Re-initialise any initialised scene whose bakes are gone (budget eviction or a drop). */
+  async reconcileBakes() {
+    for (const j of [...this.inited]) {
+      if (j < 0) continue;
+      const sc = this.scenes[j];
+      if (!K.bakesMissing(sc.id)) continue;
+      K.ackBakeEvicted(sc.id);
+      this.dropTile(j);
+      this.forgetScene(j);            // dispose live surfaces; init will rebuild the bakes
+      await this.initScene(j);
     }
   }
 
@@ -113,6 +169,9 @@ export class Film {
   /** Async work that must happen before drawing frame t (scene init, outro tiles). */
   async prepare(t, opts = {}) {
     if (opts.solo != null) { await this.initScene(opts.solo); return; }
+    // The bake budget may have taken layers from a scene that is still initialised:
+    // rebuild it before anything tries to draw or tile it.
+    await this.reconcileBakes();
     const cam = this.camera(Math.min(t, TL.OUTRO_START));
     const vis = this.visibleStory(cam);
     const want = new Set(vis);
@@ -120,7 +179,30 @@ export class Film {
     for (const j of want) await this.initScene(j);
     const ci = TL.sceneIndexAt(Math.min(t, TL.OUTRO_START - 0.01));
     if (t < TL.OUTRO_START - 1) this.unloadFar(Math.max(0, ci));
-    if (t >= TL.OUTRO_START - 0.5) await this.ensureTiles();
+    if (t >= TL.OUTRO_START - 0.5) {
+      // First arrival at the outro bakes the whole wall; afterwards only what is
+      // missing (a cell whose scene was evicted or unloaded) is rebuilt, so repeat
+      // renders at the same time stay cheap and pixel-identical.
+      const all = !this.tilesComplete();
+      await this.ensureTiles({ all });
+      if (all) await this.reconcileBakes();
+    }
+    await this.reconcileBakes();
+  }
+
+  /** Every story scene has a tile (the complete wall). */
+  tilesComplete() {
+    for (let j = 0; j < TL.N_SCENES; j++) if (!this.tiles.has(j)) return false;
+    return true;
+  }
+
+  /** Tooling/debug: the tile lifecycle as plain data. */
+  tileStatus() {
+    const out = [];
+    for (let j = 0; j < TL.N_SCENES; j++) {
+      out.push({ j, baked: this.tiles.has(j), sceneReady: this.sceneReady(j), drawn: this.tiles.has(j) && this.sceneReady(j) });
+    }
+    return out;
   }
 
   // ------------------------------------------------------------ rendering
@@ -130,6 +212,18 @@ export class Film {
    */
   renderPanel(j, t, cam, target, tw, th, R, opts = {}) {
     const sc = this.sceneOf(j);
+    // A scene whose bakes are gone must not be drawn: its `this.wall` / `this.main`
+    // point at removed framebuffers. Leave the target cleared and record it, so the
+    // next prepare() rebuilds the scene instead of painting onto freed GPU memory.
+    // This is a lifecycle check, not a frame failure, so it leaves window.__lastError
+    // alone (the frame it belongs to is still valid once the rebuild happens).
+    if (j >= 0 && K.bakesMissing(sc.id)) {
+      target.begin();
+      clear();
+      target.end();
+      this.noteStale(sc);
+      return false;
+    }
     const u = opts.u ?? this.localTime(j, t);
     const hw = tw / 2 / cam.pxu, hh = th / 2 / cam.pxu;
     const lx = this.leftOf(j);
@@ -221,7 +315,7 @@ export class Film {
     const vis = this.visibleStory(cam);
     this.wallLight(cam, vis);
     for (const j of vis) {
-      if (!this.inited.has(j)) continue;          // not prepared (live preview catching up)
+      if (!this.sceneReady(j)) continue;          // not prepared (live preview catching up)
       this.renderPanel(j, t, cam, this.fb, W, H, R);
       this.blitInterior(j, cam, this.leftOf(j), 0);
     }
@@ -251,6 +345,12 @@ export class Film {
     });
   }
 
+  /** True if a scene may be drawn: initialised live (or the pure intro) and its bakes survived. */
+  sceneReady(j) {
+    if (j < 0) return true;                       // the preface has no bakes
+    return this.inited.has(j) && !K.bakesMissing(this.scenes[j].id);
+  }
+
   drawOutro(t) {
     const cam = this.camera(t);
     const mix = OUT.tileMix(t);
@@ -277,7 +377,7 @@ export class Film {
     // live panels (only while they still sit in the strip and the crossfade runs)
     if (mix < 1) {
       for (const p of placedPanels) {
-        if (p.j === OUT.PRESS || p.k > 0 || !this.inited.has(p.j)) continue;
+        if (p.j === OUT.PRESS || p.k > 0 || !this.sceneReady(p.j)) continue;
         this.renderPanel(p.j, t, cam, this.fb, W, H, R);
         this.blitInterior(p.j, cam, p.x0, p.y0);
       }
@@ -298,10 +398,14 @@ export class Film {
     this.withCamera(cam, () => {
       for (const p of placedPanels) {
         if (p.j !== OUT.PRESS) {
-          const tile = this.tileFor(p.j, TL.PANEL * cam.pxu);
+          // A tile is only valid for a scene that is live and whose bakes still exist;
+          // otherwise it is skipped (a blank or stale cell is worse than none). A scene
+          // that is live but has no tile yet is left to its live panel.
+          const tile = this.sceneReady(p.j) ? this.tileFor(p.j, TL.PANEL * cam.pxu) : null;
           if (tile) {
             push();
-            const a = mix < 1 && p.k === 0 ? mix : 1;
+            // crossfade the tile in over the live panel while it still sits in the strip
+            const a = mix < 1 ? mix : 1;
             if (a < 1) tint(255, 255 * a);
             imageMode(CORNER);
             image(tile, p.x0, p.y0, TL.PANEL, TL.PANEL);
@@ -327,22 +431,36 @@ export class Film {
   }
 
   // ------------------------------------------------------------ outro tiles
-  async ensureTiles() {
+  // Tiles are frozen stills of each panel; drawing one is cheap, baking one is not.
+  // The outro needs all twenty, but initialising all twenty scenes just for the wall
+  // costs a lot of memory. So ensureTiles bakes the ones that are ready now and
+  // finishes the rest over the next frames; an unready cell is skipped, never
+  // drawn blank and never drawn from a stale previous life.
+  async ensureTiles(opts = {}) {
     initPress(K);
     for (let j = 0; j < TL.N_SCENES; j++) {
       if (this.tiles.has(j)) continue;
-      await this.initScene(j);
+      // Bake only from a scene that is live and holds live bakes. If the budget
+      // evicted it since, reconcileBakes() rebuilds it first (prepare calls us again).
+      if (!this.sceneReady(j)) {
+        if (opts.all) { await this.initScene(j); if (!this.sceneReady(j)) continue; }
+        else continue;
+      }
       this.bakeTile(j);
+      if (!opts.all && !this.sceneReady(j)) break;      // a bake may have tripped eviction
     }
   }
 
   bakeTile(j) {
     const sc = this.scenes[j];
+    if (!this.sceneReady(j)) return false;
     const tf = TL.sceneStart(j) + (sc.freezeU ?? 3);
     const R = this.rider(tf);
     const big = createFramebuffer({ width: TILE, height: TILE, density: 1, depth: false, antialias: false });
     const cam = { cx: this.leftOf(j) + TL.PANEL / 2, cy: TL.PANEL / 2, pxu: TILE / TL.PANEL };
     this.renderPanel(j, tf, cam, big, TILE, TILE, R, { freeze: true });
+    // The render may have tripped eviction for this scene; the framebuffer is still
+    // valid (it is ours, not the cache's). Only accept the levels if the scene is live.
     const levels = { [TILE]: big };
     let src = big;
     for (const s of [512, 256, 128]) {
@@ -351,7 +469,9 @@ export class Film {
       levels[s] = fb;
       src = fb;
     }
+    this.dropTile(j);
     this.tiles.set(j, levels);
+    return true;
   }
 
   /** Pick the smallest mip level that is still ≥ the on-screen size. */
