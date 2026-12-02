@@ -45,10 +45,15 @@ let settings = {
 let AC = null;
 let bus, dryGain, wetGain, master, analyser;
 let bowls = [];
-const voices = {}; // index -> { held, ringUntil, ... }
-const ringing = new Map(); // index -> { t0, tau, sustain }
-let bath = null; // { end, timer, tick }
+const voices = {}; // numeric index -> active Sing voice
+const ringing = new Map(); // numeric index -> { t0, tau, sustain, ... }
+// Sound-bath session. Every timer derived by the bath (the chain tick and the
+// optional 700 ms secondary strike) is tracked in `timers` and tagged with
+// `gen`. A tuning rebuild or a stop disposes the current generation, so an old
+// callback can never strike a bowl from a stale list or a shifted index.
+let bath = null; // { end, last, gen, timers: Set<number>, tick: number|null }
 let animId = 0;
+let rebuildCount = 0; // bumped on every full tuning rebuild (verification hook)
 
 const $ = (id) => document.getElementById(id);
 
@@ -228,11 +233,18 @@ const singStart = (i) => {
 };
 
 const singStop = (i) => {
+  i = Number(i); // Object.keys(voices) yields strings; Map keys are strict
   const v = voices[i];
   if (!v) return;
   v.release();
   delete voices[i];
   ringing.set(i, { t0: AC.currentTime, tau: 1.3, sustain: false, from: ringing.get(i)?.level || 0.8 });
+};
+
+// Fade out every held Sing voice. Used by the tuning rebuild so no old-pitch
+// sustained oscillator survives the list swap.
+const releaseAllSustained = () => {
+  Object.keys(voices).forEach((k) => singStop(k));
 };
 
 // ---------------------------------------------------------------- visuals
@@ -264,8 +276,8 @@ const frame = () => {
     }
   });
   drawSpectrum();
-  if (ringing.size || (bath && bath.end)) animId = requestAnimationFrame(frame);
-  else drawSpectrum(true);
+  if (ringing.size || bath) animId = requestAnimationFrame(frame);
+  else drawSpectrum(true); // no activity left: repaint the static grid only
 };
 
 const drawSpectrum = (idle = false) => {
@@ -327,22 +339,63 @@ const drawSpectrum = (idle = false) => {
 
 const fmtTime = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
+// Schedule a bath-derived timeout. Every such timer (the chain tick and the
+// optional secondary strike) is registered on the current bath session and
+// tagged with its generation. When the bath is stopped or rebuilt, all pending
+// ids are cleared and the generation is bumped: a callback that still runs
+// (e.g. a timer from an old chain) sees a stale session and does nothing, so it
+// can never strike a bowl from the previous tuning list.
+const bathLater = (fn, ms) => {
+  const b = bath;
+  if (!b) return 0;
+  const gen = b.gen;
+  const id = setTimeout(() => {
+    b.timers.delete(id);
+    if (bath !== b || b.gen !== gen) return; // old generation: drop the callback
+    fn();
+  }, ms);
+  b.timers.add(id);
+  return id;
+};
+
+// Cancel every timer derived from the bath (chain + delayed strikes) and the
+// countdown interval, and invalidate all callbacks of the current generation.
+const cancelBathTimers = () => {
+  const b = bath;
+  if (!b) return;
+  b.gen += 1;
+  b.timers.forEach((id) => clearTimeout(id));
+  b.timers.clear();
+  if (b.tick !== null) {
+    clearInterval(b.tick);
+    b.tick = null;
+  }
+};
+
+const pickBathIndex = (b) => {
+  let n;
+  do n = Math.floor(Math.random() * bowls.length);
+  while (n === b.last && bowls.length > 1);
+  return n;
+};
+
 const scheduleBath = () => {
-  if (!bath) return;
-  const i = (() => {
-    let n;
-    do n = Math.floor(Math.random() * bowls.length);
-    while (n === bath.last && bowls.length > 1);
-    return n;
-  })();
-  bath.last = i;
+  const b = bath;
+  if (!b) return;
+  const i = pickBathIndex(b);
+  b.last = i;
   strike(i, 0.6 + Math.random() * 0.4);
-  if (Math.random() < 0.25) setTimeout(() => bath && strike((i + 2) % bowls.length, 0.5), 700);
-  bath.timer = setTimeout(scheduleBath, 3500 + Math.random() * 5500);
+  if (Math.random() < 0.25) {
+    // The derived 700 ms secondary strike is tracked too, so stop/rebuild
+    // cancels it; when it fires it reads the CURRENT bowl list.
+    bathLater(() => strike((i + 2) % bowls.length, 0.5), 700);
+  }
+  bathLater(scheduleBath, 3500 + Math.random() * 5500);
 };
 
 const updateBathLeft = () => {
   const el = $("bath-left");
+  if (!el) return;
   if (!bath) {
     el.textContent = "";
     return;
@@ -354,7 +407,8 @@ const updateBathLeft = () => {
 
 const startBath = () => {
   if (!ensureAudio()) return;
-  bath = { end: Date.now() + settings.bath * 60000, last: -1 };
+  if (bath) return; // a session is already running
+  bath = { end: Date.now() + settings.bath * 60000, last: -1, gen: 0, timers: new Set(), tick: null };
   bath.tick = setInterval(updateBathLeft, 500);
   $("bath-btn").textContent = "Stop sound bath";
   scheduleBath();
@@ -364,14 +418,61 @@ const startBath = () => {
 
 const stopBath = () => {
   if (!bath) return;
-  clearTimeout(bath.timer);
-  clearInterval(bath.tick);
+  // Cancel the chain tick, every derived delayed strike and the countdown.
+  cancelBathTimers();
+  // Detach the session: any late callback now observes `bath !== session`.
   bath = null;
-  $("bath-btn").textContent = "Start sound bath";
-  updateBathLeft();
+  const btn = $("bath-btn");
+  if (btn) btn.textContent = "Start sound bath";
+  const left = $("bath-left");
+  if (left) left.textContent = "";
+  // Make sure the animation loop is alive to drain residual ring glow; once the
+  // ringing map empties, frame() repaints the static grid (spectrum idle).
+  startAnim();
 };
 
 const toggleBath = () => (bath ? stopBath() : startBath());
+
+// ---------------------------------------------------------------- tuning rebuild
+
+// One atomic rebuild for scale / octave / reference-pitch changes:
+//   1. release all sustained (Sing-held) voices,
+//   2. tear down the old sound-bath scheduling generation (no stacked chain,
+//      no orphaned delayed strikes),
+//   3. clear animation state tied to the old indices and stop the frame loop,
+//   4. rebuild the tuning table and redraw the seven bowls,
+//   5. restart the bath chain against the new list if it was running, keeping
+//      the same session end so the countdown is not reset.
+const rebuildTuning = () => {
+  rebuildCount += 1;
+  const bathWasRunning = !!bath;
+
+  releaseAllSustained();
+
+  if (bath) cancelBathTimers();
+
+  ringing.clear();
+  document.querySelectorAll(".bowl.ringing").forEach((el) => {
+    el.classList.remove("ringing");
+    el.style.setProperty("--glow", "0");
+  });
+  if (animId) {
+    cancelAnimationFrame(animId);
+    animId = 0;
+  }
+
+  buildBowls();
+  renderBowls();
+  drawSpectrum(true);
+
+  if (bathWasRunning && bath) {
+    bath.last = -1;
+    bath.tick = setInterval(updateBathLeft, 500);
+    scheduleBath(); // immediate strike on the NEW list, then a fresh chain
+    updateBathLeft();
+    startAnim();
+  }
+};
 
 // ---------------------------------------------------------------- UI
 
@@ -461,9 +562,7 @@ const setSetting = (key, value) => {
   settings[key] = value;
   save();
   if (["set", "octave", "pitch"].includes(key)) {
-    Object.keys(voices).forEach((i) => singStop(i));
-    buildBowls();
-    renderBowls();
+    rebuildTuning(); // full release -> rebuild -> redraw -> re-attach bath
   }
   renderControls();
 };
@@ -537,4 +636,44 @@ const initBowls = () => {
   renderControls();
   bind();
   drawSpectrum(true);
+};
+
+// Small inspection/verification handle. It only exposes existing state and
+// actions (no behavior change, no new dependency); tests/verify.html and the
+// browser console use it to observe the rebuild and timer generations.
+window.BowlsApp = {
+  get bowls() {
+    return bowls;
+  },
+  get settings() {
+    return settings;
+  },
+  get bath() {
+    return bath;
+  },
+  get ringing() {
+    return ringing;
+  },
+  get voices() {
+    return voices;
+  },
+  get animId() {
+    return animId;
+  },
+  get rebuildCount() {
+    return rebuildCount;
+  },
+  freqOf,
+  strike,
+  singStart,
+  singStop,
+  releaseAllSustained,
+  startBath,
+  stopBath,
+  toggleBath,
+  rebuildTuning,
+  setSetting,
+  scheduleBath,
+  bathLater,
+  initBowls,
 };

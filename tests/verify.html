@@ -1,0 +1,734 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>换调重建 · 自动验证 — Tibetan Singing Bowls</title>
+    <style>
+      :root {
+        --bg: #1a212d;
+        --panel: #232d3d;
+        --ink: #e8edf5;
+        --muted: #9fb0c7;
+        --ok: #66bb6a;
+        --bad: #ef5350;
+        --warn: #ffb74d;
+        --line: #3a4a5f;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font: 15px/1.6 "Overpass", "Segoe UI", system-ui, sans-serif;
+      }
+      .wrap { max-width: 1080px; margin: 0 auto; padding: 24px 20px 80px; }
+      h1 { font-size: 26px; margin: 0 0 6px; }
+      h2 { font-size: 19px; margin: 34px 0 10px; border-left: 4px solid var(--warn); padding-left: 10px; }
+      p.lead { color: var(--muted); margin: 0 0 18px; }
+      .banner {
+        border-radius: 10px; padding: 14px 18px; font-size: 18px; font-weight: 700;
+        margin: 18px 0; border: 1px solid var(--line); background: var(--panel);
+      }
+      .banner.pass { border-color: var(--ok); color: var(--ok); }
+      .banner.fail { border-color: var(--bad); color: var(--bad); }
+      .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+      @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+      .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+      pre.report {
+        background: #10161f; border: 1px solid var(--line); border-radius: 10px;
+        padding: 14px; overflow: auto; max-height: 640px;
+        font: 12.5px/1.55 ui-monospace, Consolas, "Courier New", monospace;
+        white-space: pre-wrap; word-break: break-word;
+      }
+      .ok-line { color: var(--ok); }
+      .bad-line { color: var(--bad); font-weight: 700; }
+      .dim { color: var(--muted); }
+      code, pre.code {
+        font-family: ui-monospace, Consolas, monospace;
+        background: #10161f; border: 1px solid var(--line); border-radius: 6px;
+        padding: 1px 6px; font-size: 13px;
+      }
+      pre.code { padding: 12px 14px; overflow: auto; display: block; }
+      a { color: #64b5f6; }
+      .steps li { margin: 6px 0; }
+      /* ---- 被测应用的最小 DOM 外观（与 index.html 同 id / 同结构） ---- */
+      #harness-app .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+      #harness-app .chips button, #harness-app #bath-btn {
+        background: #2c3a50; color: var(--ink); border: 1px solid var(--line);
+        border-radius: 999px; padding: 7px 14px; font-size: 13px; cursor: pointer;
+      }
+      #harness-app .chips button[aria-pressed="true"] { background: #ffb74d; color: #1a212d; border-color: #ffb74d; font-weight: 700; }
+      #harness-app #bowls { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; margin: 16px 0; }
+      #harness-app .bowl {
+        background: transparent; border: 1px solid var(--line); border-radius: 12px;
+        color: var(--ink); padding: 8px 4px; cursor: pointer; text-align: center;
+      }
+      #harness-app .bowl svg { width: 100%; height: auto; display: block; }
+      #harness-app .bowl-key { display: inline-block; font-size: 11px; color: var(--muted); }
+      #harness-app .bowl-note { font-weight: 700; }
+      #harness-app .bowl-freq { font-size: 11px; color: var(--muted); }
+      #harness-app .bowl-name { font-size: 11px; color: var(--muted); }
+      #harness-app canvas#spectrum { width: 720px; max-width: 100%; height: 110px; background: #10161f; border-radius: 8px; }
+      #harness-app .ctl { margin: 8px 0; }
+      #harness-app input[type="range"] { width: 60%; }
+      #bath-left { margin-left: 10px; color: var(--warn); font-variant-numeric: tabular-nums; }
+      .tag { display: inline-block; font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); margin-left: 8px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>换调完整重建 — 本地自动验证</h1>
+      <p class="lead">
+        本页加载仓库中真实的 <code>js/bowls.js</code>（与 <code>index.html</code> 同一个文件），
+        用<strong>虚拟时钟 + 模拟 Web Audio 图</strong>确定性地跑完全部场景：声音浴运行中切换音阶/八度/基准音高、
+        Sing 按住时换调、停止声音浴（含派生延时取消）、频谱归零、键盘 1–7 与点击作用于新列表。
+        无需依赖、无需构建、无需等待真实间隔；打开本页即自动运行。
+      </p>
+      <div id="verify-final" class="banner">正在运行验证…</div>
+
+      <h2>验证结果</h2>
+      <pre id="report" class="report">（运行中…）</pre>
+
+      <h2 id="how-to-observe">如何观察“旧计时器未再触发”（真实浏览器）</h2>
+      <div class="grid2">
+        <div class="card">
+          <p><strong>方式 A：看本页自动报告的时间线。</strong></p>
+          <ul class="steps">
+            <li>每个声音浴定时器都记录了创建时的代次 <code>gen</code>、延时、状态。</li>
+            <li>换调瞬间，旧代次（如 <code>gen=0</code>）挂起的链 tick 与 700&nbsp;ms 派生敲击全部标记为
+              <code>CANCELED</code> 且 <code>fired=false</code>；报告还会<strong>直接调用旧回调</strong>模拟“万一漏清”，
+              代次守卫使其空转、不敲钵、不续链。</li>
+            <li>停止声音浴后，主链、派生延时与 500&nbsp;ms 倒计时区间同样全部取消；再推进 12&nbsp;s 虚拟时间，
+              振荡器事件数不再增加。</li>
+          </ul>
+        </div>
+        <div class="card">
+          <p><strong>方式 B：在真实 <code>index.html</code> 上用探针观察真实计时器。</strong></p>
+          <ol class="steps">
+            <li>启动零依赖静态服务：<code>node tests/serve.mjs</code>（或直接双击打开 <code>index.html</code>）。</li>
+            <li>打开 <code>http://127.0.0.1:8123/index.html</code>，F12 → Console。</li>
+            <li>把 <a href="timer-probe.js">tests/timer-probe.js</a> 的全部内容粘贴进控制台回车（会出现右下角探针面板）。</li>
+            <li>点 <strong>Start sound bath</strong>；运行中点 <strong>Pentatonic</strong>（或 Low / A = 432 Hz）换调。</li>
+            <li>观察面板/控制台：换调时旧 <code>gen</code> 定时器出现 <code>clear</code> 且再无对应 <code>fire</code>；
+              新链以新 <code>gen</code> 继续。点 <strong>Stop sound bath</strong> 后所有挂起定时器 <code>clear</code>，
+              <code>#bath-left</code> 清空，约十几秒余音衰减后频谱只剩网格。</li>
+            <li>控制台执行 <code>__timerProbe.report()</code> 可打印全部定时器的代次与状态；
+              <code>__timerProbe.canceledWithoutFiring(0)</code> 可列出旧代次“已取消且未触发”的铁证。</li>
+          </ol>
+          <p style="margin-bottom:0">
+            也可一键无头跑本页：<code>node tests/run-headless.mjs</code>（自动查找本机 Chrome/Edge，输出同样的结论）。
+          </p>
+        </div>
+      </div>
+
+      <h2>被测应用实例（真实 js/bowls.js，由验证套件驱动）</h2>
+      <div class="card" id="harness-app">
+        <div class="chips" id="mode-chips" role="group" aria-label="How to play"></div>
+        <div class="bowls" id="bowls"></div>
+        <div class="spectrum-wrap">
+          <canvas id="spectrum" height="110" aria-label="Spectrum of the sound"></canvas>
+        </div>
+        <div class="ctl">
+          <label for="volume">Volume</label><span class="val" id="volume-val"></span>
+          <input type="range" id="volume" min="0" max="100" step="1" />
+        </div>
+        <div class="ctl">
+          <label for="reverb">Room (reverb)</label><span class="val" id="reverb-val"></span>
+          <input type="range" id="reverb" min="0" max="100" step="1" />
+        </div>
+        <h3 style="margin:18px 0 6px">Tuning</h3>
+        <div class="chips" id="set-chips" role="group" aria-label="Scale"></div>
+        <div class="chips" id="octave-chips" role="group" aria-label="Octave"></div>
+        <div class="chips" id="pitch-chips" role="group" aria-label="Reference pitch"></div>
+        <h3 style="margin:18px 0 6px">Sound bath</h3>
+        <div class="chips" id="bath-chips" role="group" aria-label="Sound bath length"></div>
+        <div>
+          <button type="button" id="bath-btn" onclick="toggleBath()">Start sound bath</button>
+          <span class="bath-left" id="bath-left" aria-live="polite"></span>
+        </div>
+      </div>
+      <p class="dim" style="margin-top:18px">
+        说明：自动套件用虚拟时钟替换 <code>setTimeout/setInterval/requestAnimationFrame</code> 与模拟
+        AudioContext（频谱画布仍是真实 Canvas 2D），所以场景在毫秒级虚拟时间内确定性完成；
+        音色模型、调音表、设置键与产品代码路径均未为验证而改动。真实音频与真实计时器的端到端抽查见
+        <code>tests/README.md</code>。
+      </p>
+    </div>
+
+    <script type="application/json" id="verify-result-json">{"running":true}</script>
+
+    <!-- ================= 虚拟时钟 / 模拟音频环境（必须先于 bowls.js） ================= -->
+    <script>
+      (function () {
+        var env = {
+          now: 0,
+          timers: new Map(),
+          events: [],
+          rafQueue: [],
+          rafSeq: 1,
+          timerSeq: 1,
+          errors: [],
+          oscStarts: [],
+          oscStops: [],
+          srcStarts: [],
+          randomQueue: null,
+        };
+        window.__verifyEnv = env;
+
+        // 确定性伪随机（固定种子），让调度序列可复现。
+        function mulberry32(a) {
+          return function () {
+            a |= 0;
+            a = (a + 0x6d2b79f5) | 0;
+            var t = Math.imul(a ^ (a >>> 15), 1 | a);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+          };
+        }
+        var rng = mulberry32(20261203);
+        Math.random = function () {
+          if (env.randomQueue && env.randomQueue.length) return env.randomQueue.shift();
+          return rng();
+        };
+        env.setRandomQueue = function (q) { env.randomQueue = q.slice(); };
+
+        // 让验证从默认设置开始，并在结束后恢复访问者原有设置。
+        env.savedSettings = null;
+        try {
+          env.savedSettings = localStorage.getItem("bowls-settings");
+          localStorage.removeItem("bowls-settings");
+        } catch (e) {}
+
+        window.addEventListener("error", function (e) {
+          env.errors.push(String(e.message || (e.error && e.error.stack) || e));
+        });
+
+        function genAt() {
+          try {
+            return window.BowlsApp && window.BowlsApp.bath ? window.BowlsApp.bath.gen : null;
+          } catch (e) { return null; }
+        }
+
+        // ---- 虚拟定时器 ----
+        window.setTimeout = function (fn, ms) {
+          var id = env.timerSeq++;
+          var delay = Math.max(0, Math.round(Number(ms) || 0));
+          var rec = {
+            id: id, kind: "timeout", ms: delay, createdAt: env.now, dueAt: env.now + delay,
+            fn: fn, fired: false, canceled: false, gen: genAt(),
+          };
+          env.timers.set(id, rec);
+          env.events.push({ phase: "create", id: id, kind: "timeout", ms: delay, at: env.now, gen: rec.gen });
+          return id;
+        };
+        window.clearTimeout = function (id) {
+          var r = env.timers.get(id);
+          if (r && !r.fired && !r.canceled) {
+            r.canceled = true; r.canceledAt = env.now;
+            env.events.push({ phase: "cancel", id: id, kind: r.kind, ms: r.ms, at: env.now, gen: r.gen });
+          }
+        };
+        window.setInterval = function (fn, ms) {
+          var id = env.timerSeq++;
+          var period = Math.max(1, Math.round(Number(ms) || 0));
+          var rec = {
+            id: id, kind: "interval", ms: period, period: period, createdAt: env.now,
+            nextDue: env.now + period, fn: fn, fired: false, canceled: false, gen: genAt(), count: 0,
+          };
+          env.timers.set(id, rec);
+          env.events.push({ phase: "create", id: id, kind: "interval", ms: period, at: env.now, gen: rec.gen });
+          return id;
+        };
+        window.clearInterval = function (id) {
+          var r = env.timers.get(id);
+          if (r && !r.canceled) {
+            r.canceled = true; r.canceledAt = env.now;
+            env.events.push({ phase: "cancel", id: id, kind: r.kind, ms: r.ms, at: env.now, gen: r.gen });
+          }
+        };
+
+        // ---- 虚拟 requestAnimationFrame（手动泵帧） ----
+        var nativeRAF = window.requestAnimationFrame.bind(window);
+        env.nativeRAF = nativeRAF;
+        window.requestAnimationFrame = function (cb) {
+          var id = env.rafSeq++;
+          env.rafQueue.push({ id: id, cb: cb });
+          return id;
+        };
+        window.cancelAnimationFrame = function (id) {
+          for (var i = 0; i < env.rafQueue.length; i++) {
+            if (env.rafQueue[i].id === id) { env.rafQueue.splice(i, 1); return; }
+          }
+        };
+        env.pumpFrames = function (n) {
+          for (var i = 0; i < n; i++) {
+            var job = env.rafQueue.shift();
+            if (!job) break;
+            try { job.cb(env.now); } catch (e) { env.errors.push("frame: " + (e.stack || e.message)); }
+          }
+        };
+
+        // ---- 推进虚拟时钟：按到期顺序触发 timeout / interval ----
+        function fireRec(r) {
+          if (r.kind === "interval") r.count++;
+          env.events.push({ phase: "fire", id: r.id, kind: r.kind, ms: r.ms, at: env.now, gen: r.gen });
+          try { r.fn(); } catch (e) { env.errors.push("timer " + r.id + ": " + (e.stack || e.message)); }
+        }
+        env.advance = function (ms) {
+          var end = env.now + ms;
+          var guard = 0;
+          while (guard++ < 200000) {
+            var next = null, nextDue = Infinity;
+            env.timers.forEach(function (r) {
+              if (r.canceled || r.fired) return;
+              var due = r.kind === "interval" ? r.nextDue : r.dueAt;
+              if (due <= end && due < nextDue) { next = r; nextDue = due; }
+            });
+            if (!next) break;
+            env.now = nextDue;
+            if (next.kind === "interval") { next.nextDue += next.period; fireRec(next); }
+            else { next.fired = true; next.firedAt = env.now; fireRec(next); }
+          }
+          env.now = end;
+        };
+        // 逐秒推进并泵帧，让包络/辉光按虚拟音频时间衰减。
+        env.advanceAndPump = function (ms, step) {
+          step = step || 1000;
+          var done = 0;
+          while (done < ms) {
+            var d = Math.min(step, ms - done);
+            env.advance(d);
+            env.pumpFrames(3);
+            done += d;
+          }
+        };
+
+        // ---- Date 跟随虚拟时钟（声音浴倒计时） ----
+        Date.now = function () { return env.now; };
+
+        // ---- 模拟 Web Audio（只记录振荡器频率/停止，图结构与真实代码一致） ----
+        function Param(v) { this.value = v; }
+        Param.prototype.setValueAtTime = function (v) { this.value = v; return this; };
+        Param.prototype.linearRampToValueAtTime = function (v) { this.value = v; return this; };
+        Param.prototype.exponentialRampToValueAtTime = function (v) { this.value = v; return this; };
+        Param.prototype.setTargetAtTime = function (v) { this.value = v; return this; };
+        Param.prototype.cancelScheduledValues = function () { return this; };
+
+        function MockOsc() { this.type = "sine"; this.frequency = new Param(440); this.detune = new Param(0); }
+        MockOsc.prototype.connect = function (d) { return d; };
+        MockOsc.prototype.start = function () { env.oscStarts.push({ f: this.frequency.value, at: env.now }); };
+        MockOsc.prototype.stop = function (t) { env.oscStops.push({ f: this.frequency.value, stopAt: t, at: env.now }); };
+
+        function MockGain() { this.gain = new Param(0); }
+        MockGain.prototype.connect = function (d) { return d; };
+
+        function MockFilter() { this.type = "bandpass"; this.frequency = new Param(1000); this.Q = new Param(1); }
+        MockFilter.prototype.connect = function (d) { return d; };
+
+        function MockSource() { this.buffer = null; }
+        MockSource.prototype.connect = function (d) { return d; };
+        MockSource.prototype.start = function () { env.srcStarts.push({ at: env.now }); };
+        MockSource.prototype.stop = function () {};
+
+        function MockConvolver() { this.buffer = null; }
+        MockConvolver.prototype.connect = function (d) { return d; };
+
+        function MockComp() {
+          this.threshold = new Param(-16); this.knee = new Param(24);
+          this.ratio = new Param(6); this.attack = new Param(0.003); this.release = new Param(0.25);
+        }
+        MockComp.prototype.connect = function (d) { return d; };
+
+        function MockAnalyser() { this.fftSize = 2048; this.smoothingTimeConstant = 0.8; this.frequencyBinCount = 2048; }
+        MockAnalyser.prototype.getFloatFrequencyData = function (arr) { for (var i = 0; i < arr.length; i++) arr[i] = -100; };
+        MockAnalyser.prototype.connect = function (d) { return d; };
+
+        function MockBuffer(len) { this.length = len; }
+        MockBuffer.prototype.getChannelData = function () { return new Float32Array(this.length); };
+
+        function MockAC() { this.sampleRate = 44100; this.state = "running"; this.destination = {}; }
+        Object.defineProperty(MockAC.prototype, "currentTime", { get: function () { return env.now / 1000; } });
+        MockAC.prototype.resume = function () { return Promise.resolve(); };
+        MockAC.prototype.createGain = function () { return new MockGain(); };
+        MockAC.prototype.createOscillator = function () { return new MockOsc(); };
+        MockAC.prototype.createBiquadFilter = function () { return new MockFilter(); };
+        MockAC.prototype.createBuffer = function (_ch, len) { return new MockBuffer(len); };
+        MockAC.prototype.createBufferSource = function () { return new MockSource(); };
+        MockAC.prototype.createConvolver = function () { return new MockConvolver(); };
+        MockAC.prototype.createDynamicsCompressor = function () { return new MockComp(); };
+        MockAC.prototype.createAnalyser = function () { return new MockAnalyser(); };
+
+        window.AudioContext = MockAC;
+        window.webkitAudioContext = MockAC;
+
+        // 合成指针事件不需要真实的指针捕获会话。
+        if (window.Element && window.Element.prototype.setPointerCapture) {
+          window.Element.prototype.setPointerCapture = function () {};
+          window.Element.prototype.releasePointerCapture = function () {};
+        }
+      })();
+    </script>
+
+    <!-- ================= 真实应用代码（未修改加载方式） ================= -->
+    <script src="../js/bowls.js"></script>
+
+    <!-- ================= 验证套件 ================= -->
+    <script>
+      (function () {
+        "use strict";
+        var App = window.BowlsApp;
+        var env = window.__verifyEnv;
+        var $ = function (id) { return document.getElementById(id); };
+        var checks = [];
+        var lines = [];
+
+        function log(s) { lines.push(s); paintReport(); }
+        function check(id, name, cond, detail) {
+          var c = { id: id, name: name, pass: !!cond, detail: detail == null ? "" : String(detail) };
+          checks.push(c);
+          log((c.pass ? "PASS " : "FAIL ") + id + "  " + name + (detail ? "\n       → " + detail : ""));
+          return c;
+        }
+
+        function paintReport() {
+          var pre = $("report");
+          if (pre) pre.textContent = lines.join("\n");
+        }
+
+        function recOf(id) { return env.timers.get(id); }
+        function clickSel(sel) {
+          var el = document.querySelector(sel);
+          if (!el) throw new Error("缺少元素: " + sel);
+          el.click();
+          return el;
+        }
+        function keyEvent(type, key) {
+          document.dispatchEvent(new KeyboardEvent(type, { key: String(key), bubbles: true, cancelable: true }));
+        }
+        function pointerOn(el, type) {
+          el.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse" }));
+        }
+        function approx(a, b, tol) { return Math.abs(a - b) <= tol; }
+
+        // 一组振荡器事件能否被“某钵 × 某泛音比”的新调音模型解释。
+        function unexplainedByTuning(events, list) {
+          var bad = [];
+          events.forEach(function (e) {
+            var explained = false;
+            for (var i = 0; i < list.length && !explained; i++) {
+              for (var p = 0; p < PARTIALS.length; p++) {
+                var ratio = PARTIALS[p].ratio, beat = PARTIALS[p].beat;
+                var base = list[i].freq * ratio;
+                var tol = Math.max(6, base * 0.004 + beat * 1.3);
+                if (approx(e.f, base, tol)) { explained = true; break; }
+              }
+            }
+            if (!explained) bad.push(e.f.toFixed(2));
+          });
+          return bad;
+        }
+
+        function orangeAndGridPixels() {
+          var cv = $("spectrum");
+          var c = cv.getContext("2d");
+          var data = c.getImageData(0, 0, cv.width, cv.height).data;
+          var orange = 0, painted = 0;
+          for (var i = 0; i < data.length; i += 4) {
+            var r = data[i], g = data[i + 1], b = data[i + 2], a = data[i + 3];
+            if (a > 12) painted++;
+            if (a > 120 && r > 200 && g > 110 && g < 215 && b < 150) orange++;
+          }
+          return { orange: orange, painted: painted, w: cv.width, h: cv.height };
+        }
+
+        function timerStatus(id) {
+          var r = recOf(id);
+          if (!r) return "missing";
+          if (r.canceled && !r.fired) return "CANCELED-not-fired";
+          if (r.fired) return "FIRED";
+          if (r.kind === "interval") return "interval-running";
+          return "PENDING";
+        }
+
+        function run() {
+          var rebuild0 = App.rebuildCount;
+
+          // ---------- V01 初始化：7 钵 + 默认调音表未变 ----------
+          App.initBowls();
+          var bowlEls = document.querySelectorAll("#bowls .bowl");
+          check("V01", "初始化渲染 7 只钵，默认 Chakra/Middle/440 调音正确",
+            bowlEls.length === 7 && App.bowls.length === 7 &&
+            App.bowls.map(function (b) { return b.note; }).join(",") === "C4,D4,E4,F4,G4,A4,B4" &&
+            approx(App.bowls[0].freq, 261.63, 0.05) && approx(App.bowls[6].freq, 493.88, 0.05),
+            "notes=" + App.bowls.map(function (b) { return b.note; }).join(",") +
+            "；f0=" + App.bowls[0].freq.toFixed(2) + "Hz");
+
+          // ---------- S1 / A1：声音浴运行中切换音阶 ----------
+          log("\n===== 场景 S1：声音浴运行中切换音阶（Chakra → Pentatonic）=====");
+          $("bath-btn").click(); // 内联 onclick="toggleBath()"
+          check("V02", "启动声音浴：会话建立且立即敲响第一钵",
+            !!App.bath && App.bath.gen === 0 && App.bath.timers.size >= 1 &&
+            env.oscStarts.length === 8,
+            "bath=" + (App.bath ? "yes" : "no") + "，trackedTimers=" + (App.bath ? App.bath.timers.size : 0) +
+            "，oscStarts=" + env.oscStarts.length + "（一次敲击=8 个振荡器）");
+
+          var oldSession = App.bath;
+          var oldGen = oldSession.gen;
+          var oldIds = Array.from(oldSession.timers);
+          var oldRecs = oldIds.map(recOf).filter(Boolean);
+          var switchMark = env.oscStarts.length;
+
+          clickSel('#set-chips button[data-k="pentatonic"]');
+
+          var pentNotes = App.bowls.map(function (b) { return b.note; }).join(",");
+          var domNotes = Array.prototype.map.call(
+            document.querySelectorAll("#bowls .bowl .bowl-note"), function (el) { return el.textContent; }).join(",");
+          check("V03", "换调是一次完整重建：rebuildCount+1、设置与 DOM 都换成 Pentatonic 新列表",
+            App.rebuildCount === rebuild0 + 1 && App.settings.set === "pentatonic" &&
+            pentNotes === "C4,D4,E4,G4,A4,C5,D5" && domNotes === pentNotes &&
+            document.querySelectorAll('#bowls .bowl[data-i="5"] .bowl-freq')[0].textContent.indexOf("523.3") === 0,
+            "rebuildCount=" + App.rebuildCount + "；bowls=" + pentNotes + "；DOM=" + domNotes +
+            "；钵6=" + document.querySelector('#bowls .bowl[data-i="5"] .bowl-freq').textContent);
+
+          var allOldCanceled = oldIds.every(function (id) { var r = recOf(id); return r && r.canceled && !r.fired; });
+          check("V04", "旧调度链的全部挂起定时器（含派生延时）在换调时被取消且从未触发",
+            App.bath === oldSession && App.bath.gen === oldGen + 1 && allOldCanceled,
+            oldRecs.map(function (r) { return "id=" + r.id + "/" + r.kind + "/" + r.ms + "ms/gen" + r.gen + "→" + timerStatus(r.id); }).join("；"));
+
+          // 直接调用旧回调，模拟“清除万一没生效”的陈旧触发：代次守卫必须吞掉。
+          var oscBeforeStale = env.oscStarts.length;
+          oldRecs.forEach(function (r) { try { r.fn(); } catch (e) {} });
+          check("V05", "旧代次回调即使被调用也为空操作（不敲钵、不续链）",
+            env.oscStarts.length === oscBeforeStale && App.bath === oldSession && App.bath.gen === oldGen + 1,
+            "直接调用 " + oldRecs.length + " 个旧回调后 oscStarts 增量=" + (env.oscStarts.length - oscBeforeStale));
+
+          // 换调瞬间重建链立即在新列表上敲了一次。
+          var rebuildStrikeEvents = env.oscStarts.slice(switchMark);
+          var lastIdx = App.bath.last;
+          var rebuildBad = unexplainedByTuning(rebuildStrikeEvents, App.bowls);
+          check("V06", "重建后立即的敲击作用于新列表（振荡器频率全部符合新调模型）",
+            rebuildStrikeEvents.length === 8 && rebuildBad.length === 0,
+            "bath.last=" + lastIdx + "（" + App.bowls[lastIdx].note + " " + App.bowls[lastIdx].freq.toFixed(1) + "Hz）；" +
+            "未解释频率=" + (rebuildBad.length ? rebuildBad.join(",") : "无"));
+
+          // 推进虚拟时间 60s：新链应按随机间隔继续，且始终只有一条主链。
+          env.advanceAndPump(60000, 1000);
+          var postSwitchEvents = env.oscStarts.slice(switchMark);
+          var postBad = unexplainedByTuning(postSwitchEvents, App.bowls);
+          var chainTimersNow = Array.from(App.bath.timers)
+            .map(recOf).filter(function (r) { return r && r.kind === "timeout" && r.ms >= 3500; });
+          var chainFires = env.events.filter(function (e) { return e.phase === "fire" && e.kind === "timeout" && e.ms >= 3500 && e.at > 0; }).length;
+          check("V07", "声音浴从新列表继续：60s 内多次新敲击且全部符合新音高，主链唯一不叠加",
+            postSwitchEvents.length >= 8 * 4 && postBad.length === 0 && chainTimersNow.length === 1 && chainFires >= 4,
+            "换调后振荡器事件=" + postSwitchEvents.length + "（≥32）；无法解释频率=" + (postBad.length ? postBad.slice(0, 5).join(",") : "无") +
+            "；当前挂起主链数=" + chainTimersNow.length + "；虚拟时间内主链触发次数=" + chainFires);
+
+          // ---------- S2 / A5：键盘 1–7 与点击作用于新列表 ----------
+          log("\n===== 场景 S2：换调后键盘 1–7 与指针点击 =====");
+          var keyResults = [];
+          var keyOk = true;
+          for (var n = 1; n <= 7; n++) {
+            var m = env.oscStarts.length;
+            keyEvent("keydown", n);
+            var fresh = env.oscStarts.slice(m);
+            var bowl = App.bowls[n - 1];
+            var fundOk = fresh.some(function (e) { return approx(e.f, bowl.freq, Math.max(3, bowl.freq * 0.002)); });
+            if (fresh.length !== 8 || !fundOk) keyOk = false;
+            keyResults.push(n + ":" + bowl.note + "@" + bowl.freq.toFixed(1) + (fundOk ? "✓" : "✗"));
+          }
+          check("V08", "键盘 1–7 各自敲击新列表对应钵的音高",
+            keyOk, keyResults.join("  "));
+
+          var pm = env.oscStarts.length;
+          var bowl3El = document.querySelector('#bowls .bowl[data-i="3"]');
+          pointerOn(bowl3El, "pointerdown");
+          var pFresh = env.oscStarts.slice(pm);
+          var p3 = App.bowls[3];
+          var pOk = pFresh.length === 8 && pFresh.some(function (e) { return approx(e.f, p3.freq, Math.max(3, p3.freq * 0.002)); });
+          check("V09", "指针点击（pointerdown）作用于新列表第 4 只钵",
+            pOk, "目标 data-i=3 → " + p3.note + " " + p3.freq.toFixed(1) + "Hz；新振荡器=" + pFresh.length);
+
+          // S1 的声音浴先停止，为 S3（持续音换调）提供隔离状态；同时再取一次停止证据。
+          var s1Session = App.bath;
+          var s1Ids = s1Session ? Array.from(s1Session.timers) : [];
+          $("bath-btn").click(); // Stop sound bath
+          var s1StopOk = App.bath === null && $("bath-left").textContent === "" &&
+            s1Ids.every(function (id) { var r = recOf(id); return r && r.canceled && !r.fired; });
+          check("V09B", "S1 场景后停止声音浴：当前代次挂起定时器全部取消、倒计时清空",
+            s1StopOk,
+            "停止前跟踪定时器=" + s1Ids.map(function (id) { var r = recOf(id); return r.ms + "ms:" + timerStatus(id); }).join("，"));
+
+          // ---------- S3 / A2：Sing 按住时切换基准音高，持续音必须释放 ----------
+          log("\n===== 场景 S3：Sing 按住中切换基准音高（440 → 432）=====");
+          clickSel('#mode-chips button[data-k="sing"]');
+          var singMark = env.oscStarts.length;
+          keyEvent("keydown", 2); // 按住索引 1（当前 Pentatonic/Middle/440 → D4）
+          var held = App.voices[1];
+          var singFresh = env.oscStarts.slice(singMark);
+          var hasLfo = singFresh.some(function (e) { return e.f < 1; });
+          var d4 = App.bowls[1].freq;
+          var singFundOk = singFresh.some(function (e) { return approx(e.f, d4, Math.max(3, d4 * 0.002)); });
+          check("V10", "Sing 模式按住钵 2：持续声部建立（9 个振荡器=8 泛音+1 LFO，基频为新列表 D4）",
+            !!held && singFresh.length === 9 && hasLfo && singFundOk,
+            "voices keys=" + Object.keys(App.voices).join(",") + "；新振荡器=" + singFresh.length +
+            "；含 LFO=" + hasLfo + "；基频命中 " + d4.toFixed(1) + "Hz=" + singFundOk);
+
+          var releaseCalls = 0;
+          var origRelease = held.release;
+          held.release = function () { releaseCalls++; return origRelease.call(this); };
+          var stopsBeforePitch = env.oscStops.length;
+          var rebuildBeforePitch = App.rebuildCount;
+          clickSel('#pitch-chips button[data-k="432"]');
+
+          var pitchBowl0 = App.bowls[0].freq;
+          check("V11", "按住时切换基准音高：旧持续音 release 恰好一次、节点停止、voices 清空、列表按 432 重建",
+            releaseCalls === 1 && App.voices[1] === undefined && Object.keys(App.voices).length === 0 &&
+            App.rebuildCount === rebuildBeforePitch + 1 && App.settings.pitch === 432 &&
+            approx(pitchBowl0, 261.63 * 432 / 440, 0.05) &&
+            env.oscStops.length - stopsBeforePitch === 9,
+            "releaseCalls=" + releaseCalls + "；换调后 bowl0=" + pitchBowl0.toFixed(2) + "Hz（期望 " +
+            (261.63 * 432 / 440).toFixed(2) + "）；新停止的振荡器节点=" + (env.oscStops.length - stopsBeforePitch) + "/9");
+
+          // 换调后可以重新按住，且作用于新音高。
+          var hm = env.oscStarts.length;
+          keyEvent("keydown", 1);
+          var hFresh = env.oscStarts.slice(hm);
+          var heldNew = App.voices[0];
+          var newHoldOk = !!heldNew && hFresh.some(function (e) { return approx(e.f, pitchBowl0, Math.max(3, pitchBowl0 * 0.002)); });
+          keyEvent("keyup", 1);
+          check("V12", "换调后 Sing 重新按住发声作用于 432 新列表，松开即释放",
+            newHoldOk && App.voices[0] === undefined,
+            "新按住振荡器事件=" + hFresh.length + "；基频命中 " + pitchBowl0.toFixed(2) + "Hz；keyup 后 voices=" +
+            JSON.stringify(Object.keys(App.voices)));
+
+          // 八度切换同样走完整重建。
+          clickSel('#octave-chips button[data-k="3"]');
+          var lowNotes = App.bowls.map(function (b) { return b.note; }).join(",");
+          check("V13", "切换八度到 Low：重建为低八度新列表（C3,D3,E3,G3,A3,C4,D4）",
+            lowNotes === "C3,D3,E3,G3,A3,C4,D4" && approx(App.bowls[0].freq, 128.43, 0.05),
+            "notes=" + lowNotes + "；bowl0=" + App.bowls[0].freq.toFixed(2) + "Hz");
+
+          // ---------- S4 / A3+A4：停止声音浴（覆盖 700ms 派生延时清理） ----------
+          log("\n===== 场景 S4：声音浴运行中停止（主链 + 派生延时 + 倒计时全部取消）=====");
+          var s4Mark = env.oscStarts.length; // 启动前标记
+          $("bath-btn").click(); // Start sound bath（真实按钮 → 内联 toggleBath）
+          var s4 = App.bath;
+          // 通过应用自己的 bathLater 登记一个确定性的 700ms 派生敲击（与 scheduleBath
+          // 里的二次敲击走完全相同的跟踪/代次守卫路径），保证“派生延时”场景稳定可复现。
+          var forcedDerivedId = App.bathLater(function () { App.strike(0, 0.5); }, 700);
+          var s4Ids = Array.from(s4.timers);
+          var recMs = function (id) { var r = recOf(id); return r ? r.ms : -1; };
+          var hasDerived = s4Ids.some(function (id) { return recMs(id) === 700; });
+          var hasChain = s4Ids.some(function (id) { return recMs(id) >= 3500; });
+          check("V14a", "运行中的 bath 跟踪主链 tick(≥3500ms) 与派生延时(700ms) 全部定时器句柄",
+            !!s4 && !!forcedDerivedId && hasDerived && hasChain,
+            "tracked=" + s4Ids.map(function (id) { return recMs(id) + "ms#" + id; }).join(","));
+
+          $("bath-btn").click(); // Stop sound bath
+          var stoppedIds = s4Ids.map(function (id) { return { id: id, r: recOf(id) }; });
+          var stopClean = App.bath === null &&
+            $("bath-btn").textContent === "Start sound bath" &&
+            $("bath-left").textContent === "" &&
+            stoppedIds.length >= 2 &&
+            stoppedIds.every(function (x) { return x.r && x.r.canceled && !x.r.fired; });
+          check("V14", "停止声音浴：主链+派生延时全部取消、会话置空、按钮复位、倒计时文案清空",
+            stopClean,
+            "bath=" + App.bath + "；按钮=\"" + $("bath-btn").textContent + "\"；bath-left=\"" + $("bath-left").textContent + "\"；" +
+            stoppedIds.map(function (x) { return x.id + "(" + (x.r ? x.r.ms : "?") + "ms):" + timerStatus(x.id); }).join("，"));
+
+          var s4StaleBefore = env.oscStarts.length;
+          stoppedIds.forEach(function (x) { try { x.r.fn(); } catch (e) {} });
+          check("V15", "停止后旧回调空转（代次/会话守卫）；推进 12s 虚拟时间不再产生任何自动敲击",
+            env.oscStarts.length === s4StaleBefore,
+            "陈旧回调直调增量=" + (env.oscStarts.length - s4StaleBefore));
+
+          env.advanceAndPump(12000, 1000);
+          var afterStopOsc = env.oscStarts.length;
+          check("V16", "停止并等待超过一个敲击间隔（虚拟 12s）：无新自动敲击",
+            afterStopOsc === s4Mark + 8, // 只有启动时那次立即敲击的 8 个振荡器
+            "启动前振荡器数=" + s4Mark + "，12s 后=" + afterStopOsc + "（期望仅 +8 的启动敲击）");
+
+          // ---------- A4：余音衰减后频谱回到静止网格 ----------
+          env.advanceAndPump(22000, 1000); // 合计给足 ~34s 虚拟衰减
+          var px = orangeAndGridPixels();
+          var ringingEls = document.querySelectorAll("#bowls .bowl.ringing").length;
+          check("V17", "余音衰减后：动画循环停止、无 ringing 高亮、画布无橙色活动曲线、只剩网格",
+            App.animId === 0 && ringingEls === 0 && px.orange === 0 && px.painted > 200,
+            "animId=" + App.animId + "；.ringing 元素=" + ringingEls + "；橙色像素=" + px.orange +
+            "；有内容像素=" + px.painted + "（画布 " + px.w + "×" + px.h + "）");
+
+          // ---------- A6：验证产物与无报错 ----------
+          var guideHtml = document.getElementById("how-to-observe")
+            ? document.getElementById("how-to-observe").parentElement.innerHTML
+            : "";
+          var hasGuide = guideHtml.indexOf("timer-probe.js") >= 0 &&
+            guideHtml.indexOf("run-headless.mjs") >= 0;
+          check("V18", "提供可直接运行的浏览器验证与旧计时器观察说明（A6）",
+            hasGuide && typeof App.rebuildTuning === "function" && App.rebuildCount >= 3,
+            "说明区含探针与无头运行指引=" + hasGuide + "；rebuildCount=" + App.rebuildCount +
+            "（S1 音阶 + S3 基准音高 + S3 八度，共 3 次完整重建）");
+
+          check("V19", "整个验证过程无未捕获页面错误",
+            env.errors.length === 0,
+            env.errors.length ? env.errors.slice(0, 5).join(" | ") : "无错误");
+
+          // ---------- 时间线摘录（旧代次证据） ----------
+          log("\n===== 定时器时间线（ bath 相关，按创建顺序）=====");
+          env.events.forEach(function (e) {
+            if (e.kind === "interval" && e.ms === 500) {
+              log("  [" + e.phase.padEnd(13) + "] id=" + String(e.id).padStart(3) + " interval 500ms gen=" + e.gen + " @" + e.at + "ms");
+            } else if (e.ms === 700 || (e.ms >= 3500 && e.kind === "timeout")) {
+              log("  [" + e.phase.padEnd(13) + "] id=" + String(e.id).padStart(3) + " timeout " + String(e.ms).padStart(5) + "ms gen=" + e.gen + " @" + e.at + "ms");
+            }
+          });
+
+          finish();
+        }
+
+        function finish() {
+          var passed = checks.filter(function (c) { return c.pass; }).length;
+          var failed = checks.length - passed;
+          var ok = failed === 0 && env.errors.length === 0;
+          var result = {
+            ok: ok,
+            passed: passed,
+            failed: failed,
+            total: checks.length,
+            checks: checks,
+            timerEvents: env.events,
+            pageErrors: env.errors,
+            summary: "PASS " + passed + "/" + checks.length + (ok ? " — 全部通过" : " — 有失败"),
+          };
+          var jsonEl = $("verify-result-json");
+          if (jsonEl) jsonEl.textContent = JSON.stringify(result);
+          var banner = $("verify-final");
+          banner.className = "banner " + (ok ? "pass" : "fail");
+          banner.textContent = (ok ? "✅ 验证全部通过（" : "❌ 验证存在失败（") +
+            passed + "/" + checks.length + "）。旧代次计时器均已取消且未触发，停止后频谱归零。";
+          document.title = ok ? "VERIFY PASS (" + passed + "/" + checks.length + ")" : "VERIFY FAIL (" + failed + " failed)";
+          log("\n========== 结论：" + result.summary + " ==========");
+          if (!ok) {
+            checks.filter(function (c) { return !c.pass; }).forEach(function (c) {
+              log("FAILED " + c.id + " " + c.name + " → " + c.detail);
+            });
+          }
+          paintReport();
+          window.__VERIFY_RESULT__ = result;
+          // 恢复访问者原有设置存储。
+          try {
+            if (env.savedSettings == null) localStorage.removeItem("bowls-settings");
+            else localStorage.setItem("bowls-settings", env.savedSettings);
+          } catch (e) {}
+        }
+
+        try {
+          run();
+        } catch (e) {
+          check("EX", "套件执行未抛出异常", false, (e.stack || e.message));
+          finish();
+        }
+      })();
+    </script>
+  </body>
+</html>

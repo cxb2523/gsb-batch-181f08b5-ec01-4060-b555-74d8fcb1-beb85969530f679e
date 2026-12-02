@@ -1,0 +1,1354 @@
+{
+  "ok": true,
+  "passed": 21,
+  "failed": 0,
+  "total": 21,
+  "checks": [
+    {
+      "id": "V01",
+      "name": "初始化渲染 7 只钵，默认 Chakra/Middle/440 调音正确",
+      "pass": true,
+      "detail": "notes=C4,D4,E4,F4,G4,A4,B4；f0=261.63Hz"
+    },
+    {
+      "id": "V02",
+      "name": "启动声音浴：会话建立且立即敲响第一钵",
+      "pass": true,
+      "detail": "bath=yes，trackedTimers=1，oscStarts=8（一次敲击=8 个振荡器）"
+    },
+    {
+      "id": "V03",
+      "name": "换调是一次完整重建：rebuildCount+1、设置与 DOM 都换成 Pentatonic 新列表",
+      "pass": true,
+      "detail": "rebuildCount=1；bowls=C4,D4,E4,G4,A4,C5,D5；DOM=C4,D4,E4,G4,A4,C5,D5；钵6=523.3 Hz"
+    },
+    {
+      "id": "V04",
+      "name": "旧调度链的全部挂起定时器（含派生延时）在换调时被取消且从未触发",
+      "pass": true,
+      "detail": "id=2/timeout/6763ms/gen0→CANCELED-not-fired"
+    },
+    {
+      "id": "V05",
+      "name": "旧代次回调即使被调用也为空操作（不敲钵、不续链）",
+      "pass": true,
+      "detail": "直接调用 1 个旧回调后 oscStarts 增量=0"
+    },
+    {
+      "id": "V06",
+      "name": "重建后立即的敲击作用于新列表（振荡器频率全部符合新调模型）",
+      "pass": true,
+      "detail": "bath.last=5（C5 523.3Hz）；未解释频率=无"
+    },
+    {
+      "id": "V07",
+      "name": "声音浴从新列表继续：60s 内多次新敲击且全部符合新音高，主链唯一不叠加",
+      "pass": true,
+      "detail": "换调后振荡器事件=80（≥32）；无法解释频率=无；当前挂起主链数=1；虚拟时间内主链触发次数=9"
+    },
+    {
+      "id": "V08",
+      "name": "键盘 1–7 各自敲击新列表对应钵的音高",
+      "pass": true,
+      "detail": "1:C4@261.6✓  2:D4@293.7✓  3:E4@329.6✓  4:G4@392.0✓  5:A4@440.0✓  6:C5@523.3✓  7:D5@587.3✓"
+    },
+    {
+      "id": "V09",
+      "name": "指针点击（pointerdown）作用于新列表第 4 只钵",
+      "pass": true,
+      "detail": "目标 data-i=3 → G4 392.0Hz；新振荡器=8"
+    },
+    {
+      "id": "V09B",
+      "name": "S1 场景后停止声音浴：当前代次挂起定时器全部取消、倒计时清空",
+      "pass": true,
+      "detail": "停止前跟踪定时器=5462ms:CANCELED-not-fired"
+    },
+    {
+      "id": "V10",
+      "name": "Sing 模式按住钵 2：持续声部建立（9 个振荡器=8 泛音+1 LFO，基频为新列表 D4）",
+      "pass": true,
+      "detail": "voices keys=1；新振荡器=9；含 LFO=true；基频命中 293.7Hz=true"
+    },
+    {
+      "id": "V11",
+      "name": "按住时切换基准音高：旧持续音 release 恰好一次、节点停止、voices 清空、列表按 432 重建",
+      "pass": true,
+      "detail": "releaseCalls=1；换调后 bowl0=256.87Hz（期望 256.87）；新停止的振荡器节点=9/9"
+    },
+    {
+      "id": "V12",
+      "name": "换调后 Sing 重新按住发声作用于 432 新列表，松开即释放",
+      "pass": true,
+      "detail": "新按住振荡器事件=9；基频命中 256.87Hz；keyup 后 voices=[]"
+    },
+    {
+      "id": "V13",
+      "name": "切换八度到 Low：重建为低八度新列表（C3,D3,E3,G3,A3,C4,D4）",
+      "pass": true,
+      "detail": "notes=C3,D3,E3,G3,A3,C4,D4；bowl0=128.43Hz"
+    },
+    {
+      "id": "V14a",
+      "name": "运行中的 bath 跟踪主链 tick(≥3500ms) 与派生延时(700ms) 全部定时器句柄",
+      "pass": true,
+      "detail": "tracked=6782ms#15,700ms#16"
+    },
+    {
+      "id": "V14",
+      "name": "停止声音浴：主链+派生延时全部取消、会话置空、按钮复位、倒计时文案清空",
+      "pass": true,
+      "detail": "bath=null；按钮=\"Start sound bath\"；bath-left=\"\"；15(6782ms):CANCELED-not-fired，16(700ms):CANCELED-not-fired"
+    },
+    {
+      "id": "V15",
+      "name": "停止后旧回调空转（代次/会话守卫）；推进 12s 虚拟时间不再产生任何自动敲击",
+      "pass": true,
+      "detail": "陈旧回调直调增量=0"
+    },
+    {
+      "id": "V16",
+      "name": "停止并等待超过一个敲击间隔（虚拟 12s）：无新自动敲击",
+      "pass": true,
+      "detail": "启动前振荡器数=170，12s 后=178（期望仅 +8 的启动敲击）"
+    },
+    {
+      "id": "V17",
+      "name": "余音衰减后：动画循环停止、无 ringing 高亮、画布无橙色活动曲线、只剩网格",
+      "pass": true,
+      "detail": "animId=0；.ringing 元素=0；橙色像素=0；有内容像素=550（画布 671×110）"
+    },
+    {
+      "id": "V18",
+      "name": "提供可直接运行的浏览器验证与旧计时器观察说明（A6）",
+      "pass": true,
+      "detail": "说明区含探针与无头运行指引=true；rebuildCount=3（S1 音阶 + S3 基准音高 + S3 八度，共 3 次完整重建）"
+    },
+    {
+      "id": "V19",
+      "name": "整个验证过程无未捕获页面错误",
+      "pass": true,
+      "detail": "无错误"
+    }
+  ],
+  "timerEvents": [
+    {
+      "phase": "create",
+      "id": 1,
+      "kind": "interval",
+      "ms": 500,
+      "at": 0,
+      "gen": 0
+    },
+    {
+      "phase": "create",
+      "id": 2,
+      "kind": "timeout",
+      "ms": 6763,
+      "at": 0,
+      "gen": 0
+    },
+    {
+      "phase": "cancel",
+      "id": 2,
+      "kind": "timeout",
+      "ms": 6763,
+      "at": 0,
+      "gen": 0
+    },
+    {
+      "phase": "cancel",
+      "id": 1,
+      "kind": "interval",
+      "ms": 500,
+      "at": 0,
+      "gen": 0
+    },
+    {
+      "phase": "create",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 0,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 4,
+      "kind": "timeout",
+      "ms": 8252,
+      "at": 0,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 1000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 1500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 2000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 2500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 3000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 3500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 4000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 4500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 5000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 5500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 6000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 6500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 7000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 7500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 8000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 4,
+      "kind": "timeout",
+      "ms": 8252,
+      "at": 8252,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 5,
+      "kind": "timeout",
+      "ms": 3911,
+      "at": 8252,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 8500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 9000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 9500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 10000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 10500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 11000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 11500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 12000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 5,
+      "kind": "timeout",
+      "ms": 3911,
+      "at": 12163,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 6,
+      "kind": "timeout",
+      "ms": 5480,
+      "at": 12163,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 12500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 13000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 13500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 14000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 14500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 15000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 15500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 16000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 16500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 17000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 17500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 6,
+      "kind": "timeout",
+      "ms": 5480,
+      "at": 17643,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 7,
+      "kind": "timeout",
+      "ms": 6661,
+      "at": 17643,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 18000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 18500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 19000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 19500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 20000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 20500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 21000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 21500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 22000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 22500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 23000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 23500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 24000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 7,
+      "kind": "timeout",
+      "ms": 6661,
+      "at": 24304,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 8,
+      "kind": "timeout",
+      "ms": 3633,
+      "at": 24304,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 24500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 25000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 25500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 26000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 26500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 27000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 27500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 8,
+      "kind": "timeout",
+      "ms": 3633,
+      "at": 27937,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 9,
+      "kind": "timeout",
+      "ms": 8756,
+      "at": 27937,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 28000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 28500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 29000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 29500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 30000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 30500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 31000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 31500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 32000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 32500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 33000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 33500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 34000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 34500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 35000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 35500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 36000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 36500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 9,
+      "kind": "timeout",
+      "ms": 8756,
+      "at": 36693,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 10,
+      "kind": "timeout",
+      "ms": 8582,
+      "at": 36693,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 37000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 37500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 38000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 38500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 39000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 39500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 40000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 40500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 41000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 41500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 42000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 42500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 43000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 43500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 44000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 44500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 45000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 10,
+      "kind": "timeout",
+      "ms": 8582,
+      "at": 45275,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 11,
+      "kind": "timeout",
+      "ms": 7034,
+      "at": 45275,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 45500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 46000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 46500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 47000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 47500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 48000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 48500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 49000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 49500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 50000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 50500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 51000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 51500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 52000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 11,
+      "kind": "timeout",
+      "ms": 7034,
+      "at": 52309,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 12,
+      "kind": "timeout",
+      "ms": 7434,
+      "at": 52309,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 52500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 53000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 53500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 54000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 54500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 55000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 55500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 56000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 56500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 57000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 57500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 58000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 58500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 59000,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 59500,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 12,
+      "kind": "timeout",
+      "ms": 7434,
+      "at": 59743,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 13,
+      "kind": "timeout",
+      "ms": 5462,
+      "at": 59743,
+      "gen": 1
+    },
+    {
+      "phase": "fire",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 60000,
+      "gen": 1
+    },
+    {
+      "phase": "cancel",
+      "id": 13,
+      "kind": "timeout",
+      "ms": 5462,
+      "at": 60000,
+      "gen": 1
+    },
+    {
+      "phase": "cancel",
+      "id": 3,
+      "kind": "interval",
+      "ms": 500,
+      "at": 60000,
+      "gen": 1
+    },
+    {
+      "phase": "create",
+      "id": 14,
+      "kind": "interval",
+      "ms": 500,
+      "at": 60000,
+      "gen": 0
+    },
+    {
+      "phase": "create",
+      "id": 15,
+      "kind": "timeout",
+      "ms": 6782,
+      "at": 60000,
+      "gen": 0
+    },
+    {
+      "phase": "create",
+      "id": 16,
+      "kind": "timeout",
+      "ms": 700,
+      "at": 60000,
+      "gen": 0
+    },
+    {
+      "phase": "cancel",
+      "id": 15,
+      "kind": "timeout",
+      "ms": 6782,
+      "at": 60000,
+      "gen": 0
+    },
+    {
+      "phase": "cancel",
+      "id": 16,
+      "kind": "timeout",
+      "ms": 700,
+      "at": 60000,
+      "gen": 0
+    },
+    {
+      "phase": "cancel",
+      "id": 14,
+      "kind": "interval",
+      "ms": 500,
+      "at": 60000,
+      "gen": 0
+    }
+  ],
+  "pageErrors": [],
+  "summary": "PASS 21/21 — 全部通过"
+}

@@ -1,4 +1,4 @@
-const CACHE = "tibetan-singing-bowls-v3";
+const CACHE = "tibetan-singing-bowls-v4";
 const ASSETS = [
   "./",
   "index.html",

@@ -7,6 +7,10 @@
   "copyright": "(c) 2026 Olivier Giulieri",
   "author": "Olivier Giulieri (https://evoluteur.github.io/)",
   "license": "MIT",
+  "scripts": {
+    "serve": "node tests/serve.mjs",
+    "verify": "node tests/run-headless.mjs"
+  },
   "keywords": [
     "singing-bowls",
     "tibetan-singing-bowls",

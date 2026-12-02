@@ -30,6 +30,18 @@ The pages are plain HTML, CSS and JavaScript with the Web Audio API, with no dep
 - Three color themes (dark, light and blue) are shared with my other projects.
 - Your tuning, volume and other settings are kept in the browser's local storage.
 
+## Verification
+
+The tuning rebuild (switching scale / octave / reference pitch while the sound
+bath or a held Sing tone is active) has a dependency-free browser verification
+suite in [tests/](tests/README.md): open
+[tests/verify.html](tests/verify.html) directly in a browser — it runs 21
+deterministic checks covering a bath running through a tuning change and a bath
+stop (old timer generations canceled without firing, countdown cleared, spectrum
+back to the idle grid, keyboard 1–7 and clicks on the new list). Or run
+`node tests/run-headless.mjs`. A timer probe for the real `index.html` is
+[tests/timer-probe.js](tests/timer-probe.js).
+
 
 ## Open Source
 
