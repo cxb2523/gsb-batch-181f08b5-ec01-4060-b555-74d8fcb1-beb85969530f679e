@@ -7,8 +7,10 @@ function Scheduler(songObj, barCallback, stepCallback) {
 	let isPatternPlaying = false;
 	let onInnerStopCallback = null;
 	let schedulerId = null;
+	let isRendering = false;
 
 	this.isPlaying = () => isPlaying;
+	this.isRendering = () => isRendering;
 
 	this.stop = () => {
 		stop();
@@ -20,6 +22,11 @@ function Scheduler(songObj, barCallback, stepCallback) {
 	}
 
 	this.playSong = (callback) => {
+		if (isRendering) {
+			showToast("Audio export is in progress");
+			return;
+		}
+
 		stop();
 		onInnerStopCallback = callback;
 
@@ -36,6 +43,11 @@ function Scheduler(songObj, barCallback, stepCallback) {
 	}
 
 	this.playLoop = (callback, barsInLoop) => {
+		if (isRendering) {
+			showToast("Audio export is in progress");
+			return songObj.arrangeStartPoint;
+		}
+
 		stop();
 		onInnerStopCallback = callback;
 
@@ -49,6 +61,11 @@ function Scheduler(songObj, barCallback, stepCallback) {
 	}
 
 	this.playPattern = (callback) => {
+		if (isRendering) {
+			showToast("Audio export is in progress");
+			return;
+		}
+
 		stop();
 		onInnerStopCallback = callback;
 
@@ -70,7 +87,66 @@ function Scheduler(songObj, barCallback, stepCallback) {
 	}
 
 	this.renderSong = (renderLength) => {
+		if (isRendering)
+			return Promise.reject(new Error("Another audio export is already in progress"));
+
 		this.stop();
+		isRendering = true;
+
+		// Keep references to the live objects so they can be restored even if
+		// the offline render throws. The offline chain must never leave
+		// temporary synths/compressor inside songObj.
+		const liveSynths = songObj.synths;
+		const liveCompressor = songObj.compressor;
+		const muteStates = liveSynths.map(synth => synth.isMuted);
+
+		let offlineSynths = [];
+		let offlineCompressor = null;
+		let offlineFxPlugins = [];
+
+		const restoreLiveObjects = () => {
+			songObj.synths = liveSynths;
+			songObj.compressor = liveCompressor;
+
+			// Make sure the restored instruments keep their pre-export
+			// mute state and their original output/send routing.
+			for (let i = 0; i < liveSynths.length; i++) {
+				if (typeof liveSynths[i].mute == "function")
+					liveSynths[i].mute(muteStates[i]);
+			}
+
+			if (typeof songObj.restoreSends == "function")
+				songObj.restoreSends();
+		};
+
+		const disposeOfflineObjects = () => {
+			for (let synth of offlineSynths) {
+				try {
+					if (synth && typeof synth.destroy == "function")
+						synth.destroy();
+				} catch (error) {
+					console.error("Error while destroying offline synth", error);
+				}
+			}
+
+			for (let plugin of offlineFxPlugins) {
+				try {
+					if (plugin && typeof plugin.destroy == "function")
+						plugin.destroy();
+				} catch (error) {
+					console.error("Error while destroying offline FX plugin", error);
+				}
+			}
+
+			try {
+				if (offlineCompressor && offlineCompressor.dispose)
+					offlineCompressor.dispose();
+			} catch (error) {
+				console.error("Error while destroying offline compressor", error);
+			}
+		};
+
+		console.log("Render SONG: " + renderLength + " sec.");
 
 		let schedulerData = {
 			stepIndex: 0,
@@ -79,46 +155,138 @@ function Scheduler(songObj, barCallback, stepCallback) {
 			queue: []
 		};
 
-		console.log("Render SONG: " + length + "sec.");
-		let lSynths = [];
+		const liveContext = Tone.getContext();
 
-		// Promise
-		return Tone.Offline(async ({ transport }) => {
-			transport.bpm.value = songObj.bpm;
-			let compressor = new Tone.Compressor(songObj.compressorThreshold, songObj.compressorRatio);
-			compressor.toDestination();
+		const renderPromise = Tone.Offline(async ({ transport }) => {
+			try {
+				transport.bpm.value = songObj.bpm;
+				offlineCompressor = new Tone.Compressor(songObj.compressorThreshold, songObj.compressorRatio);
+				offlineCompressor.toDestination();
 
-			for (let i = 0; i < songObj.synthParams.length; i++) {
-				console.log(" >> >> Offline synth " + i);
+				for (let i = 0; i < songObj.synthParams.length; i++) {
+					console.log(" >> >> Offline synth " + i);
 
-				if (songObj.synthParams[i].pluginState)
-					lSynths[i] = new WamSynth(compressor, songObj.bpm);
-				else
-					lSynths[i] = new Synth(compressor, songObj.bpm);
+					if (songObj.synthParams[i].pluginState)
+						offlineSynths[i] = new WamSynth(offlineCompressor, songObj.bpm);
+					else
+						offlineSynths[i] = new Synth(offlineCompressor, songObj.bpm);
 
-				lSynths[i].mute(songObj.synths[i].isMuted);
+					offlineSynths[i].mute(muteStates[i]);
 
-				for (let key in songObj.synthParams[i])
-					synthParamApply(key, songObj.synthParams[i][key], lSynths[i]);
-			}
-
-			songObj.synths = lSynths;
-			songObj.compressor = compressor;
-			await songObj.restorePlugins();
-
-			let synced = false;
-			transport.scheduleRepeat(function (time) {
-				if (!synced) {
-					syncLfos(lSynths, time);
-					synced = true;
+					for (let key in songObj.synthParams[i]) {
+						if (key == "pluginState")
+							continue;
+						synthParamApply(key, songObj.synthParams[i][key], offlineSynths[i]);
+					}
 				}
 
-				performSchedulerStep(schedulerData, lSynths, time, null, songObj.song.length);
-			}, "16n");
+				// From here on the scheduler and the plugin restore routines must
+				// operate on the offline copies, not on the live instruments.
+				songObj.synths = offlineSynths;
+				songObj.compressor = offlineCompressor;
 
-			transport.start(0.2);
+				// A fresh WamInit binds its host to this render's offline
+				// AudioContext (Tone.getContext() is the offline context here).
+				// It must not be reused between renders or against live objects.
+				await buildOfflineEffectsAndInstruments(
+					offlineSynths, offlineCompressor, new WamInit(), offlineFxPlugins);
+
+				let synced = false;
+				transport.scheduleRepeat(function (time) {
+					if (!synced) {
+						syncLfos(offlineSynths, time);
+						synced = true;
+					}
+
+					performSchedulerStep(schedulerData, offlineSynths, time, null, songObj.song.length);
+				}, "16n");
+
+				transport.start(0.2);
+			} catch (error) {
+				// Tone.Offline only restores the global context when the
+				// callback resolves; on a throw it would leave Tone.context
+				// pointing at the dead offline context. Restore it here so the
+				// live audio graph keeps working after a failed export.
+				Tone.setContext(liveContext);
+				throw error;
+			}
 		}, renderLength);
+
+		return renderPromise.then(buffer => {
+			restoreLiveObjects();
+			disposeOfflineObjects();
+			isRendering = false;
+			return buffer;
+		}, error => {
+			console.error("Offline render failed", error);
+			restoreLiveObjects();
+			disposeOfflineObjects();
+			isRendering = false;
+			throw error;
+		});
 	};
+
+	async function buildOfflineEffectsAndInstruments(offlineSynths, offlineCompressor, wamLoader, offlineFxPlugins) {
+		// Rebuild FX (send) plugins inside the offline context. A failed
+		// plugin load must not abort the whole export: the affected slot is
+		// skipped and synths routed to it fall back to the compressor.
+		for (let i = 0; i < songObj.pluginStates.length; i++) {
+			let pluginState = songObj.pluginStates[i];
+			if (!pluginState)
+				continue;
+
+			try {
+				let plugin = await wamLoader.loadModule(pluginState.name, true, false);
+				if (!plugin) {
+					console.warn("Offline export: skipping unavailable FX plugin", pluginState.name);
+					continue;
+				}
+
+				if (pluginState.state)
+					await plugin.wamInstance.audioNode.setState(pluginState.state);
+
+				Tone.connect(plugin.node, offlineCompressor);
+				offlineFxPlugins[i] = plugin;
+			} catch (error) {
+				console.warn("Offline export: FX plugin failed, slot skipped", pluginState.name, error);
+			}
+		}
+
+		// Apply sends against the offline graph. Slots without a working
+		// plugin reconnect straight to the offline compressor.
+		for (let i = 0; i < offlineSynths.length; i++) {
+			let sendIndex = songObj.sends[i];
+
+			if (sendIndex === null || sendIndex === undefined || !offlineFxPlugins[sendIndex]) {
+				offlineSynths[i].reconnect(offlineCompressor);
+			} else {
+				offlineSynths[i].reconnect(offlineFxPlugins[sendIndex].node);
+			}
+		}
+
+		// Restore instrument plugin state on the offline synths. A failed
+		// instrument plugin only silences that track, the rest still render.
+		for (let i = 0; i < offlineSynths.length; i++) {
+			let pState = songObj.synthParams[i].pluginState;
+			if (!pState)
+				continue;
+
+			try {
+				let plugin = await wamLoader.loadModule(pState.name, true, true);
+				if (!plugin) {
+					console.warn("Offline export: skipping unavailable instrument plugin", pState.name);
+					continue;
+				}
+
+				if (pState.state)
+					await plugin.wamInstance.audioNode.setState(pState.state);
+
+				offlineSynths[i].setPlugin(plugin);
+			} catch (error) {
+				console.warn("Offline export: instrument plugin failed, track skipped", pState.name, error);
+			}
+		}
+	}
 
 	this.exportMidiSequence = (isOverlap, isExpand, velocityType) => {
 		console.log("Export MIDI");

@@ -288,6 +288,11 @@ function menuInit(songObj, onSongChangeCallback, renderCallback, midiCallback) {
 	let exportIframe = null;
 
 	document.getElementById("button-export-menu-open").onclick = () => {
+		if (exportIframe) {
+			showAlert("Audio export window is already open. Close it before starting another export.");
+			return;
+		}
+
 		backupToLocalStorage();
 
 		console.log("#### AUDIO EXPORT IFRAME ####");

@@ -162,6 +162,11 @@
 			this.showLoadingIndicator = () => { };
 			this.appendIPluginGui = () => { };
 			this.appendFxGui = () => { };
+			this.showFxSlotError = () => { };
+			this.resetFxSlotState = () => { };
+			this.showIPluginError = () => { };
+			this.showIPluginLoading = () => { };
+			this.showIPluginTitle = () => { };
 		}
 	</script>
 
@@ -202,6 +207,13 @@
 					return;
 				}
 
+				// Reject a second export while one is still running instead of
+				// letting two offline chains mutate the same song object.
+				if (scheduler.isRendering && scheduler.isRendering()) {
+					showAlert("Audio export is already in progress. Please wait for it to finish.");
+					return;
+				}
+
 				exportResult.style.display = "block";
 				updateUiOnExport(true);
 
@@ -231,7 +243,11 @@
 					let name = songObj.title || "export";
 					downloadLink.download = name + ".wav";
 					updateUiOnExport(false);
-				})
+				}).catch(error => {
+					console.error("WAV export failed", error);
+					updateUiOnExport(false);
+					showAlert("Audio export failed. The song state has been restored.\n" + error.message);
+				});
 			};
 
 			function importSong(songStr) {
