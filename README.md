@@ -28,9 +28,10 @@
 ## ✨ Features
 
 - **⚡ 60 FPS Canvas Game Loop:** High-performance hardware-accelerated 2D canvas rendering with sub-pixel interpolation.
+- **⏸️ Pause & Resume:** Freeze the run mid-game with `P` or the Pause button and resume from the exact same frame.
 - **🎯 Precise AABB Collision Detection:** Accurate bounding-box calculations for both ground obstacles (single & double cacti) and aerial threats (pterodactyls).
 - **📈 Dynamic Difficulty Curve:** Obstacle spawn frequency and horizontal scrolling velocity scale progressively as score increments.
-- **🏆 Dual-Mode Score Leaderboard:** Integrates with Supabase Postgres for global leaderboards with automated fallback to `localStorage` for offline gameplay.
+- **🏆 Dual-Mode Score Leaderboard:** Scores are always written to `localStorage` first, then uploaded to Supabase when configured. Uploads that fail while offline are queued and retried automatically on startup, when the leaderboard is opened, or when connectivity returns — deduplicated by score id so a record is never inserted twice.
 - **📱 Fully Responsive & Touch-Ready:** Seamless control via physical keyboards (Space / Up Arrow) or mobile touch taps.
 - **🛡️ Clean Code & Type Safety:** Fully typed TypeScript architecture with ESLint 9 configuration and automated GitHub Actions verification.
 
@@ -42,6 +43,7 @@
 |---|---|---|
 | **Jump** | `Spacebar` or `Arrow Up` | Tap Canvas |
 | **Start / Restart** | `Spacebar` or Click "Play Now" | Tap "Play Again" button |
+| **Pause / Resume** | `P` or Pause button | Tap Pause button |
 | **View Leaderboard** | Click "Leaderboard" Trophy Icon | Tap Trophy Icon |
 
 ---

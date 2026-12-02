@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { Trophy, Play, RotateCcw } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Pause, Play, RotateCcw, Trophy } from 'lucide-react';
 import { useGameScores } from '../hooks/useGameScores';
 
 interface GameObject {
@@ -13,18 +13,40 @@ interface Obstacle extends GameObject {
   type: 'cactus' | 'bird';
 }
 
+const INITIAL_DINO: GameObject & { velocityY: number; isJumping: boolean } = {
+  x: 50,
+  y: 0,
+  width: 40,
+  height: 50,
+  velocityY: 0,
+  isJumping: false,
+};
+
 export function DinoGame() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [gameStarted, setGameStarted] = useState(false);
+  const [paused, setPaused] = useState(false);
   const [gameOver, setGameOver] = useState(false);
   const [score, setScore] = useState(0);
   const [level, setLevel] = useState(1);
   const [playerName, setPlayerName] = useState('');
   const [showLeaderboard, setShowLeaderboard] = useState(false);
-  const { topScores, loading, saveScore } = useGameScores();
+  const { topScores, loading, saveScore, refreshScores } = useGameScores();
+
+  // Mutable game state lives in refs so the animation loop can read the latest
+  // values without re-creating the effect on every frame.
+  const gameStartedRef = useRef(false);
+  const pausedRef = useRef(false);
+  const gameOverRef = useRef(false);
+
+  // The effect re-runs when paused changes; remember whether the loop already
+  // finished so unpausing does not start a second concurrent loop.
+  const loopFinishedRef = useRef(true);
+  // Invalidates in-flight animation frames when the effect is torn down.
+  const animationIdRef = useRef<number | null>(null);
 
   const gameStateRef = useRef({
-    dino: { x: 50, y: 0, width: 40, height: 50, velocityY: 0, isJumping: false },
+    dino: { ...INITIAL_DINO },
     obstacles: [] as Obstacle[],
     score: 0,
     level: 1,
@@ -32,6 +54,42 @@ export function DinoGame() {
     frameCount: 0,
     lastObstacleFrame: 0,
   });
+
+  const setPausedState = useCallback((next: boolean) => {
+    pausedRef.current = next;
+    setPaused(next);
+  }, []);
+
+  useEffect(() => {
+    gameStartedRef.current = gameStarted;
+  }, [gameStarted]);
+
+  useEffect(() => {
+    gameOverRef.current = gameOver;
+  }, [gameOver]);
+
+  const startGame = () => {
+    if (animationIdRef.current !== null) {
+      cancelAnimationFrame(animationIdRef.current);
+      animationIdRef.current = null;
+    }
+
+    gameStateRef.current = {
+      dino: { ...INITIAL_DINO },
+      obstacles: [],
+      score: 0,
+      level: 1,
+      speed: 5,
+      frameCount: 0,
+      lastObstacleFrame: 0,
+    };
+    loopFinishedRef.current = true;
+    setPausedState(false);
+    setGameStarted(true);
+    setGameOver(false);
+    setScore(0);
+    setLevel(1);
+  };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -49,19 +107,26 @@ export function DinoGame() {
     canvas.width = CANVAS_WIDTH;
     canvas.height = CANVAS_HEIGHT;
 
+    const jump = () => {
+      if (!gameStartedRef.current || gameOverRef.current || pausedRef.current) return;
+      const dino = gameStateRef.current.dino;
+      if (dino.isJumping) return;
+      dino.velocityY = JUMP_STRENGTH;
+      dino.isJumping = true;
+    };
+
     const handleJump = (e: KeyboardEvent) => {
-      if ((e.code === 'Space' || e.code === 'ArrowUp') && !gameStateRef.current.dino.isJumping && gameStarted && !gameOver) {
-        e.preventDefault();
-        gameStateRef.current.dino.velocityY = JUMP_STRENGTH;
-        gameStateRef.current.dino.isJumping = true;
-      }
+      if (e.code !== 'Space' && e.code !== 'ArrowUp') return;
+      if (!gameStartedRef.current || gameOverRef.current) return;
+      // Swallow jump keys while paused so the page does not scroll and no jump
+      // is queued; jumping works normally again after resuming.
+      e.preventDefault();
+      if (pausedRef.current) return;
+      jump();
     };
 
     const handleClick = () => {
-      if (!gameStateRef.current.dino.isJumping && gameStarted && !gameOver) {
-        gameStateRef.current.dino.velocityY = JUMP_STRENGTH;
-        gameStateRef.current.dino.isJumping = true;
-      }
+      jump();
     };
 
     window.addEventListener('keydown', handleJump);
@@ -114,9 +179,7 @@ export function DinoGame() {
       );
     };
 
-    const gameLoop = () => {
-      if (!gameStarted || gameOver) return;
-
+    const drawScene = () => {
       const state = gameStateRef.current;
 
       ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
@@ -131,6 +194,21 @@ export function DinoGame() {
       ctx.lineTo(CANVAS_WIDTH, GROUND_Y + state.dino.height);
       ctx.stroke();
 
+      drawDino(state.dino);
+
+      for (const obstacle of state.obstacles) {
+        drawObstacle(obstacle);
+      }
+
+      ctx.fillStyle = '#1f2937';
+      ctx.font = 'bold 20px Arial';
+      ctx.fillText(`Score: ${state.score}`, 20, 30);
+      ctx.fillText(`Level: ${state.level}`, 20, 60);
+    };
+
+    const updateFrame = (): boolean => {
+      const state = gameStateRef.current;
+
       state.dino.velocityY += GRAVITY;
       state.dino.y += state.dino.velocityY;
 
@@ -139,8 +217,6 @@ export function DinoGame() {
         state.dino.velocityY = 0;
         state.dino.isJumping = false;
       }
-
-      drawDino(state.dino);
 
       state.frameCount++;
 
@@ -158,19 +234,25 @@ export function DinoGame() {
         state.lastObstacleFrame = state.frameCount;
       }
 
-      state.obstacles = state.obstacles.filter(obstacle => {
+      let collided = false;
+
+      state.obstacles = state.obstacles.filter((obstacle) => {
         obstacle.x -= state.speed;
 
         if (checkCollision(state.dino, obstacle)) {
-          setGameOver(true);
-          setScore(state.score);
-          setLevel(state.level);
+          collided = true;
           return false;
         }
 
-        drawObstacle(obstacle);
         return obstacle.x + obstacle.width > 0;
       });
+
+      if (collided) {
+        setGameOver(true);
+        setScore(state.score);
+        setLevel(state.level);
+        return false;
+      }
 
       state.score += 1;
 
@@ -180,39 +262,79 @@ export function DinoGame() {
         state.speed = 5 + (newLevel - 1) * 0.5;
       }
 
-      ctx.fillStyle = '#1f2937';
-      ctx.font = 'bold 20px Arial';
-      ctx.fillText(`Score: ${state.score}`, 20, 30);
-      ctx.fillText(`Level: ${state.level}`, 20, 60);
-
-      requestAnimationFrame(gameLoop);
+      return true;
     };
 
-    if (gameStarted && !gameOver) {
-      gameLoop();
+    const gameLoop = () => {
+      animationIdRef.current = null;
+
+      if (!gameStartedRef.current || gameOverRef.current) {
+        loopFinishedRef.current = true;
+        return;
+      }
+
+      if (pausedRef.current) {
+        // Freeze completely: no physics, no obstacle movement, no score changes.
+        loopFinishedRef.current = true;
+        return;
+      }
+
+      const alive = updateFrame();
+      drawScene();
+
+      if (!alive) {
+        loopFinishedRef.current = true;
+        return;
+      }
+
+      animationIdRef.current = requestAnimationFrame(gameLoop);
+    };
+
+    if (gameStarted && !gameOver && !paused) {
+      // Without an active frame loop (fresh start or resume), draw the frozen
+      // state first so resuming shows the same frame before motion continues.
+      drawScene();
+      if (loopFinishedRef.current) {
+        loopFinishedRef.current = false;
+        animationIdRef.current = requestAnimationFrame(gameLoop);
+      }
     }
 
     return () => {
       window.removeEventListener('keydown', handleJump);
       canvas.removeEventListener('click', handleClick);
+      if (animationIdRef.current !== null) {
+        cancelAnimationFrame(animationIdRef.current);
+        animationIdRef.current = null;
+      }
+      loopFinishedRef.current = true;
     };
-  }, [gameStarted, gameOver]);
+  }, [gameStarted, gameOver, paused]);
 
-  const startGame = () => {
-    gameStateRef.current = {
-      dino: { x: 50, y: 0, width: 40, height: 50, velocityY: 0, isJumping: false },
-      obstacles: [],
-      score: 0,
-      level: 1,
-      speed: 5,
-      frameCount: 0,
-      lastObstacleFrame: 0,
+  const togglePause = useCallback(() => {
+    if (!gameStartedRef.current || gameOverRef.current) return;
+    setPausedState(!pausedRef.current);
+  }, [setPausedState]);
+
+  // Keyboard shortcut for pause/resume (P). Jump uses Space / ArrowUp.
+  useEffect(() => {
+    const handlePauseKey = (e: KeyboardEvent) => {
+      if (e.code !== 'KeyP') return;
+      if (!gameStartedRef.current || gameOverRef.current) return;
+      e.preventDefault();
+      togglePause();
     };
-    setGameStarted(true);
-    setGameOver(false);
-    setScore(0);
-    setLevel(1);
-  };
+
+    window.addEventListener('keydown', handlePauseKey);
+    return () => window.removeEventListener('keydown', handlePauseKey);
+  }, [togglePause]);
+
+  // Whenever the leaderboard is opened, retry any locally pending uploads.
+  useEffect(() => {
+    if (showLeaderboard) {
+      void refreshScores();
+    }
+  }, [showLeaderboard, refreshScores]);
 
   const handleSaveScore = async () => {
     if (playerName.trim()) {
@@ -220,6 +342,8 @@ export function DinoGame() {
       setShowLeaderboard(true);
     }
   };
+
+  const canPause = gameStarted && !gameOver;
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-sky-100 to-blue-200 flex items-center justify-center p-4">
@@ -244,6 +368,19 @@ export function DinoGame() {
               >
                 <Play className="w-6 h-6" />
                 Start Game
+              </button>
+            </div>
+          )}
+
+          {paused && gameStarted && !gameOver && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center bg-black bg-opacity-50 rounded-lg">
+              <p className="text-white text-3xl font-bold mb-4">Paused</p>
+              <button
+                onClick={togglePause}
+                className="bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 px-8 rounded-lg flex items-center gap-2 text-lg transition-all"
+              >
+                <Play className="w-5 h-5" />
+                Resume
               </button>
             </div>
           )}
@@ -309,6 +446,11 @@ export function DinoGame() {
                             <div className="flex items-center gap-3">
                               <span className="font-bold text-lg text-gray-600 w-6">#{index + 1}</span>
                               <span className="font-medium text-gray-800">{entry.player_name}</span>
+                              {entry.pending && (
+                                <span className="text-xs font-semibold text-amber-700 bg-amber-100 px-2 py-0.5 rounded-full">
+                                  Pending sync
+                                </span>
+                              )}
                             </div>
                             <div className="text-right">
                               <span className="font-bold text-blue-600">{entry.score}</span>
@@ -327,10 +469,24 @@ export function DinoGame() {
           )}
         </div>
 
+        <div className="mt-4 flex items-center justify-center">
+          <button
+            type="button"
+            onClick={togglePause}
+            disabled={!canPause}
+            aria-label={paused ? 'Resume game' : 'Pause game'}
+            className="bg-gray-800 hover:bg-gray-900 disabled:bg-gray-300 disabled:cursor-not-allowed text-white font-bold py-2 px-6 rounded-lg flex items-center gap-2 transition-all"
+          >
+            {paused ? <Play className="w-5 h-5" /> : <Pause className="w-5 h-5" />}
+            {paused ? 'Resume' : 'Pause'}
+          </button>
+        </div>
+
         <div className="mt-6 bg-blue-50 rounded-lg p-4">
           <h3 className="font-bold text-gray-800 mb-2">How to Play:</h3>
           <ul className="text-gray-700 space-y-1">
             <li>• Press <kbd className="px-2 py-1 bg-white border border-gray-300 rounded">Space</kbd> or <kbd className="px-2 py-1 bg-white border border-gray-300 rounded">↑</kbd> to jump</li>
+            <li>• Press <kbd className="px-2 py-1 bg-white border border-gray-300 rounded">P</kbd> or click <span className="font-semibold">Pause</span> to pause / resume</li>
             <li>• Click on the game canvas to jump</li>
             <li>• Avoid green cacti and red birds</li>
             <li>• Your speed increases with each level</li>

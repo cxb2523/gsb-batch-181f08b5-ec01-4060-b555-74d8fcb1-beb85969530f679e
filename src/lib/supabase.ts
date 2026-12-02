@@ -6,6 +6,8 @@ export interface GameScore {
   score: number;
   level: number;
   created_at: string;
+  /** True when a locally saved score has not reached the cloud yet. */
+  pending?: boolean;
 }
 
 // Read values from Vite environment variables
