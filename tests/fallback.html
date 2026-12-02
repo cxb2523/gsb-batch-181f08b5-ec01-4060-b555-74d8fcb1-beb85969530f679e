@@ -1,0 +1,24 @@
+<!doctype html><html><body>
+<iframe id="f" src="/index.html"></iframe>
+<div id="r">pending</div>
+<script>
+// Asserts the no-WebGL2 degraded path: a fallback notice must render and
+// window.__ferro.info() must still answer with webgl2:false, without throwing.
+setTimeout(() => {
+  const w = document.getElementById('f').contentWindow;
+  let out;
+  try {
+    const doc = w.document;
+    const i = w.__ferro.info();
+    out = 'FB_JSON ' + JSON.stringify({
+      hasInfo: true,
+      webgl2: i.webgl2,
+      locked: i.locked,
+      width: i.width,
+      quality: i.quality,
+      notice: !!doc.querySelector('#fallback'),
+    });
+  } catch (e) { out = 'FB_JSON ' + JSON.stringify({ hasInfo: false, error: String(e) }); }
+  document.getElementById('r').textContent = out;
+}, 400);
+</script></body></html>

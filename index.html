@@ -43,8 +43,11 @@
 (() => {
 'use strict';
 
-const DEBUG = new URLSearchParams(location.search).has('debug');
-const LOCK_RES = DEBUG || new URLSearchParams(location.search).has('hq');  // ?hq: full resolution, never adapts (for recording)
+const urlParams = new URLSearchParams(location.search);
+const DEBUG = urlParams.has('debug');
+const TEST = urlParams.has('test');                       // ?test: deterministic seams for the acceptance harness
+const SEAM = DEBUG || TEST;
+const LOCK_RES = DEBUG || urlParams.has('hq');            // ?hq / ?debug: resolution locked, never adapts
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
 // ─── world constants (shared with the shader) ───────────────────────────────
@@ -596,7 +599,20 @@ const gl = canvas.getContext('webgl2', {
   powerPreference: 'high-performance', preserveDrawingBuffer: DEBUG,
 });
 if (!gl) {
-  document.body.insertAdjacentHTML('beforeend', '<div class="fallback">This switch needs WebGL 2.</div>');
+  // Degraded mode: no GL call is ever made, so this path cannot throw.
+  document.body.insertAdjacentHTML('beforeend',
+    '<div class="fallback" id="fallback">This switch needs WebGL 2.</div>');
+  // The inspection surface stays available so callers can detect the degraded state.
+  window.__ferro = {
+    info() {
+      return {
+        width: innerWidth, height: innerHeight, cssWidth: innerWidth, cssHeight: innerHeight,
+        dpr: +(devicePixelRatio || 1).toFixed(2), pixelRatio: +(devicePixelRatio || 1).toFixed(2),
+        quality: 1, locked: true, hdr: false, webgl2: false,
+        size: [innerWidth, innerHeight],
+      };
+    },
+  };
   return;
 }
 const HDR = !!gl.getExtension('EXT_color_buffer_float');
@@ -649,8 +665,37 @@ const labelTex = (() => {
   return t;
 })();
 
-let W = 0, H = 0, cssW = 0, cssH = 0, pr = 1, quality = 1;
-let sceneTex = null, sceneFbo = null, bloomTex = null, bloomFbo = null, bw = 0, bh = 0;
+// ─── shared render state ────────────────────────────────────────────────────
+// The single source of truth for the three chains that used to drift apart:
+// window sizing, visibility handling and adaptive quality all read and rebuild
+// through this one state, so the drawing buffer and the offscreen targets can
+// never disagree about dimensions.
+const MAX_PIXELS = 3.0e6;
+const RS = {
+  cssW: 0, cssH: 0,          // CSS layout size of the canvas
+  dpr: 1,                    // raw device pixel ratio (capped at 2)
+  quality: 1,                // adaptive quality coefficient (1 = full res)
+  pr: 1,                     // effective pixel ratio actually applied: dpr * quality, pixel-capped
+  W: 0, H: 0,                // drawing buffer / offscreen target size
+  sceneTex: null, sceneFbo: null,
+  bloomTex: null, bloomFbo: null,
+  bw: 0, bh: 0,              // half-resolution bloom target size
+  locked: LOCK_RES,          // ?hq / ?debug: pinned to full res, never adapts
+};
+
+// Pure sizing rule shared by every caller. The buffer keeps exactly the CSS
+// aspect ratio (both axes share one pr), so the fluid is never stretched;
+// the total pixel count stays under MAX_PIXELS.
+function computeRenderSize(cssW, cssH, dprRaw, quality) {
+  const dpr = Math.min(dprRaw || 1, 2);
+  let pr = dpr * quality;
+  if (cssW * cssH * pr * pr > MAX_PIXELS) pr = Math.sqrt(MAX_PIXELS / (cssW * cssH));
+  return {
+    dpr, pr,
+    W: Math.max(1, Math.round(cssW * pr)),
+    H: Math.max(1, Math.round(cssH * pr)),
+  };
+}
 
 function makeTex(w, h, mips) {
   const t = gl.createTexture();
@@ -670,25 +715,49 @@ function makeFbo(tex) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   return f;
 }
-function resize() {
-  cssW = innerWidth; cssH = innerHeight;
-  const maxPx = 3.0e6;
-  pr = Math.min(devicePixelRatio || 1, 2) * quality;
-  if (cssW * cssH * pr * pr > maxPx) pr = Math.sqrt(maxPx / (cssW * cssH));
-  const w = Math.max(1, Math.round(cssW * pr)), h = Math.max(1, Math.round(cssH * pr));
-  if (w === W && h === H) return;
-  W = w; H = h;
-  canvas.width = W; canvas.height = H;
-  if (HDR) {
-    [sceneTex, bloomTex].forEach(t => t && gl.deleteTexture(t));
-    [sceneFbo, bloomFbo].forEach(f => f && gl.deleteFramebuffer(f));
-    sceneTex = makeTex(W, H, false); sceneFbo = makeFbo(sceneTex);
-    bw = Math.max(1, W >> 1); bh = Math.max(1, H >> 1);
-    bloomTex = makeTex(bw, bh, true); bloomFbo = makeFbo(bloomTex);
-  }
+
+// Tear down the previous offscreen targets before allocating the new ones, so
+// a resize never leaks the old textures/framebuffers. Everything is rebuilt at
+// the same (W, H), keeping scene and bloom targets in lockstep with the canvas.
+function rebuildTargets(W, H) {
+  if (RS.sceneTex) { gl.deleteTexture(RS.sceneTex); RS.sceneTex = null; }
+  if (RS.bloomTex) { gl.deleteTexture(RS.bloomTex); RS.bloomTex = null; }
+  if (RS.sceneFbo) { gl.deleteFramebuffer(RS.sceneFbo); RS.sceneFbo = null; }
+  if (RS.bloomFbo) { gl.deleteFramebuffer(RS.bloomFbo); RS.bloomFbo = null; }
+  if (!HDR) return;
+  RS.sceneTex = makeTex(W, H, false); RS.sceneFbo = makeFbo(RS.sceneTex);
+  RS.bw = Math.max(1, W >> 1); RS.bh = Math.max(1, H >> 1);
+  RS.bloomTex = makeTex(RS.bw, RS.bh, true); RS.bloomFbo = makeFbo(RS.bloomTex);
 }
+
+// Reconcile the shared state with the current CSS size, DPR and quality.
+// Returns true when the render targets were rebuilt. No-ops when unchanged,
+// which also absorbs the duplicate notifications browsers fire per resize.
+function syncSize(force) {
+  // Test seam: a headless iframe can't change its own innerWidth, so the
+  // acceptance harness injects the viewport instead. Unused in production.
+  const cssW = SEAM && seam.viewport ? seam.viewport[0] : innerWidth;
+  const cssH = SEAM && seam.viewport ? seam.viewport[1] : innerHeight;
+  const dprRaw = SEAM && seam.dpr != null ? seam.dpr : (devicePixelRatio || 1);
+  const size = computeRenderSize(cssW, cssH, dprRaw, RS.quality);
+  const changed = force || cssW !== RS.cssW || cssH !== RS.cssH
+    || size.dpr !== RS.dpr || size.W !== RS.W || size.H !== RS.H;
+  if (!changed) return false;
+  RS.cssW = cssW; RS.cssH = cssH;
+  RS.dpr = size.dpr; RS.pr = size.pr; RS.W = size.W; RS.H = size.H;
+  canvas.width = RS.W; canvas.height = RS.H;
+  rebuildTargets(RS.W, RS.H);
+  return true;
+}
+
+// Coalesce resize storms (and DPR changes) into one rebuild per frame.
 let resizePending = false;
-addEventListener('resize', () => { resizePending = true; });
+const requestResize = () => { resizePending = true; };
+addEventListener('resize', requestResize);
+addEventListener('orientationchange', requestResize);
+if (typeof ResizeObserver === 'function') {
+  new ResizeObserver(requestResize).observe(document.documentElement);
+}
 
 // ─── camera (mirrors the shader) ────────────────────────────────────────────
 const v3 = {
@@ -698,7 +767,7 @@ const v3 = {
   norm: (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; },
 };
 const cam = { ro: [0, 0, 0], fw: [0, 0, -1], rt: [1, 0, 0], up: [0, 1, 0], focal: FOCAL };
-const layoutScale = () => Math.min(cssW * 1.12, cssH * 1.55) * 0.5;
+const layoutScale = () => Math.min(RS.cssW * 1.12, RS.cssH * 1.55) * 0.5;
 function updateCamera() {
   cam.ro = [
     TA[0] + S.par[0].x * 0.22,
@@ -713,11 +782,11 @@ function updateCamera() {
 function toScreen(p) {
   const d = v3.sub(p, cam.ro);
   const z = v3.dot(d, cam.fw), s = layoutScale();
-  return [cssW / 2 + v3.dot(d, cam.rt) / z * cam.focal * s, cssH / 2 - v3.dot(d, cam.up) / z * cam.focal * s];
+  return [RS.cssW / 2 + v3.dot(d, cam.rt) / z * cam.focal * s, RS.cssH / 2 - v3.dot(d, cam.up) / z * cam.focal * s];
 }
 function toGround(px, py) {
   const s = layoutScale();
-  const ux = (px - cssW / 2) / s, uy = -(py - cssH / 2) / s;
+  const ux = (px - RS.cssW / 2) / s, uy = -(py - RS.cssH / 2) / s;
   const rd = v3.norm([
     ux * cam.rt[0] + uy * cam.up[0] + cam.focal * cam.fw[0],
     ux * cam.rt[1] + uy * cam.up[1] + cam.focal * cam.fw[1],
@@ -920,8 +989,8 @@ function step(dt) {
   spring(S.hover, wantOver, 6.5, 1.0, dt);
 
   spring(S.focus, S.focusVisible ? 1 : 0, 18, 1.0, dt);
-  const px = reduceMotion.matches || !S.cursor.inside ? 0 : clamp(S.cursor.sx / cssW * 2 - 1, -1, 1);
-  const py = reduceMotion.matches || !S.cursor.inside ? 0 : clamp(S.cursor.sy / cssH * 2 - 1, -1, 1);
+  const px = reduceMotion.matches || !S.cursor.inside ? 0 : clamp(S.cursor.sx / RS.cssW * 2 - 1, -1, 1);
+  const py = reduceMotion.matches || !S.cursor.inside ? 0 : clamp(S.cursor.sy / RS.cssH * 2 - 1, -1, 1);
   spring(S.par[0], px, 3.2, 1.0, dt);
   spring(S.par[1], py, 3.2, 1.0, dt);
 }
@@ -988,10 +1057,10 @@ function render() {
   shape();
   const sc = sceneProg.u;
   gl.useProgram(sceneProg.p);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, HDR ? sceneFbo : null);
-  gl.viewport(0, 0, W, H);
-  gl.uniform2f(sc.uRes, W, H);
-  gl.uniform1f(sc.uScale, layoutScale() * pr);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, HDR ? RS.sceneFbo : null);
+  gl.viewport(0, 0, RS.W, RS.H);
+  gl.uniform2f(sc.uRes, RS.W, RS.H);
+  gl.uniform1f(sc.uScale, layoutScale() * RS.pr);
   gl.uniform1f(sc.uFocal, cam.focal);
   gl.uniform1f(sc.uTime, S.t);
   gl.uniform1f(sc.uOn, S.mood.x);
@@ -1022,26 +1091,26 @@ function render() {
   if (!HDR) return;
 
   gl.useProgram(brightProg.p);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFbo);
-  gl.viewport(0, 0, bw, bh);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, RS.bloomFbo);
+  gl.viewport(0, 0, RS.bw, RS.bh);
   gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+  gl.bindTexture(gl.TEXTURE_2D, RS.sceneTex);
   gl.uniform1i(brightProg.u.uTex, 0);
-  gl.uniform2f(brightProg.u.uInv, 1 / bw, 1 / bh);
+  gl.uniform2f(brightProg.u.uInv, 1 / RS.bw, 1 / RS.bh);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
-  gl.bindTexture(gl.TEXTURE_2D, bloomTex);
+  gl.bindTexture(gl.TEXTURE_2D, RS.bloomTex);
   gl.generateMipmap(gl.TEXTURE_2D);
 
   gl.useProgram(compProg.p);
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  gl.viewport(0, 0, W, H);
+  gl.viewport(0, 0, RS.W, RS.H);
   gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+  gl.bindTexture(gl.TEXTURE_2D, RS.sceneTex);
   gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, bloomTex);
+  gl.bindTexture(gl.TEXTURE_2D, RS.bloomTex);
   gl.uniform1i(compProg.u.uScene, 0);
   gl.uniform1i(compProg.u.uBloom, 1);
-  gl.uniform2f(compProg.u.uRes, W, H);
+  gl.uniform2f(compProg.u.uRes, RS.W, RS.H);
   gl.uniform1f(compProg.u.uTime, S.t);
   gl.uniform1f(compProg.u.uExpo, EXPO);
   gl.uniform1f(compProg.u.uBloomK, 1.1 + 1.5 * S.flash);
@@ -1319,51 +1388,182 @@ addEventListener('pointermove', (e) => {
 });
 document.documentElement.addEventListener('pointerleave', () => { S.cursor.inside = false; });
 addEventListener('blur', () => { S.cursor.inside = false; });
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden && Au.ctx) { Au.flowG.gain.setValueAtTime(0, Au.ctx.currentTime); Au.humG.gain.setValueAtTime(0, Au.ctx.currentTime); }
-  else if (!document.hidden && Au.ctx && S.erupted && S.on) Au.humG.gain.setTargetAtTime(0.022, Au.ctx.currentTime, 0.4);
-});
+
+// Visibility / focus read through one seam so the acceptance harness can drive
+// the same code path a real background switch takes. Both default to the live
+// browser state in production.
+const seam = { hidden: null, focused: null, frameMs: null, viewport: null, dpr: null };
+const isHidden = () => (SEAM && seam.hidden !== null ? seam.hidden : document.hidden);
+const isFocused = () => (SEAM && seam.focused !== null ? seam.focused : document.hasFocus());
+
+function handleVisibility() {
+  if (isHidden()) {
+    if (Au.ctx) { Au.flowG.gain.setValueAtTime(0, Au.ctx.currentTime); Au.humG.gain.setValueAtTime(0, Au.ctx.currentTime); }
+  } else {
+    // Coming back: drop the time that accumulated while hidden so the first
+    // visible frame can never advance the simulation by a multi-second gap.
+    last = performance.now();
+    adapt.reset();
+    // A resize that happened while hidden may not have been delivered in the
+    // background; reconcile the shared render state before the next draw so
+    // the buffer and aspect ratio are correct on the very first visible frame.
+    syncSize();
+    if (Au.ctx && S.erupted && S.on) Au.humG.gain.setTargetAtTime(0.022, Au.ctx.currentTime, 0.4);
+  }
+}
+document.addEventListener('visibilitychange', handleVisibility);
+addEventListener('pagehide', handleVisibility);
+addEventListener('pageshow', handleVisibility);  // also covers bfcache restoration
 
 // ─── loop ───────────────────────────────────────────────────────────────────
-let paused = false, last = performance.now(), ema = 16, frames = 0, sinceAdapt = 0, shown = false;
-let vsync = 16.7, slowFrames = 0;
+// Adaptive quality owns the single `RS.quality` coefficient that syncSize()
+// consumes, so sizing and quality can never be computed from different states.
+// It is allowed to act only while the page is visible and focused: background
+// throttling never counts as a slow GPU. Down-steps react quickly; up-steps
+// need the frame time to stay comfortably fast and a cooldown, so recovery
+// happens without hunting. Locked modes (?hq / ?debug) never enter this path.
+const Q_MIN = 0.7, Q_STEP = 0.9;
+const DOWN_SLOW = 90, UP_FAST = 120, UP_COOLDOWN = 240, WARMUP = 120;
+const VSYNC_MIN = 4, VSYNC_MAX = 20;   // real displays refresh faster than 50 fps
+const adapt = {
+  ema: 16, vsync: 16.7, frames: 0, slow: 0, fast: 0, cooldown: 0,
+  reset() { this.ema = 16; this.vsync = 16.7; this.slow = 0; this.fast = 0; this.cooldown = 0; },
+  // Returns true when RS.quality changed and the render targets must rebuild.
+  observe(rawMs) {
+    if (RS.locked) return false;
+    this.frames++;
+    this.ema += (rawMs - this.ema) * 0.05;
+    // The shortest believable interval tracks the display refresh. It is
+    // capped: a display never slows down, so sustained slow frames (a real
+    // GPU stall or a fabricated test interval) must not push the estimate up
+    // until those same frames start reading as "fast" and force a bad recovery.
+    const candidate = Math.min(Math.max(rawMs, VSYNC_MIN), this.vsync + 0.02);
+    this.vsync = Math.min(candidate, VSYNC_MAX);
+    const slowNow = this.ema > this.vsync * 1.3;
+    const fastNow = this.ema < this.vsync * 1.05;
+    this.slow = slowNow ? this.slow + 1 : 0;
+    this.fast = fastNow ? this.fast + 1 : 0;
+    this.cooldown = Math.max(0, this.cooldown - 1);
+    if (this.frames < WARMUP) return false;
+    if (this.slow > DOWN_SLOW && RS.quality > Q_MIN) {
+      RS.quality = Math.max(Q_MIN, RS.quality * Q_STEP);
+      this.slow = 0; this.fast = 0; this.cooldown = UP_COOLDOWN;
+      return true;
+    }
+    if (this.fast > UP_FAST && this.cooldown === 0 && RS.quality < 1) {
+      RS.quality = Math.min(1, RS.quality / Q_STEP);  // symmetric step back toward full resolution
+      this.fast = 0; this.slow = 0; this.cooldown = UP_COOLDOWN;
+      return true;
+    }
+    return false;
+  },
+};
+
+let paused = false, last = performance.now(), shown = false;
+// Test seam: when true, tickFrame advances the simulation and adaptation but
+// skips the expensive GPU render. The harness renders only at checkpoints.
+let skipRender = false;
 function frame(now) {
   requestAnimationFrame(frame);
+  tickFrame(now);
+}
+// One frame of work. Kept separate from the rAF registration so the ?test /
+// ?debug seams can drive deterministic frames without a real vsync.
+function tickFrame(now) {
   const raw = now - last;
-  const dt = Math.min(raw / 1000, 1 / 20);
   last = now;
-  if (resizePending) { resizePending = false; resize(); }  // before drawing, so no cleared frame is ever shown
-  if (!paused) {
+  if (resizePending) { resizePending = false; syncSize(); }  // before drawing, so no cleared frame is ever shown
+  const hidden = isHidden();
+  // Under a test seam the injected interval is the clock, so a visibility
+  // handler resetting the real-performance `last` can't produce a negative
+  // gap. In production the frame interval is the true rAF delta.
+  const intervalMs = SEAM && seam.frameMs != null ? seam.frameMs : raw;
+  // While hidden the simulation freezes: dt is forced to zero instead of being
+  // derived from the gap, so no time accumulated in the background is ever
+  // replayed into the springs (which would teleport the fluid).
+  const dt = hidden ? 0 : Math.min(Math.max(intervalMs, 0) / 1000, 1 / 20);
+  if (!paused && dt > 0) {
     const g = toGround(S.cursor.sx, S.cursor.sy);
     S.cursor.x = g[0]; S.cursor.z = g[1];
     S.focusVisible = btn.matches(':focus-visible');
     advance(dt);
   }
-  render();
-  flushAudio(dt);
-  if (!shown) { shown = true; canvas.classList.add('ready'); }
-  // keep it smooth: lower resolution if the GPU can't keep up (judged only
-  // while the tab is in front, so background throttling never counts)
-  if (document.visibilityState === 'visible' && document.hasFocus() && raw < 250) {
-    frames++; sinceAdapt++;
-    ema += (raw - ema) * 0.05;
-    vsync = Math.min(Math.max(raw, 4), vsync + 0.02);  // shortest recent interval = the display's refresh
-  }
-  // resolution only ever steps down, and only after the GPU has clearly fallen behind for a
-  // while; stepping back up made it hunt, and every step is a visible change
-  slowFrames = ema > vsync * 1.3 ? slowFrames + 1 : 0;
-  if (!LOCK_RES && frames > 120 && sinceAdapt > 180 && slowFrames > 90 && quality > 0.7) {
-    quality = Math.max(0.7, quality * 0.9); sinceAdapt = 0; slowFrames = 0; resizePending = true;
+  if (!skipRender) render();
+  if (!hidden) flushAudio(dt);
+  if (!shown && !skipRender) { shown = true; canvas.classList.add('ready'); }
+  // Frame-time stats are only collected in the foreground with focus and for
+  // believable intervals; a stalled/background frame must never move quality.
+  const observed = SEAM && seam.frameMs != null ? seam.frameMs : raw;
+  if (!hidden && isFocused() && observed > 0 && observed < 250 && adapt.observe(observed)) {
+    resizePending = true;  // rebuild targets at the new quality, through the shared state
   }
 }
-resize();
+syncSize();
 updateCamera();
 requestAnimationFrame(frame);
 
-// deterministic hooks for frame-by-frame inspection (?debug only)
-if (DEBUG) window.__ferro = {
+// Inspection surface. info() is always available (production included) so the
+// render state can be accepted in any build; the deterministic driving hooks
+// only exist in ?debug / ?test where the seams are enabled.
+function collectInfo() {
+  return {
+    width: RS.W, height: RS.H, size: [RS.W, RS.H],
+    cssWidth: RS.cssW, cssHeight: RS.cssH,
+    dpr: +RS.dpr.toFixed(3), pixelRatio: +RS.pr.toFixed(3), pr: +RS.pr.toFixed(3),
+    quality: +RS.quality.toFixed(3), locked: RS.locked,
+    hdr: HDR, webgl2: true,
+    // simulation snapshot (kept for the existing ?debug tooling)
+    on: S.on, t: +S.t.toFixed(3), audio: Au.ctx ? Au.ctx.state : 'none', muted: Au.muted,
+    ema: +adapt.ema.toFixed(1), hidden: isHidden(), focused: isFocused(),
+    body: +S.body.x.toFixed(3), head: +S.head.x.toFixed(3), tail: +S.tail.x.toFixed(3),
+    rings: S.ring.map(r => +r.x.toFixed(3)), edge: +S.edge.x.toFixed(3), glow: +S.glowI.toFixed(3),
+    button: btn.getBoundingClientRect().toJSON(),
+  };
+}
+window.__ferro = { info: collectInfo };
+
+if (SEAM) Object.assign(window.__ferro, {
   pause() { paused = true; },
   play() { paused = false; last = performance.now(); },
+  // Stop the automatic rAF loop and take manual control of frame timing.
+  manual() { paused = true; return true; },
+  auto() { paused = false; last = performance.now(); return false; },
+  // Drive exactly one frame with a fabricated frame interval, exercising the
+  // same code path as a real rAF tick (resize, visibility gating, adaptation).
+  // tick(ms) renders as normal; tick(ms, { render:false }) advances only the
+  // simulation/quality state so a long sequence stays fast under software GL.
+  // The manual-mode pause is lifted for this one call so the seam always
+  // advances the simulation (the production rAF path keeps honoring `paused`).
+  tick(ms = 16.7, opts) {
+    const doRender = !opts || opts.render !== false;
+    const wasPaused = paused;
+    skipRender = !doRender; paused = false;
+    last += ms; tickFrame(last);
+    skipRender = false; paused = wasPaused;
+    return collectInfo();
+  },
+  // Force one GPU render at the current state (checkpoint after skip-render runs).
+  render() { render(); return collectInfo(); },
+  // Foreground/background seam: mirrors a real visibilitychange transition.
+  setHidden(v) { seam.hidden = !!v; handleVisibility(); return collectInfo(); },
+  setFocused(v) { seam.focused = !!v; return collectInfo(); },
+  // Reset the frame-time estimator. Production already does this on foreground
+  // return; the seam needs it between fabricated regimes so a constant injected
+  // interval can't drift the virtual vsync the way mixed real frames never do.
+  resetAdapt() { adapt.reset(); return collectInfo(); },
+  // Inject an observed frame interval without touching the clock.
+  setFrameMs(ms) { seam.frameMs = ms; return ms; },
+  setDpr(v) {
+    seam.dpr = v;                 // consumed by syncSize through the same path as the real DPR
+    resizePending = true; syncSize();
+    return collectInfo();
+  },
+  resize(cssW, cssH) {
+    seam.viewport = [cssW, cssH];
+    requestResize(); syncSize();  // identical route to a real window 'resize'
+    return collectInfo();
+  },
+  glError() { return gl.getError(); },
   toggle() { setOn(!S.on); return S.on; },
   set(on) { setOn(!!on); return S.on; },
   // renders a sequence of sound events offline and reports levels: { peak, rms } in dBFS
@@ -1381,16 +1581,9 @@ if (DEBUG) window.__ferro = {
   },
   focusRing(v) { S.focus.x = v; render(); },
   cursor(sx, sy) { S.cursor.sx = sx; S.cursor.sy = sy; S.cursor.inside = true; const g = toGround(sx, sy); S.cursor.x = g[0]; S.cursor.z = g[1]; },
-  step(ms) { advance(ms / 1000); render(); return this.info(); },
-  info() {
-    return {
-      on: S.on, t: +S.t.toFixed(3), hdr: HDR, audio: Au.ctx ? Au.ctx.state : 'none', muted: Au.muted, size: [W, H], pr: +pr.toFixed(2), quality: +quality.toFixed(2), ema: +ema.toFixed(1),
-      body: +S.body.x.toFixed(3), head: +S.head.x.toFixed(3), tail: +S.tail.x.toFixed(3),
-      rings: S.ring.map(r => +r.x.toFixed(3)), edge: +S.edge.x.toFixed(3), glow: +S.glowI.toFixed(3),
-      button: btn.getBoundingClientRect().toJSON(),
-    };
-  },
-};
+  // Advance the simulation by a fixed duration and render; the original ?debug helper.
+  step(ms) { advance(ms / 1000); render(); return collectInfo(); },
+});
 })();
 </script>
 </body>

@@ -1,0 +1,25 @@
+<!doctype html><html><body>
+<iframe id="f" src="/index.html?test"></iframe>
+<div id="r">pending</div>
+<script>
+const f = document.getElementById('f');
+const log = [];
+f.onload = () => {
+  setTimeout(() => {
+    let out;
+    try {
+      const w = f.contentWindow;
+      out = JSON.stringify({
+        href: w.location.href,
+        hasFerro: !!w.__ferro,
+        info: w.__ferro ? w.__ferro.info() : null,
+        canvas: !!w.document.getElementById('c'),
+        ready: !!w.document.querySelector('canvas.ready'),
+        fallback: !!w.document.querySelector('.fallback'),
+      });
+    } catch (e) { out = 'PROBE_ERR ' + e.message + ' / ' + e.stack; }
+    document.getElementById('r').textContent = 'PROBE_JSON ' + out;
+  }, 300);
+};
+f.onerror = (e) => { document.getElementById('r').textContent = 'IFRAME_ERR ' + e; };
+</script></body></html>

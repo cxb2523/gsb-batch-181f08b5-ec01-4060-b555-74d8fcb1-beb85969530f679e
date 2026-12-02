@@ -1,0 +1,22 @@
+<!doctype html><html><body>
+<iframe id="f" src="/index.html"></iframe>
+<div id="r">pending</div>
+<script>
+// Production build (no ?test / ?debug): info() must exist, but the driving
+// seams must be absent so they can't affect normal operation.
+const f = document.getElementById('f');
+f.onload = () => setTimeout(() => {
+  const w = f.contentWindow;
+  let out;
+  try {
+    const i = w.__ferro.info();
+    out = 'PROD_JSON ' + JSON.stringify({
+      hasInfo: typeof w.__ferro.info === 'function',
+      width: i.width, height: i.height, dpr: i.dpr, pixelRatio: i.pixelRatio,
+      quality: i.quality, locked: i.locked,
+      seamsAbsent: (typeof w.__ferro.tick !== 'function') && (typeof w.__ferro.setHidden !== 'function'),
+    });
+  } catch (e) { out = 'PROD_JSON ' + JSON.stringify({ error: String(e) }); }
+  document.getElementById('r').textContent = out;
+}, 400);
+</script></body></html>

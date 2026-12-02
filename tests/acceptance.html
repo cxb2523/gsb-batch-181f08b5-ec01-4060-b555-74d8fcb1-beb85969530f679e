@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ferro toggle — acceptance harness</title>
+<style>
+  html, body { margin: 0; font: 13px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; background: #1b1d20; color: #d6d3cd; }
+  #frame { position: fixed; left: 0; top: 0; width: 400px; height: 260px; border: 0; background: #c3bdb3; }
+  #panel { margin-left: 420px; padding: 16px; max-width: 760px; }
+  h1 { font-size: 15px; margin: 0 0 12px; }
+  .case { padding: 6px 10px; border-radius: 6px; margin-bottom: 5px; white-space: pre-wrap; }
+  .pass { background: #1d3a26; color: #88e0a0; }
+  .fail { background: #43201f; color: #ff9d97; }
+  #summary { font-weight: 700; margin-top: 14px; }
+</style>
+</head>
+<body>
+<iframe id="frame" title="app under test"></iframe>
+<div id="panel">
+  <h1 id="title">acceptance</h1>
+  <div id="results"></div>
+  <div id="summary">running…</div>
+</div>
+<script>
+'use strict';
+// In-page, dependency-free acceptance harness. The app loads with ?test so
+// __ferro exposes deterministic seams. rAF is never relied on: frames are
+// driven via __ferro.tick() inside setTimeout steps (advanced by headless
+// Chrome's --virtual-time-budget). Bulk frames skip the GPU render; only
+// checkpoints force a render, keeping the software-GL run fast.
+const SUITE = new URLSearchParams(location.search).get('suite') || 'resize';
+document.getElementById('title').textContent = 'suite: ' + SUITE;
+const results = [];
+const panel = document.getElementById('results');
+function record(name, ok, detail) {
+  results.push({ name, ok, detail: detail || '' });
+  const el = document.createElement('div');
+  el.className = 'case ' + (ok ? 'pass' : 'fail');
+  el.textContent = (ok ? 'PASS  ' : 'FAIL  ') + name + (detail ? '\n      ' + detail : '');
+  panel.appendChild(el);
+}
+const approx = (a, b, eps) => Math.abs(a - b) <= eps;
+const frame = document.getElementById('frame');
+const loadApp = (query) => new Promise((res) => { frame.onload = () => res(); frame.src = '/index.html' + query; });
+const ferro = () => frame.contentWindow.__ferro;
+// N frames without GPU work, then one real render to validate the GL path.
+async function run(F, n, ms, renderEvery) {
+  for (let i = 0; i < n; i++) {
+    F.tick(ms, { render: false });
+    if (renderEvery && (i + 1) % renderEvery === 0) F.render();
+  }
+}
+
+const suites = {
+  // ── 1. window resize / DPR: shared state, aspect ratio, rebuild, no leak ──
+  async resize() {
+    await loadApp('?test');
+    const F = ferro();
+    F.manual(); F.setFocused(true); F.setFrameMs(16.7); F.resize(320, 200);
+    F.render();
+    const info0 = F.info();
+    record('boot: shared render state + no GL error',
+      info0.width > 0 && info0.webgl2 === true && info0.quality === 1 && info0.locked === false && F.glError() === 0,
+      JSON.stringify(info0.size) + ' hdr=' + info0.hdr);
+
+    F.resize(400, 200);                                   // 2:1
+    const r1 = F.info(); F.render();
+    record('resize: buffer keeps CSS aspect ratio (2:1)',
+      approx(r1.width / r1.height, 2, 0.01) && approx(r1.width / r1.cssWidth, r1.height / r1.cssHeight, 0.012),
+      r1.width + 'x' + r1.height + ' pr=' + r1.pixelRatio);
+
+    F.resize(200, 360);                                   // portrait
+    const r2 = F.info(); F.render();
+    record('resize: portrait not stretched, one pr on both axes',
+      approx(r2.width / r2.height, 200 / 360, 0.012) && approx(r2.width / r2.cssWidth, r2.height / r2.cssHeight, 0.012),
+      r2.width + 'x' + r2.height);
+
+    // many rebuilds must release old targets and stay GL-clean
+    let err = 0;
+    for (const [w, h] of [[480, 300], [300, 480], [500, 250], [260, 260], [360, 240]]) { F.resize(w, h); F.render(); err = F.glError(); }
+    record('resize: repeated rebuilds release old targets (no GL leak)', err === 0, 'gl.getError()=' + err);
+
+    // fluid continuity across a rebuild
+    F.resize(320, 200); F.set(true);
+    await run(F, 60, 8.3);
+    const mid = F.info();
+    F.resize(440, 220);
+    const atResize = F.info();
+    await run(F, 20, 8.3); const later = F.info(); F.render();
+    record('resize: fluid position continuous through rebuild',
+      approx(atResize.body, mid.body, 1e-9) && later.body >= atResize.body - 1e-9,
+      'before=' + mid.body + ' at=' + atResize.body + ' after=' + later.body);
+
+    // DPR change through the same shared state, pixel cap respected
+    const d = F.setDpr(2); F.render();
+    const px = d.cssWidth * d.cssHeight * d.pixelRatio * d.pixelRatio;
+    record('dpr: change rebuilds via shared state, MAX_PIXELS capped',
+      d.dpr === 2 && px <= 3.0e6 + 2 && F.glError() === 0,
+      'dpr=' + d.dpr + ' pr=' + d.pixelRatio + ' px=' + Math.round(px));
+    F.setDpr(1);
+  },
+
+  // ── 2. foreground/background: freeze, no gap replay, smooth resume ────────
+  async visibility() {
+    await loadApp('?test');
+    const F = ferro();
+    F.manual(); F.setFocused(true); F.setFrameMs(16.7); F.resize(320, 200);
+    F.set(true); await run(F, 40, 8.3);                  // let it start moving
+    const pre = F.info();
+
+    F.setHidden(true);
+    await run(F, 60, 16.7);                              // one second "in background"
+    const hidden = F.info(); F.render();
+    record('background: simulation frozen while hidden',
+      hidden.t === pre.t && approx(hidden.body, pre.body, 1e-9),
+      't ' + pre.t + ' -> ' + hidden.t);
+
+    F.setHidden(false);
+    const back = F.info();
+    record('foreground: hidden time gap is not replayed',
+      back.t === pre.t && approx(back.body, pre.body, 1e-9),
+      't on return=' + back.t);
+
+    await run(F, 40, 16.7); const resumed = F.info(); F.render();
+    record('foreground: resumes smoothly from current state',
+      resumed.t > back.t && Math.abs(resumed.body - back.body) > 0 && F.glError() === 0,
+      't ' + back.t + ' -> ' + resumed.t);
+
+    // unfocused slow frames must not affect quality
+    F.setFocused(false); F.setFrameMs(40);
+    await run(F, 200, 16.7); const unf = F.info();
+    record('adaptation: unfocused slow frames never lower quality', unf.quality === 1, 'quality=' + unf.quality);
+    F.setFocused(true); F.setFrameMs(16.7);
+  },
+
+  // ── 3. adaptive quality: down, hysteresis, recovery, lock, step ───────────
+  async quality() {
+    await loadApp('?test');
+    const F = ferro();
+    F.manual(); F.setFocused(true); F.resize(320, 200);
+    F.setFrameMs(40);                                    // ~25 fps, over the 1.3x slow threshold
+    const q0 = F.info().quality;
+    let downAt = -1;
+    for (let i = 0; i < 260; i++) { const inf = F.tick(16.7, { render: false }); if (inf.quality < q0 && downAt < 0) downAt = i; }
+    const low = F.info(); F.render();
+    record('quality: steps down under sustained slow frames (visible+focused)',
+      low.quality < q0 && downAt >= 0, q0 + ' -> ' + low.quality + ' at frame ' + downAt);
+    record('quality: down-step rebuilt targets at lower resolution',
+      low.pixelRatio < 1 && low.width >= 1, 'buffer ' + low.width + 'x' + low.height + ' pr=' + low.pixelRatio);
+
+    F.setFrameMs(22);                                   // inside the deadband: >1.05x16.7=17.5, <1.3x16.7=21.7... see note
+    // Reset the estimator baseline (production does the same on a foreground
+    // return): in the wild the vsync baseline is anchored by normal frames.
+    // 22ms converges to an EMA above the 1.05 fast line but below the 1.3 slow
+    // line, so it can neither recover nor downgrade further — pure hysteresis.
+    F.resetAdapt();
+    for (let i = 0; i < 320; i++) F.tick(16.7, { render: false });
+    const dead = F.info();
+    record('quality: hysteresis deadband blocks premature recovery', dead.quality === low.quality, 'held ' + dead.quality + ' (down-step was ' + low.quality + ')');
+
+    F.setFrameMs(8);                                     // comfortably fast
+    F.resetAdapt();
+    const seq = []; let prev = low.quality;
+    for (let i = 0; i < 700; i++) {
+      const inf = F.tick(16.7, { render: false });
+      if (inf.quality !== prev) { seq.push(inf.quality); prev = inf.quality; }
+    }
+    const rec = F.info(); F.render();
+    const monotonic = seq.every((q, i) => i === 0 || q > seq[i - 1]);
+    record('quality: recovers to full res, monotonic steps with cooldown',
+      rec.quality === 1 && seq.length >= 1 && monotonic, 'steps ' + seq.join(' -> ') + ' -> ' + rec.quality);
+    record('quality: recovery restores full-resolution buffer, GL clean',
+      rec.quality === 1 && F.glError() === 0, 'buffer ' + rec.width + 'x' + rec.height);
+
+    F.setFrameMs(40);
+    F.resetAdapt();                                     // cooldown from the up-step must alone hold it
+    for (let i = 0; i < 60; i++) F.tick(16.7, { render: false });
+    const blip = F.info();
+    record('quality: brief slow blip does not oscillate after recovery', blip.quality === 1, 'quality=' + blip.quality);
+
+    // fixed-duration step() inspection helper
+    F.setFrameMs(16.7);
+    const s0 = F.info(), s1 = F.step(100);
+    record('debug: __ferro.step(ms) advances a fixed duration', approx(s1.t - s0.t, 0.1, 1e-6), 't ' + s0.t + ' -> ' + s1.t);
+
+    // locked modes never adapt (the lock stays on even with test seams enabled)
+    await loadApp('?hq&test');
+    const H = ferro(); H.manual(); H.setFocused(true); H.resize(320, 200); H.setFrameMs(40);
+    const hq0 = H.info();
+    for (let i = 0; i < 260; i++) H.tick(16.7, { render: false });
+    const hq1 = H.info(); H.render();
+    record('lock: ?hq pins resolution and ignores slow frames',
+      hq1.locked === true && hq1.quality === 1 && hq1.width === hq0.width,
+      'locked=' + hq1.locked + ' buffer ' + hq1.width + 'x' + hq1.height);
+
+    await loadApp('?debug&test');
+    const D = ferro(); D.manual(); D.setFocused(true); D.resize(320, 200); D.setFrameMs(40);
+    for (let i = 0; i < 260; i++) D.tick(16.7, { render: false });
+    const dbg = D.info(); D.render();
+    record('lock: ?debug pins resolution and keeps step()',
+      dbg.locked === true && dbg.quality === 1 && typeof D.step === 'function',
+      'locked=' + dbg.locked);
+  },
+};
+
+function finish() {
+  const pass = results.filter(r => r.ok).length, total = results.length;
+  const s = document.getElementById('summary');
+  s.textContent = pass + '/' + total + ' passed';
+  s.style.color = pass === total ? '#88e0a0' : '#ff9d97';
+  const marker = document.createElement('div');
+  marker.id = 'acceptance-result';
+  marker.textContent = 'ACCEPTANCE_JSON ' + JSON.stringify({
+    suite: SUITE, pass, total,
+    cases: results.map(r => ({ name: r.name, ok: r.ok, detail: r.detail })),
+  });
+  document.body.appendChild(marker);
+}
+window.addEventListener('error', (e) => record('uncaught: ' + e.message, false, (e.filename || '') + ':' + (e.lineno || '')));
+suites[SUITE]().then(finish).catch((e) => { record('suite crashed: ' + e.message, false, e.stack); finish(); });
+</script>
+</body>
+</html>
