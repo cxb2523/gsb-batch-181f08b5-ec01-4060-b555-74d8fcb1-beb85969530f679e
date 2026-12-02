@@ -26,17 +26,51 @@ const audioContext = new AudioContext()
 
 // if no configuration object is provided the defaults
 // detailed below will be used
-makeAudioGraphDriver({
+const audioGraphDriver = makeAudioGraphDriver({
   // if audioContext is not provided then cycle-audio-graph
   // will attempt to construct its own instance
   audioContext,
   // output could be any valid AudioNode destination.
   // If not provided then cycle-audio-graph will use
-  // the destination of its audioContext instance
+  // the destination of its audioContext instance.
+  //
+  // output may also be an observable stream (e.g. an xstream
+  // Stream or any RxJS-style Observable) that emits AudioNode
+  // targets. The driver always uses the latest emitted value:
+  // when a new target arrives the current graph is rebuilt onto
+  // it and every node the driver created on the previous output
+  // is removed.
   output: audioContext.destination,
 })
 
+// The driver is a regular Cycle.js driver: call it with the
+// graph$ sink stream and it returns a disposable sink handle.
+const audioGraphSink = audioGraphDriver(graph$)
+
+// Keep pushing graph updates to graph$ for as long as the driver
+// should run. When the channel is torn down, dispose the sink to
+// unsubscribe from graph$ (and from an observable output stream)
+// and release all audio nodes created by the driver:
+audioGraphSink.dispose()
+// `unsubscribe()` is an alias that follows the xstream Subscription
+// protocol and performs the same teardown.
 ```
+
+### Lifecycle and output switching
+
+The value returned by `audioGraphDriver(graph$)` is a sink with two
+idempotent teardown methods, `dispose()` and `unsubscribe()`. Calling
+either one stops the subscriptions and destroys/disconnects every audio
+node created by the driver (an empty graph `{}` has the same clearing
+effect while the driver is still running). The output node itself is
+owned by the caller and is never closed or disconnected.
+
+When `config.output` is an observable stream, switching the output is
+safe even if it happens between two graph updates: the driver remembers
+the last graph it received and replays it onto the newest output, so the
+observable node structure always matches the last graph update combined
+with the latest output. Nodes from the previous graph are torn down
+first, leaving no residual connections on the old output.
 
 ### Very Basic Example
 
