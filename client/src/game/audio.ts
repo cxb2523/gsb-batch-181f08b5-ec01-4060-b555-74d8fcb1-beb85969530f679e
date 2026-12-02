@@ -19,13 +19,40 @@ export class ByteboundAudio {
   private music: HTMLAudioElement | null = null;
   private muted = false;
   private volume = 0.28;
+  // Whether audio has ever been unlocked by a user gesture; rebuilt sessions
+  // only auto-play music when the player had already opted in.
+  private unlocked = false;
+  private suspended = false;
+  private disposed = false;
 
   constructor() {
-    if (typeof window !== "undefined") {
-      this.music = new Audio(MUSIC_URL);
-      this.music.loop = true;
-      this.music.preload = "auto";
-      this.music.volume = this.volume;
+    this.buildMusic();
+  }
+
+  private buildMusic() {
+    if (this.disposed || typeof window === "undefined") return;
+    this.music = new Audio(MUSIC_URL);
+    this.music.loop = true;
+    this.music.preload = "auto";
+    this.music.volume = this.volume;
+    this.music.muted = this.muted;
+  }
+
+  private teardownContext() {
+    const context = this.context;
+    if (!context) return;
+    this.context = null;
+    // close() rejects with InvalidStateError if the context is already closing
+    // or closed (e.g. a prior session reset); that rejection must never surface.
+    if (context.state !== "closed") void context.close().catch(() => undefined);
+  }
+
+  private teardownMusic() {
+    if (this.music) {
+      this.music.pause();
+      this.music.removeAttribute("src");
+      this.music.load();
+      this.music = null;
     }
   }
 
@@ -36,15 +63,20 @@ export class ByteboundAudio {
     if (this.music) {
       this.music.muted = muted;
       if (muted) this.music.pause();
-      else if (this.context) void this.music.play().catch(() => undefined);
+      else if (this.context && this.unlocked && !this.suspended) void this.music.play().catch(() => undefined);
+    }
+    if (this.context && this.context.state !== "closed") {
+      if (muted) void this.context.suspend().catch(() => undefined);
+      else if (!this.suspended) void this.context.resume().catch(() => undefined);
     }
   }
 
   unlock() {
-    if (typeof window === "undefined") return;
-    if (!this.context) this.context = new window.AudioContext();
-    void this.context.resume();
-    if (!this.muted && this.music) void this.music.play().catch(() => undefined);
+    if (typeof window === "undefined" || this.disposed) return;
+    this.unlocked = true;
+    if (!this.context || this.context.state === "closed") this.context = new window.AudioContext();
+    if (!this.muted && !this.suspended) void this.context.resume().catch(() => undefined);
+    if (!this.muted && !this.suspended && this.music) void this.music.play().catch(() => undefined);
   }
 
   toggleMute() {
@@ -52,11 +84,40 @@ export class ByteboundAudio {
     return this.muted;
   }
 
+  // Rebuild the whole audio session (context + music element) from the current
+  // sound settings so a restart or level switch never inherits stale playback.
+  resetSession() {
+    if (this.disposed) return;
+    this.teardownMusic();
+    this.teardownContext();
+    this.buildMusic();
+    if (this.unlocked && !this.muted && !this.suspended && typeof window !== "undefined") {
+      this.context = new window.AudioContext();
+      void this.context.resume().catch(() => undefined);
+      if (this.music) void this.music.play().catch(() => undefined);
+    }
+  }
+
+  // Page-level suspension: silence everything while hidden without touching the
+  // mute preference; resume restores exactly what was audible before.
+  suspend() {
+    this.suspended = true;
+    if (this.music) this.music.pause();
+    if (this.context && this.context.state === "running") void this.context.suspend().catch(() => undefined);
+  }
+
+  resume() {
+    this.suspended = false;
+    if (this.disposed || this.muted) return;
+    if (this.context && this.context.state !== "closed") void this.context.resume().catch(() => undefined);
+    if (this.unlocked && this.music) void this.music.play().catch(() => undefined);
+  }
+
   playCue(cue: AudioCue) {
-    if (this.muted || typeof window === "undefined") return;
-    if (!this.context) this.context = new window.AudioContext();
+    if (this.muted || this.suspended || typeof window === "undefined" || this.disposed) return;
+    if (!this.context || this.context.state === "closed") this.context = new window.AudioContext();
     const context = this.context;
-    void context.resume();
+    void context.resume().catch(() => undefined);
     const start = context.currentTime;
     let offset = 0;
     for (const tone of CUES[cue]) {
@@ -75,8 +136,9 @@ export class ByteboundAudio {
   }
 
   dispose() {
-    if (this.music) { this.music.pause(); this.music.src = ""; }
-    if (this.context) void this.context.close();
-    this.music = null; this.context = null;
+    if (this.disposed) return;
+    this.disposed = true;
+    this.teardownMusic();
+    this.teardownContext();
   }
 }

@@ -10,4 +10,4 @@ export type Platform = Rect & { vx: number; minX: number; maxX: number };
 export type GameStatus = "menu" | "playing" | "paused" | "dead" | "complete";
 export type AudioCue = "jump" | "collect" | "stomp" | "checkpoint" | "hurt" | "finish";
 export type HudSnapshot = { stage: number; stageName: string; score: number; shards: number; totalShards: number; lives: number; status: GameStatus; message: string };
-export type GameCallbacks = { onHud: (snapshot: HudSnapshot) => void; onAudioCue?: (cue: AudioCue) => void };
+export type GameCallbacks = { onHud: (snapshot: HudSnapshot) => void; onAudioCue?: (cue: AudioCue) => void; onSessionReset?: () => void };

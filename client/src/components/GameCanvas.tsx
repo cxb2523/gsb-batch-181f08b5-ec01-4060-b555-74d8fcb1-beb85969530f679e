@@ -22,7 +22,7 @@ export default function GameCanvas() {
     initialized.current = true;
     const canvas = canvasRef.current; const engine = new Engine(canvas, true, { preserveDrawingBuffer: true, stencil: true, adaptToDeviceRatio: true });
     const audio = new ByteboundAudio(); audio.setMuted(!settingsRef.current.soundEnabled); audioRef.current = audio;
-    const handle = createGameScene(engine, canvas, { onHud: setHud, onAudioCue: (cue) => { if (settingsRef.current.soundEnabled) audio.playCue(cue); if (settingsRef.current.hapticsEnabled && typeof navigator !== "undefined" && "vibrate" in navigator) { const pattern = cue === "collect" ? 16 : cue === "jump" ? 10 : cue === "hurt" ? [28, 18, 28] : cue === "checkpoint" ? [12, 24, 12] : cue === "finish" ? [18, 30, 26] : 8; navigator.vibrate(pattern); } } }); handleRef.current = handle;
+    const handle = createGameScene(engine, canvas, { onHud: setHud, onAudioCue: (cue) => { if (settingsRef.current.soundEnabled) audio.playCue(cue); if (settingsRef.current.hapticsEnabled && typeof navigator !== "undefined" && "vibrate" in navigator) { const pattern = cue === "collect" ? 16 : cue === "jump" ? 10 : cue === "hurt" ? [28, 18, 28] : cue === "checkpoint" ? [12, 24, 12] : cue === "finish" ? [18, 30, 26] : 8; navigator.vibrate(pattern); } }, onSessionReset: () => audio.resetSession() }); handleRef.current = handle;
     let demoTimer: number | undefined;
     if (new URLSearchParams(window.location.search).has("demo")) {
       handle.start();
@@ -33,11 +33,24 @@ export default function GameCanvas() {
       }, 1250);
     }
     const resize = () => engine.resize(); window.addEventListener("resize", resize);
+    // Auto-suspend while the tab is hidden and resume from the suspension point
+    // when it becomes visible again. The render loop resets its clock on resume,
+    // so the hidden interval is never simulated as a catch-up time jump.
+    const onVisibilityChange = () => {
+      if (document.hidden) { handle.suspend(); audio.suspend(); }
+      else { handle.resume(); audio.resume(); }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     const keyMap: Record<string, InputAction> = { ArrowLeft: "left", a: "left", ArrowRight: "right", d: "right", ArrowUp: "jump", w: "jump", " ": "jump" };
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape" && settingsOpenRef.current) { event.preventDefault(); settingsOpenRef.current = false; setSettingsOpen(false); if (settingsPauseRef.current && hud.status === "paused") handle.press("pause"); settingsPauseRef.current = false; return; } if (event.key === "p" || event.key === "Escape") { event.preventDefault(); handle.press("pause"); return; } if (event.key === "r") { event.preventDefault(); handle.press("restart"); return; } const action = keyMap[event.key]; if (action) { event.preventDefault(); audio.unlock(); handle.setInput({ [action]: true }); } };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && settingsOpenRef.current) { event.preventDefault(); settingsOpenRef.current = false; setSettingsOpen(false); if (settingsPauseRef.current && handle.getStatus() === "paused") handle.press("pause"); settingsPauseRef.current = false; return; }
+      // While the settings panel owns the screen, gameplay keys must not reach the world.
+      if (settingsOpenRef.current) return;
+      if (event.key === "p" || event.key === "Escape") { event.preventDefault(); handle.press("pause"); return; } if (event.key === "r") { event.preventDefault(); handle.press("restart"); return; } const action = keyMap[event.key]; if (action) { event.preventDefault(); audio.unlock(); handle.setInput({ [action]: true }); }
+    };
     const onKeyUp = (event: KeyboardEvent) => { const action = keyMap[event.key]; if (action) { event.preventDefault(); handle.setInput({ [action]: false }); } };
     window.addEventListener("keydown", onKeyDown, { passive: false }); window.addEventListener("keyup", onKeyUp, { passive: false });
-    return () => { if (demoTimer) window.clearInterval(demoTimer); window.removeEventListener("resize", resize); window.removeEventListener("keydown", onKeyDown); window.removeEventListener("keyup", onKeyUp); handle.dispose(); engine.dispose(); audio.dispose(); audioRef.current = null; handleRef.current = null; initialized.current = false; };
+    return () => { if (demoTimer) window.clearInterval(demoTimer); window.removeEventListener("resize", resize); document.removeEventListener("visibilitychange", onVisibilityChange); window.removeEventListener("keydown", onKeyDown); window.removeEventListener("keyup", onKeyUp); handle.dispose(); engine.dispose(); audio.dispose(); audioRef.current = null; handleRef.current = null; initialized.current = false; };
   }, []);
   const unlockAudio = () => audioRef.current?.unlock();
   const enterFullscreen = async () => { try { if (!document.fullscreenElement && document.documentElement.requestFullscreen) await document.documentElement.requestFullscreen(); } catch { /* Fullscreen is optional on iOS and embedded browsers. */ } };
@@ -46,8 +59,11 @@ export default function GameCanvas() {
   const retryRun = () => { unlockAudio(); handleRef.current?.setInput({ jump: true }); window.setTimeout(() => handleRef.current?.setInput({ jump: false }), 120); };
   const setAction = (action: "left" | "right" | "jump", value: boolean) => handleRef.current?.setInput({ [action]: value });
   const bindButton = (action: "left" | "right" | "jump") => ({ onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => { event.preventDefault(); unlockAudio(); event.currentTarget.setPointerCapture(event.pointerId); setAction(action, true); }, onPointerUp: (event: React.PointerEvent<HTMLButtonElement>) => { event.preventDefault(); if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); setAction(action, false); }, onPointerCancel: () => setAction(action, false), onLostPointerCapture: () => setAction(action, false), onContextMenu: (event: React.MouseEvent<HTMLButtonElement>) => event.preventDefault() });
-  const openSettings = () => { settingsPauseRef.current = hud.status === "playing"; if (settingsPauseRef.current) handleRef.current?.press("pause"); setSettingsOpen(true); };
-  const closeSettings = () => { setSettingsOpen(false); if (settingsPauseRef.current && hud.status === "paused") handleRef.current?.press("pause"); settingsPauseRef.current = false; };
+  // Remember whether a run was actually in progress before the panel opened.
+  // Closing only resumes when that was true and the world is still paused, so a
+  // menu/dead/complete session keeps its original state.
+  const openSettings = () => { settingsPauseRef.current = (handleRef.current?.getStatus() ?? hud.status) === "playing"; if (settingsPauseRef.current) handleRef.current?.press("pause"); setSettingsOpen(true); };
+  const closeSettings = () => { setSettingsOpen(false); if (settingsPauseRef.current && handleRef.current?.getStatus() === "paused") handleRef.current?.press("pause"); settingsPauseRef.current = false; };
   const updateSetting = <K extends keyof GameSettings>(key: K, value: GameSettings[K]) => setSettings((current) => ({ ...current, [key]: value }));
   const toggleAudio = () => setSettings((current) => { const next = { ...current, soundEnabled: !current.soundEnabled }; audioRef.current?.setMuted(!next.soundEnabled); return next; });
   return (

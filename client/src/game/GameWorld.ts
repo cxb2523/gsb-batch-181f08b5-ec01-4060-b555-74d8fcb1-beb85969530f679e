@@ -30,9 +30,17 @@ export class GameWorld {
   private wasJump = false;
   private message = "RUN THE RELAY";
   private time = 0;
+  private suspended = false;
   private player = { x: 80, y: 220, w: 16, h: 26, vx: 0, vy: 0, onGround: false, facing: 1, anim: 0, hurt: 0 };
 
   constructor(ctx: CanvasRenderingContext2D, callbacks: GameCallbacks) { this.ctx = ctx; this.callbacks = callbacks; this.emitHud(); }
+
+  getStatus() { return this.status; }
+
+  // A suspension freezes physics and animation without changing the game state;
+  // the render loop resets its clock on resume so no hidden time is ever caught up.
+  suspend() { this.suspended = true; }
+  resume() { this.suspended = false; }
 
   setInput(next: Partial<InputState>) {
     this.input = { ...this.input, ...next };
@@ -60,6 +68,8 @@ export class GameWorld {
     this.stageIndex = index; this.stage = cloneStage(STAGES[index]); this.spawnX = this.stage.spawn.x; this.spawnY = this.stage.spawn.y;
     this.player = { x: this.spawnX, y: this.spawnY, w: 16, h: 26, vx: 0, vy: 0, onGround: false, facing: 1, anim: 0, hurt: 0 };
     this.cameraX = 0; this.status = "playing"; this.message = this.stage.name; this.emitHud();
+    // Every fresh run or level switch starts from a clean audio session (no stale mute/playback).
+    this.callbacks.onSessionReset?.();
   }
   private restartStage() { this.loadStage(this.stageIndex); this.message = "STAGE RESET"; this.emitHud(); }
   private restartAfterDeath() { if (this.lives <= 0) { this.lives = 3; this.score = 0; this.loadStage(0); } else this.loadStage(this.stageIndex); }
@@ -69,7 +79,10 @@ export class GameWorld {
     this.callbacks.onHud(snapshot);
   }
 
-  tick(dtSeconds: number) { const step = Math.min(2.2, Math.max(0.4, dtSeconds * 60)); this.time += dtSeconds; if (this.status === "playing") this.update(step); this.draw(); }
+  tick(dtSeconds: number) {
+    if (this.suspended) { this.draw(); return; }
+    const step = Math.min(2.2, Math.max(0.4, dtSeconds * 60)); this.time += dtSeconds; if (this.status === "playing") this.update(step); this.draw();
+  }
 
   private update(step: number) {
     this.jumpBuffer = Math.max(0, this.jumpBuffer - step);

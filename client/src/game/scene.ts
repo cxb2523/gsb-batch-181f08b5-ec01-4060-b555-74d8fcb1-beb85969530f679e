@@ -8,10 +8,10 @@ import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { DynamicTexture } from "@babylonjs/core/Materials/Textures/dynamicTexture";
 import { Texture } from "@babylonjs/core/Materials/Textures/texture";
 import { Scene } from "@babylonjs/core/scene";
-import type { GameCallbacks, InputState } from "./types";
+import type { GameCallbacks, GameStatus, InputState } from "./types";
 import { GameWorld } from "./GameWorld";
 
-export type GameHandle = { scene: Scene; world: GameWorld; setInput: (input: Partial<InputState>) => void; press: (action: "pause" | "restart") => void; start: () => void; dispose: () => void };
+export type GameHandle = { scene: Scene; world: GameWorld; setInput: (input: Partial<InputState>) => void; press: (action: "pause" | "restart") => void; start: () => void; suspend: () => void; resume: () => void; getStatus: () => GameStatus; dispose: () => void };
 
 export function createGameScene(engine: Engine, _canvas: HTMLCanvasElement, callbacks: GameCallbacks): GameHandle {
   const scene = new Scene(engine);
@@ -24,7 +24,28 @@ export function createGameScene(engine: Engine, _canvas: HTMLCanvasElement, call
   const material = new StandardMaterial("bytebound-screen-material", scene);
   material.diffuseTexture = texture; material.emissiveTexture = texture; material.emissiveColor = Color3.White(); material.disableLighting = true; plane.material = material;
   const world = new GameWorld(texture.getContext() as unknown as CanvasRenderingContext2D, callbacks);
-  let last = performance.now(); let active = true;
-  engine.runRenderLoop(() => { if (!active) return; const now = performance.now(); world.tick((now - last) / 1000); last = now; texture.update(false); scene.render(); });
-  return { scene, world, setInput: (input) => world.setInput(input), press: (action) => world.press(action), start: () => world.start(), dispose: () => { active = false; plane.dispose(); material.dispose(); texture.dispose(); scene.dispose(); } };
+  let active = true;
+  const renderLoop = () => {
+    if (!active) return;
+    // Sample a fresh frame delta each iteration. Any suspension (pause, settings,
+    // hidden tab) is paired with a clock reset so the next tick never catches up
+    // the wall-clock time that elapsed while the game was frozen.
+    const now = performance.now();
+    world.tick((now - lastFrame) / 1000);
+    lastFrame = now;
+    texture.update(false); scene.render();
+  };
+  let lastFrame = performance.now();
+  engine.runRenderLoop(renderLoop);
+  return {
+    scene,
+    world,
+    setInput: (input) => world.setInput(input),
+    press: (action) => world.press(action),
+    start: () => world.start(),
+    suspend: () => { world.suspend(); lastFrame = performance.now(); },
+    resume: () => { world.resume(); lastFrame = performance.now(); },
+    getStatus: () => world.getStatus(),
+    dispose: () => { active = false; engine.stopRenderLoop(renderLoop); plane.dispose(); material.dispose(); texture.dispose(); scene.dispose(); },
+  };
 }
