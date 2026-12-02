@@ -159,3 +159,204 @@ describe('web-audio', function() {
     synth.sxGS([0x40, 0x17, 0x20, 0x01]); // dummy
   });
 });
+
+/* minimal recording AudioContext: records createGain/createOscillator/stop/disconnect
+   and lets setInterval/clearInterval be counted via the fake timers above */
+function FakeAudioParam() {
+  this.value = 0;
+  this.cancelScheduledValues = function() {};
+  this.setValueAtTime = function(v) { this.value = v; };
+  this.linearRampToValueAtTime = function() {};
+  this.setTargetAtTime = function() {};
+  this.exponentialRampToValueAtTime = function() {};
+}
+function FakeAudioNode(kind, ctx) {
+  this.kind = kind;
+  this.stopped = 0;
+  this.disconnected = 0;
+  this.connect = function() {};
+  this.disconnect = function() {
+    this.disconnected++;
+    ctx.disconnects.push({ kind: kind, node: this });
+  };
+  this.start = function() { this.started = (this.started || 0) + 1; };
+  this.stop = function() {
+    this.stopped++;
+    ctx.stops.push({ kind: kind, node: this });
+  };
+  if (kind == 'gain') this.gain = new FakeAudioParam();
+  if (kind == 'oscillator') { this.frequency = new FakeAudioParam(); this.detune = new FakeAudioParam(); }
+  if (kind == 'buffersource') this.playbackRate = new FakeAudioParam();
+  if (kind == 'stereopanner') this.pan = new FakeAudioParam();
+}
+function FakeAudioContext() {
+  var self = this;
+  this.sampleRate = 44100;
+  this.currentTime = 0;
+  this.state = 'running';
+  this.destination = {};
+  this.nodes = [];
+  this.stops = [];
+  this.disconnects = [];
+  function make(kind) {
+    return function() {
+      var node = new FakeAudioNode(kind, self);
+      self.nodes.push(node);
+      return node;
+    };
+  }
+  this.createGain = make('gain');
+  this.createOscillator = make('oscillator');
+  this.createDynamicsCompressor = make('compressor');
+  this.createConvolver = make('convolver');
+  this.createStereoPanner = make('stereopanner');
+  this.createBufferSource = make('buffersource');
+  this.createPeriodicWave = function() { return {}; };
+  this.createBuffer = function(channels, length) {
+    var data = [];
+    for (var i = 0; i < channels; i++) data.push(new Float32Array(length));
+    return { getChannelData: function(ch) { return data[ch]; } };
+  };
+  this.resume = function() {};
+}
+
+describe('setAudioContext re-binding', function() {
+  var savedWindow, savedAudioContext, savedWebkit, savedSetInterval, savedClearInterval;
+  var intervals, intervalSeq;
+
+  before(function() {
+    savedWindow = global.window;
+    savedAudioContext = global.AudioContext;
+    savedWebkit = global.webkitAudioContext;
+    savedSetInterval = global.setInterval;
+    savedClearInterval = global.clearInterval;
+    global.window = { AudioContext: FakeAudioContext, webkitAudioContext: FakeAudioContext };
+    global.AudioContext = FakeAudioContext;
+    global.webkitAudioContext = FakeAudioContext;
+    intervals = {};
+    intervalSeq = 0;
+    global.setInterval = function(fn, ms) {
+      var id = ++intervalSeq;
+      intervals[id] = { fn: fn, ms: ms };
+      return id;
+    };
+    global.clearInterval = function(id) { delete intervals[id]; };
+  });
+
+  after(function() {
+    global.window = savedWindow;
+    global.AudioContext = savedAudioContext;
+    global.webkitAudioContext = savedWebkit;
+    global.setInterval = savedSetInterval;
+    global.clearInterval = savedClearInterval;
+  });
+
+  function gains(ctx) {
+    return ctx.nodes.filter(function(n) { return n.kind == 'gain'; });
+  }
+  function panners(ctx) {
+    return ctx.nodes.filter(function(n) { return n.kind == 'stereopanner'; });
+  }
+  function oscillators(ctx) {
+    return ctx.nodes.filter(function(n) { return n.kind == 'oscillator'; });
+  }
+
+  it('releases the old context and preserves all sound settings', function() {
+    var ctx1 = new FakeAudioContext();
+    var ctx2 = new FakeAudioContext();
+    var synth = JZZ.synth.Tiny();
+    synth.plug({ context: ctx1 });
+
+    /* populate timbre table, drum map and per-channel settings */
+    synth.setSynth(40, [{ w: 'square', v: 0.99 }]);
+    synth.setSynth(36, [{ w: 'sawtooth', v: 0.77 }], true);
+    synth.program(3, 40);
+    synth.volumeF(3, 0.25);
+    synth.expressionF(3, 0.5);
+    synth.panF(3, 0.75);
+    synth.rpnPitchBendRangeF(3, 1.5);
+    synth.damper(5, true);
+    synth.sxGS([0x40, 0x17, 0x15, 0x01]);   // rhythm on channel 0
+    synth.sxMasterTuningF(0.5);
+
+    var timbreBefore = synth.getSynth(40);
+    var drumBefore = synth.getSynth(36, true);
+    var chvolBefore = gains(ctx1)[8].gain.value;
+    var chpanBefore = panners(ctx1)[3].pan.value;
+
+    /* an active note so notetab is non-empty */
+    synth.pitchBendF(3, 1);
+    synth.noteOn(3, 60, 120);
+    var detuneBefore = oscillators(ctx1).pop().detune.value;
+
+    var timersBefore = Object.keys(intervals).length;
+    assert.ok(timersBefore >= 1, 'ready() created a cleanup interval');
+
+    /* bind the same synth to another AudioContext */
+    synth.plug({ context: ctx2 });
+
+    /* timer is replaced, not stacked */
+    assert.equal(Object.keys(intervals).length, timersBefore,
+      're-binding must not add extra setInterval timers');
+
+    /* getSynth returns the same timbre / drum map as before the switch */
+    assert.deepEqual(synth.getSynth(40), timbreBefore, 'timbre table preserved');
+    assert.deepEqual(synth.getSynth(36, true), drumBefore, 'drum map preserved');
+
+    /* channel volume, pan and bend range are kept */
+    assert.equal(gains(ctx2)[8].gain.value, chvolBefore, 'channel volume preserved');
+    assert.equal(panners(ctx2)[3].pan.value, chpanBefore, 'pan preserved');
+    synth.pitchBendF(3, 1);
+    synth.noteOn(3, 62, 100);
+    assert.equal(oscillators(ctx2).pop().detune.value, detuneBefore,
+      'pitch bend range preserved');
+
+    /* old context nodes are stopped or disconnected */
+    var oldLfo = oscillators(ctx1)[0];
+    assert.ok(oldLfo.stopped > 0, 'old LFO stopped');
+    assert.ok(oldLfo.disconnected > 0, 'old LFO disconnected');
+    assert.ok(gains(ctx1).every(function(n) { return n.disconnected > 0; }),
+      'all old gain nodes disconnected');
+    assert.ok(panners(ctx1).every(function(n) { return n.disconnected > 0; }),
+      'all old channel panner nodes disconnected');
+    assert.ok(ctx1.nodes.filter(function(n) { return n.kind == 'convolver'; })[0].disconnected > 0,
+      'old convolver disconnected');
+    assert.ok(ctx1.nodes.filter(function(n) { return n.kind == 'compressor'; })[0].disconnected > 0,
+      'old compressor disconnected');
+    assert.ok(oscillators(ctx1).every(function(n) { return n.stopped > 0; }),
+      'all old oscillators (LFO and active notes) stopped');
+
+    /* new context has its own running output chain */
+    assert.ok(oscillators(ctx2).some(function(n) { return n.started; }),
+      'new context LFO started');
+  });
+
+  it('re-binding the same context is idempotent', function() {
+    var ctx = new FakeAudioContext();
+    var synth = JZZ.synth.Tiny();
+    synth.plug({ context: ctx });
+    var nodesBefore = ctx.nodes.length;
+    var timersBefore = Object.keys(intervals).length;
+
+    synth.plug({ context: ctx });
+    synth.plug({ context: ctx });
+
+    assert.equal(ctx.nodes.length, nodesBefore, 'no extra nodes on same-context re-bind');
+    assert.equal(Object.keys(intervals).length, timersBefore,
+      'no extra timers on same-context re-bind');
+  });
+
+  it('first binding still initializes the output chain and cleanup timer', function() {
+    var ctx = new FakeAudioContext();
+    var timersBefore = Object.keys(intervals).length;
+    var synth = JZZ.synth.Tiny();
+    assert.equal(Object.keys(intervals).length, timersBefore + 1,
+      'synth creation starts one cleanup timer');
+    synth.plug({ context: ctx });
+    assert.ok(ctx.nodes.length > 0, 'first binding creates audio nodes');
+    assert.ok(oscillators(ctx).some(function(n) { return n.started; }),
+      'first binding starts the LFO');
+    synth.noteOn(0, 60, 127);
+    synth.noteOff(0, 60);
+  });
+});

@@ -361,12 +361,13 @@ function WebAudioTinySynth(opt){
     ready:function(){
       var i;
       this.pg=[]; this.vol=[]; this.ex=[]; this.bend=[]; this.rpnidx=[]; this.brange=[];
-      this.sustain=[]; this.notetab=[]; this.rhythm=[];
+      this.sustain=[]; this.notetab=[]; this.rhythm=[]; this.pan=[];
       this.masterTuningC=0; this.masterTuningF=0; this.tuningC=[]; this.tuningF=[]; this.scaleTuning=[];
       this.maxTick=0, this.playTick=0, this.playing=0; this.releaseRatio=3.5;
       for(var i=0;i<16;++i){
         this.pg[i]=0; this.vol[i]=3*100*100/(127*127);
         this.bend[i]=0; this.brange[i]=0x100;
+        this.ex[i]=1.0; this.pan[i]=64;
         this.tuningC[i]=0; this.tuningF[i]=0;
         this.scaleTuning[i]=[0,0,0,0,0,0,0,0,0,0,0,0];
         this.rhythm[i]=0;
@@ -375,50 +376,10 @@ function WebAudioTinySynth(opt){
       /**/
       this.preroll=0.2;
       this.relcnt=0;
+      this.timerid=null;
+      this.actx=null;
       /* istanbul ignore next */
-      setInterval(
-        function(){
-          if(++this.relcnt>=3){
-            this.relcnt=0;
-            for(var i=this.notetab.length-1;i>=0;--i){
-              var nt=this.notetab[i];
-              if(this.actx.currentTime>nt.e){
-                this._pruneNote(nt);
-                this.notetab.splice(i,1);
-              }
-            }
-            /**/
-          }
-          if(this.playing && this.song.ev.length>0){
-            var e=this.song.ev[this.playIndex];
-            while(this.actx.currentTime+this.preroll>this.playTime){
-              if(e.m[0]==0xff51){
-                this.song.tempo=e.m[1];
-                this.tick2Time=4*60/this.song.tempo/this.song.timebase;
-              }
-              else
-                this.send(e.m,this.playTime);
-              ++this.playIndex;
-              if(this.playIndex>=this.song.ev.length){
-                if(this.loop){
-                  e=this.song.ev[this.playIndex=0];
-                  this.playTick=e.t;
-                }
-                else{
-                  this.playTick=this.maxTick;
-                  this.playing=0;
-                  break;
-                }
-              }
-              else{
-                e=this.song.ev[this.playIndex];
-                this.playTime+=(e.t-this.playTick)*this.tick2Time;
-                this.playTick=e.t;
-              }
-            }
-          }
-        }.bind(this),60
-      );
+      this._startTimer();
       //if(this.internalcontext){
       //  window.AudioContext = window.AudioContext || window.webkitAudioContext;
       //  this.setAudioContext(new AudioContext());
@@ -511,6 +472,8 @@ function WebAudioTinySynth(opt){
             this.chmod[nt.ch].disconnect(nt.o[k].detune);
           } catch (c) {}
         }
+        try { nt.o[k].disconnect(); } catch (c) {}
+        try { nt.g[k].disconnect(); } catch (c) {}
         nt.g[k].gain.value = 0;
       }
     },
@@ -624,6 +587,7 @@ function WebAudioTinySynth(opt){
       this.chvol[ch].gain.setValueAtTime(this.vol[ch]*this.ex[ch],this._tsConv(t));
     },
     setPan:function(ch,v,t){
+      this.pan[ch]=v;
       if(this.chpan[ch])
         this.chpan[ch].pan.setValueAtTime((v-64)/64,this._tsConv(t));
     },
@@ -829,7 +793,90 @@ function WebAudioTinySynth(opt){
     getAudioContext:function(){
       return this.actx;
     },
+    _startTimer:function(){
+      if(this.timerid!=null)
+        return;
+      this.timerid=setInterval(
+        function(){
+          if(!this.actx)
+            return;
+          if(++this.relcnt>=3){
+            this.relcnt=0;
+            for(var i=this.notetab.length-1;i>=0;--i){
+              var nt=this.notetab[i];
+              if(this.actx.currentTime>nt.e){
+                this._pruneNote(nt);
+                this.notetab.splice(i,1);
+              }
+            }
+            /**/
+          }
+          if(this.playing && this.song.ev.length>0){
+            var e=this.song.ev[this.playIndex];
+            while(this.actx.currentTime+this.preroll>this.playTime){
+              if(e.m[0]==0xff51){
+                this.song.tempo=e.m[1];
+                this.tick2Time=4*60/this.song.tempo/this.song.timebase;
+              }
+              else
+                this.send(e.m,this.playTime);
+              ++this.playIndex;
+              if(this.playIndex>=this.song.ev.length){
+                if(this.loop){
+                  e=this.song.ev[this.playIndex=0];
+                  this.playTick=e.t;
+                }
+                else{
+                  this.playTick=this.maxTick;
+                  this.playing=0;
+                  break;
+                }
+              }
+              else{
+                e=this.song.ev[this.playIndex];
+                this.playTime+=(e.t-this.playTick)*this.tick2Time;
+                this.playTick=e.t;
+              }
+            }
+          }
+        }.bind(this),60
+      );
+    },
+    _stopTimer:function(){
+      if(this.timerid!=null){
+        clearInterval(this.timerid);
+        this.timerid=null;
+      }
+    },
+    _releaseAudioContext:function(){
+      /* stop and disconnect everything owned by the old context */
+      this._stopTimer();
+      for(var i=this.notetab.length-1;i>=0;--i){
+        try{ this._pruneNote(this.notetab[i]); }catch(e){}
+      }
+      this.notetab=[];
+      if(!this.actx)
+        return;
+      if(this.lfo){
+        try{ this.lfo.stop(0); }catch(e){}
+        try{ this.lfo.disconnect(); }catch(e){}
+      }
+      for(i=0;i<16;++i){
+        if(this.chvol && this.chvol[i]){ try{ this.chvol[i].disconnect(); }catch(e){} }
+        if(this.chmod && this.chmod[i]){ try{ this.chmod[i].disconnect(); }catch(e){} }
+        if(this.chpan && this.chpan[i]){ try{ this.chpan[i].disconnect(); }catch(e){} }
+      }
+      if(this.rev){ try{ this.rev.disconnect(); }catch(e){} }
+      if(this.conv){ try{ this.conv.disconnect(); }catch(e){} }
+      if(this.out){ try{ this.out.disconnect(); }catch(e){} }
+      if(this.comp){ try{ this.comp.disconnect(); }catch(e){} }
+    },
     setAudioContext:function(actx,dest){
+      /* rebinding the same context is a no-op: do not stack nodes or timers */
+      if(this.actx===actx)
+        return;
+      if(this.actx)
+        this._releaseAudioContext();
       this.audioContext=this.actx=actx;
       this.dest=dest;
       if(!dest)
@@ -884,6 +931,7 @@ function WebAudioTinySynth(opt){
           this.chpan[i]=this.actx.createStereoPanner();
           this.chvol[i].connect(this.chpan[i]);
           this.chpan[i].connect(this.out);
+          this.chpan[i].pan.value=(this.pan[i]-64)/64;
         }
         else{
           this.chpan[i]=null;
@@ -891,11 +939,12 @@ function WebAudioTinySynth(opt){
         }
         this.chmod[i]=this.actx.createGain();
         this.lfo.connect(this.chmod[i]);
-        this.pg[i]=0;
-        this.resetAllControllers(i);
+        /* re-apply the preserved channel state instead of resetting defaults */
+        this.chvol[i].gain.value=this.vol[i]*this.ex[i];
+        this.chmod[i].gain.value=0;
       }
       this.setReverbLev();
-      this.reset();
+      this._startTimer();
     },
   }
 /* webaudio-tinysynth coreobject */
