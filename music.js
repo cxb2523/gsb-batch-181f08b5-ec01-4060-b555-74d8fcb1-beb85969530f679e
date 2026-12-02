@@ -9,6 +9,7 @@ var
 	currentFilter,
 	drag,
 	errorCount = 0,
+	jump = -1,
 	mode,
 	onPlaylist,
 	onSeek,
@@ -36,7 +37,10 @@ const
 	ADD =  1,
 	TOG = .1,
 	REM =  0,
-	SET =  2;
+	SET =  2,
+	// Neutral source for an audio element that must not be playable (also triggers no
+	// error handling: every handler ignores 'data:' sources)
+	SILENT = 'data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==';
 
 function init() {
 	url = document.URL.split('?play=', 2);
@@ -269,7 +273,7 @@ function prepAudio(id) {
 	const a = new Audio();
 
 	a.log = function(msg) {
-		log(msg +' ['+ id +']: '+ decodeURI(a.src.replace(a.baseURI, '')));
+		log(msg +' ['+ id +']: '+ decodeURI(a.src.replace(a.baseURI, '')) + deckInfo(a));
 	};
 
 	a.onloadstart = function() {
@@ -278,7 +282,7 @@ function prepAudio(id) {
 
 	a.oncanplaythrough = function() {
 		a.log('Can play through');
-		a.canplaythrough = true;
+		if (a == audio[track] || isDeckReady(a)) a.canplaythrough = true;
 	};
 
 	a.onplay = function() {
@@ -335,14 +339,33 @@ function prepAudio(id) {
 	};
 
 	a.onerror = function() {
-		a.log('Error: '+ a.error.code +' '+ a.error.message, true);
+		a.log('Error: '+ (a.error ? a.error.code +' '+ a.error.message : 'source failed'), true);
 		if (a.src.startsWith('data')) return;	// autoplay fix
-		dom.playlist.childNodes[cfg.index].setAttribute('error', 1);
+
+		const index = typeof a.index === 'number' ? a.index : -1;
+		if (index >= 0 && cfg.playlist[index] && dom.playlist.childNodes[index])
+			dom.playlist.childNodes[index].setAttribute('error', 1);
+
+		if (a != audio[track]) {	// The preloaded (next) track failed: drop it, playNext will re-prep
+			if (a.prepped) {
+				a.prepped = false;
+				errorCount++;
+			}
+			return;
+		}
+
+		// The playing track failed. Count it and never leave the index on an entry that
+		// can't play: advance only if there is a valid next entry, otherwise stop.
 		errorCount++;
-		if (errorCount >= maxerrors)
+		releaseDeck(+!track);
+		if (errorCount >= maxerrors) {
+			a.log('Too many errors, stopping playback', true);
 			errorCount = 0;
-		else if (a == audio[track])
-				playNext();
+			stop();
+			return;
+		}
+		if (index + 1 < cfg.playlist.length) playNext(true);
+		else stop();
 	};
 
 	a.onabort = function() {
@@ -361,13 +384,114 @@ function prepAudio(id) {
 		a.log('Waiting (need to buffer)');
 	}
 
-	a.src = 'data:audio/wav;base64,UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQIAAACAgA==';
+	a.src = SILENT;
 	a.autoplay = true;
 	a.preload = 'auto';
 	a.load();
 
 	return a;
 }
+
+function deckInfo(a) {
+	if (!a) return '';
+	const deck = (typeof audio !== 'undefined' && audio) ? audio.indexOf(a) : -1;
+	return ' (deck '+ deck +', index '+ (typeof a.index === 'number' ? a.index : '-') +', prepped '+ !!a.prepped +')';
+}
+
+function deckMatchesEntry(a) {
+	// The deck's stored index must still exist in the playlist and the deck must still
+	// hold exactly that entry's source. Anything else means the target is stale.
+	return !!a
+		&& a.prepped
+		&& typeof a.index === 'number'
+		&& a.index >= 0
+		&& cfg.playlist[a.index]
+		&& a.getAttribute('src') === esc(root + cfg.playlist[a.index].path);
+}
+
+function isDeckReady(a) {
+	// A valid preload must still point at the entry the next playback will use, and
+	// never at the song that is already playing.
+	return deckMatchesEntry(a)
+		&& a.index !== cfg.index
+		&& a.index === nextIndex();
+}
+
+function releaseDeck(a) {
+	// Invalidate a deck: it must not be playable anymore and must not count as preloaded.
+	if (!a || a !== audio[0] && a !== audio[1]) return;
+	a.prepped = false;
+	a.index = -1;
+	a.canplaythrough = false;
+	clearInterval(a.fade);
+	a.fade = null;
+	try { a.pause(); } catch (e) {}
+	a.autoplay = false;
+	a.src = SILENT;	// Handlers ignore data: sources, so the reset can't trigger an error loop
+	try { a.load(); } catch (e) {}
+}
+
+function invalidatePreload() {
+	const a = audio[+!track];
+	if (!a || !a.prepped) return;
+	releaseDeck(a);
+	clearInterval(retry);
+	log('Preload invalidated' + deckInfo(a), true);
+	reportState('invalidatePreload');
+}
+
+function releaseAllDecks() {
+	clearInterval(retry);
+	releaseDeck(audio[0]);
+	releaseDeck(audio[1]);
+}
+
+function syncPreload() {
+	// Called after every playlist mutation: if the preloaded deck no longer holds the
+	// entry that the next playback would use, drop it. It is re-prepped before playing.
+	if (cfg.playlist.length == 0 || cfg.index < 0) {
+		releaseAllDecks();
+		jump = -1;
+	} else {
+		const a = audio[+!track];
+		if (a && a.prepped && !isDeckReady(a)) invalidatePreload();
+	}
+	reportState('syncPreload');
+}
+
+function preloadIndex() {
+	return audio && audio[+!track] && audio[+!track].prepped ? audio[+!track].index : -1;
+}
+
+function nextIndex() {
+	// The entry the next playback will use:
+	// - a following playlist entry, if there is one (random promotes a random upcoming
+	//   entry into index+1 before playing, so index+1 remains the target);
+	// - index 0 when repeating an exhausted playlist;
+	// - the entry a library/random continuation just enqueued (found via the preload).
+	if (cfg.playlist.length == 0) return -1;
+	if (cfg.index + 1 < cfg.playlist.length) return cfg.index + 1;
+	if (cfg.after == 'repeatplaylist') return 0;
+	const a = audio && audio[+!track];
+	if (a && a.prepped && typeof a.index === 'number' && a.index >= 0 && a.index < cfg.playlist.length)
+		return a.index;
+	return -1;
+}
+
+function reportState(where) {
+	// Debug trace of the two invariants used for verification: the playing index and
+	// the preloaded index, plus which entry each deck actually holds.
+	if (!cfg.debug) return;
+	const p = audio[+!track];
+	log('STATE ['+ where +'] play='+ cfg.index
+		+' expectedNext='+ nextIndex()
+		+' preload='+ preloadIndex()
+		+' deck0='+ (audio[0].index >= 0 ? audio[0].index : '-')
+		+' deck1='+ (audio[1].index >= 0 ? audio[1].index : '-')
+		+ (p && p.prepped && cfg.playlist[p.index] ? ' preload['+ cfg.playlist[p.index].path +']' : ''));
+}
+
+
 
 function buildLibrary(root, folder, element) {
 	var li, i, f, cover = false;
@@ -650,18 +774,35 @@ function dropItem(e) {
 	log('Playback index to '+ cfg.index);
 }
 
+function adjustIndexForMove(indexfrom, indexto) {
+	// Shared by drag & drop and the random-mode promotion in prepNext. keepparity with
+	// the splice position used by moveItem/moveIndex.
+	if (cfg.index == -1) return;
+	if (indexfrom == cfg.index)
+		cfg.index = indexfrom < indexto ? indexto - 1 : indexto;
+	else if (indexfrom < cfg.index && indexto > cfg.index)
+		cfg.index--;
+	else if (indexfrom > cfg.index && indexto <= cfg.index)
+		cfg.index++;
+}
+
 function moveItem(drag, to, indexfrom, indexto) {
 	dom.playlist.insertBefore(drag, to);
 	cfg.playlist.splice(indexto - (indexfrom < indexto ? 1 : 0), 0, cfg.playlist.splice(indexfrom, 1)[0]);
 	log('Playback index from '+ cfg.index);
-	if (cfg.index != -1) {
-		if (indexfrom == cfg.index)
-			cfg.index = indexfrom < indexto ? indexto - 1 : indexto;
-		else if (indexfrom < cfg.index && indexto > cfg.index)
-			cfg.index--;
-		else if (indexfrom > cfg.index && indexto <= cfg.index)
-			cfg.index++;
-	}
+	adjustIndexForMove(indexfrom, indexto);
+	syncPreload();	// Reordering can move another entry into the preloaded slot
+}
+
+function moveIndex(indexfrom, indexto) {
+	// Move a playlist entry by indices (used by random-mode prepNext, which has no DOM node
+	// to drag). Mirrors moveItem's splice position so cfg.index stays correct.
+	if (indexfrom == indexto || !cfg.playlist[indexfrom]) return;
+	const entry = cfg.playlist.splice(indexfrom, 1)[0];
+	cfg.playlist.splice(indexto - (indexfrom < indexto ? 1 : 0), 0, entry);
+	adjustIndexForMove(indexfrom, indexto);
+	syncPreload();
+	buildPlaylist();
 }
 
 function removeItem(e) {
@@ -673,11 +814,16 @@ function removeItem(e) {
 	dom.playlist.removeChild(dom.playlist.childNodes[index]);
 	if (cfg.index != -1 && index <= cfg.index)
 		cfg.index--;
+	if (cfg.playlist.length == 0)
+		cfg.index = -1;
 	if (cfg.index != -1 && !playing)
 		cls(dom.playlist.childNodes[cfg.index], 'playing', ADD);
 	endDrag();
 	resizePlaylist();
 	undimSong(removed.path);
+	syncPreload();	// Deleting an entry shifts the preloaded target
+	if (playing && cfg.index == -1)
+		releaseAllDecks();
 }
 
 function getIndex(li) {
@@ -818,16 +964,24 @@ function next() {
 	if (!cfg.locked) playNext();
 }
 
+function nextIndex() {
+	// The index that the next playback will use, given the current playlist and random
+	// mode. Random picks a slot after the current position and promotes it into index+1,
+	// so the entry at index+1 is then the next song. "Play next" entries always win.
+	if (cfg.index + 1 >= cfg.playlist.length) return -1;
+	if (cfg.random && !cfg.playlist[cfg.index + 1].playNext)
+		return cfg.index + 1;	// Slot will be filled by prepNext's random shuffle
+	return cfg.index + 1;
+}
+
 function prepNext() {
+	if (cfg.locked) return;
 	if (cfg.playlist.length > cfg.index + 1) {
 		log('prepNext from playlist');
 		if (cfg.random && !cfg.playlist[cfg.index + 1].playNext) {
-			const next = cfg.index + ~~(Math.random() * (cfg.playlist.length - cfg.index));
-			const drag = dom.playlist.childNodes[next],
-				to = dom.playlist.childNodes[cfg.index + 1],
-				indexfrom = next,
-				indexto = cfg.index + 1;
-			moveItem(drag, to, indexfrom, indexto);
+			const next = cfg.index + 1 + ~~(Math.random() * (cfg.playlist.length - cfg.index - 1));
+			log('prepNext: random picks index '+ next);
+			moveItemByIndex(next, cfg.index + 1);
 		}
 		load(cfg.index + 1);
 	} else if (cfg.after != 'stopplayback') {
@@ -917,29 +1071,43 @@ function load(id, addtoplaylist = false) {
 	if (addtoplaylist == 'next') add(id, true);
 	else if (addtoplaylist) add(id);
 
+	const target = addtoplaylist ? cfg.index + 1 : id;
+	const entry = cfg.playlist[target];
+	if (!entry) {	// Nothing valid to preload: make sure no stale deck survives
+		log('load: no playlist entry at index '+ target +', dropping preload', true);
+		invalidatePreload();
+		reportState('load(no entry)');
+		return;
+	}
+
 	const a = audio[+!track];
 	a.prepped = true;
-	a.index = addtoplaylist ? cfg.index + 1 : id;
-	log('a.index = '+ a.index);
+	a.index = target;
 	a.autoplay = false;
 	a.canplaythrough = false;
-	a.src = esc(root + cfg.playlist[a.index].path);
+	a.src = esc(root + entry.path);
 	a.load();
 	clearInterval(a.fade);
 	a.fade = null;
 	a.volume = cfg.volume;
+	log('Preload -> index '+ a.index +': '+ entry.path);
 
 	retry = setInterval(function() {
+		if (!a.prepped || a.index != target) {	// Target moved on, stop retrying a stale source
+			clearInterval(retry);
+			return;
+		}
 		if (a.buffered.length == 0 || a.buffered.end(a.buffered.length - 1) < Math.min(5, a.duration)) {
 			a.log('No connection. Retrying', true);
 			a.load();
 		} else clearInterval(retry);
 	}, 8000);
+	reportState('load');
 }
 
 function play(id) {
-	load(id);
-	stop();
+	if (!cfg.playlist[id]) return log('play: no playlist entry at index '+ id, true);
+	jump = id;
 	playNext();
 }
 
@@ -967,6 +1135,7 @@ function shuffle(e) {
 		var j = nextIndex + ~~(Math.random() * range);
 		[cfg.playlist[i], cfg.playlist[j]] = [cfg.playlist[j], cfg.playlist[i]];
 	}
+	syncPreload();	// The upcoming entry may have changed: drop a stale preload
 	buildPlaylist();
 }
 
@@ -1145,6 +1314,7 @@ function fillPlaylist(pl) {
 		pl = pl.playlist;
 	}
 	for (var i in pl) cfg.playlist.push(pl[i]);
+	syncPreload();
 	buildPlaylist();
 }
 
@@ -1188,6 +1358,7 @@ function add(id, next = false) {
 
 	resizePlaylist();
 	log('Add to playlist (#'+ i +'): '+ s.path);
+	syncPreload();	// "Play next" insertion replaces what used to be the upcoming entry
 	if (!played.includes(id)) {
 		played.push(id);
 		if (cfg.after == 'randomfiltered')
@@ -1204,22 +1375,59 @@ function playNext(ended = false) {
 			delete li.playNext;
 		}
 	}
-	if (cfg.index + 1 == cfg.playlist.length && !audio[+!track].prepped && cfg.after == 'stopplayback') return;
-	if (!audio[+!track].prepped) {
-		log('PlayNext: not prepped');
-		prepNext();
-		stop();
+
+	// Explicit jump (clicked playlist item / previous) overrides automatic advance.
+	let requested = jump;
+	jump = -1;
+
+	if (cfg.playlist.length == 0) {	// Nothing to play: release everything and stop
+		releaseAllDecks();
+		if (!ended) stop();
+		return reportState('playNext(empty)');
 	}
-	if (audio[+!track].index && (!cfg.playlist[audio[+!track].index] || esc(root + cfg.playlist[audio[+!track].index].path) != audio[+!track].getAttribute('src'))) {
-		log('PlayNext: last minute adjustment to playlist detected, prepping next track', true);
-		prepNext();
+
+	if (requested >= 0 && !cfg.playlist[requested]) requested = -1;	// Vanished entry falls back to automatic advance
+	if (requested < 0 && cfg.index + 1 >= cfg.playlist.length && cfg.after == 'stopplayback') {
+		log('PlayNext: end of playlist, releasing preload');
+		releaseAllDecks();
+		if (!ended) stop();
+		return reportState('playNext(end)');
 	}
+
+	let a = audio[+!track],
+		valid = requested >= 0 ? deckMatchesEntry(a) && a.index === requested : isDeckReady(a);
+
+	if (!valid) {
+		log('PlayNext: ' + (a.prepped ? 'stale preload, re-prepping' : 'not prepped') + deckInfo(a), true);
+		releaseDeck(a);
+		if (requested >= 0) load(requested);
+		else prepNext();
+		a = audio[+!track];
+		valid = requested >= 0 ? deckMatchesEntry(a) && a.index === requested : isDeckReady(a);
+	}
+
+	if (!valid || !cfg.playlist[a.index]) {	// Never advance onto an invalid position
+		log('PlayNext: no valid next track', true);
+		releaseAllDecks();
+		jump = -1;
+		if (!ended) stop();
+		return reportState('playNext(none)');
+	}
+
 	if (!ended && !cfg.crossfade) stop();
 
+	const previous = audio[track];	// Deck that was playing until this switch
 	track ^= 1;
-	const a = audio[track],
-		index = cfg.index = a.index;
+	a = audio[track];
+	const index = cfg.index = a.index;
 	start(a);
+	if (previous != a) {
+		if (previous.paused) releaseDeck(previous);	// No stale source may survive on the old deck
+		else {	// Still fading out (crossfade): strip its index so it can never be played again
+			previous.prepped = false;
+			previous.index = -1;
+		}
+	}
 
 	const path = cfg.playlist[cfg.index].path,
 		nfo = getSongInfo(path),
@@ -1250,10 +1458,12 @@ function playNext(ended = false) {
 		navigator.mediaSession.metadata.artist = nfo.artist;
 		navigator.mediaSession.metadata.artwork = [{ src: cover }];
 	}
+	reportState('playNext');
 }
 
 function start(a) {
 	a.prepped = false;
+	a.index = typeof a.index === 'number' && a.index >= 0 ? a.index : cfg.index;
 /*	if (!a.canplaythrough)
 		return setTimeout(function() {
 			start(a);
@@ -1263,9 +1473,10 @@ function start(a) {
 	if (typeof promise !== 'undefined')
 		promise.catch(function(e) {
 			log(e, true);
-			if (e.code == 9)
+			if (e.code == 9) {
 				setToast({ 'className': 'error', 'textContent': str.errorfile });
-			else if (cfg.autoplay && e.name == 'NotAllowedError')
+				if (a == audio[track]) a.onerror();	// Same failure chain as a load error
+			} else if (cfg.autoplay && e.name == 'NotAllowedError')
 				setToast({ 'className': 'error', 'textContent': str.errorautoplay });
 		});
 	dom.seek.disabled = 0;
@@ -1433,15 +1644,19 @@ function menu(e) {
 
 function clearPlaylist() {
 	if (cfg.locked || mode || cfg.playlist.length == 0 || !confirm(str.clearplaylist)) return;
-	audio[0].prepped = audio[1].prepped = false;
+	stop();
+	releaseAllDecks();	// No playlist left: nothing may stay preloaded or playable
 	cfg.playlist.length = 0;
 	cfg.index = -1;
+	jump = -1;
+	errorCount = 0;
 	dom.playlist.innerHTML = '';
 	resizePlaylist();
 	if (cfg.removesongs) dom.removesongs.click();
 	ffor(tree, function(f) {
 		cls(f, 'dim', REM);
 	});
+	reportState('clearPlaylist');
 }
 
 function resizePlaylist() {
