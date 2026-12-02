@@ -13,7 +13,7 @@ Sibling to [Dolly](https://usedolly.dev) ([repo](https://github.com/eakbulut/dol
 - **28 cues in 7 families** — pointer, press, toggle, feedback, notify, motion, state
 - **4 themes** — default, soft, mechanical, glass — or your own transform, or a full [sound set](#sound-sets)
 - **Cues are data** — edit any cue's layers with `getSpec()`/`playSpec()`, or visually in the [Cue Designer](https://usefoley.dev/#designer)
-- **7.6 kB** minified + gzipped for the whole API — 5.9 kB for the usual `bind` + `play` + `set`, since it tree-shakes; zero dependencies, one ES module
+- **7.9 kB** minified + gzipped for the whole API — 5.9 kB for the usual `bind` + `play` + `set`, since it tree-shakes; zero dependencies, one ES module
 - **Placed in space** — `pan` or 3D `pos` per play, or `set({ localize })` to pan every bound cue to where its element sits on screen
 - **Markup, not wiring** — `data-foley-*` attributes on the elements you already have; one `bind()` covers the whole page, including markup rendered later and keyboard focus, and `observe()` sounds elements that appear or change state on their own
 - **Defensive by design** — master limiter, 60ms per-cue cooldown, ±30-cent humanization; loops go quiet in background tabs; `stop()` handles, looping, and ducking built in
@@ -234,7 +234,7 @@ set({ theme: "glass" }); // "default" | "soft" | "mechanical" | "glass"
 - A **master limiter** (DynamicsCompressor as brick-wall safety) so overlapping cues never clip.
 - A **60ms per-cue cooldown** so hover storms and fast sliders stay musical instead of machine-gunning.
 - **Humanization**: each performance drifts up to ±30 cents in pitch and ±8% in level, applied to the whole cue at once — repeated ticks sound performed, not stamped.
-- **Looping cues fall silent in a background tab** and resume when it's visible again, so a forgotten `play("loading", { loop: true })` can't serenade someone from a tab they've left. One-shots still fire — a `ping` for an incoming message is the point.
+- **Looping cues have an explicit lifecycle.** Muting (`set({ muted: true })`) or switching to a background tab tears the loop's timer down rather than leaving it firing into silence; unmuting or returning to visibility re-arms it from that moment and continues, with no catch-up for the repetitions that were skipped. A `set({ theme })` or sound-set change while a loop runs changes the *next* repetition while the voices already ringing finish naturally — no silence gap, no doubled sound. `handle.stop()` clears the timer and fades the performance's own buses, is safe to call repeatedly, and a re-triggered same-named loop never shares state with the stopped one. One-shots still fire regardless — a `ping` for an incoming message is the point, even from a hidden tab.
 
 ## Framework packages
 

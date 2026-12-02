@@ -74,8 +74,14 @@ play("complete");  // a long task finishing
 const h = play("loading", { loop: true }); // repeats until stopped
 await work();
 h.stop();          // ~20ms fade; then play("complete")
-                   // loops go quiet while the tab is hidden, and resume on return -
-                   // you do not need a visibilitychange listener for this
+                   // loops go quiet while the tab is hidden and while muted, and
+                   // resume from the current moment when the gate reopens - the
+                   // skipped repetitions are not made up. You do not need a
+                   // visibilitychange listener for this.
+                   // stop() is idempotent and tears the timer down, so a later
+                   // play("loading", { loop: true }) never revives this handle.
+                   // Switching theme mid-loop changes the next repetition only;
+                   // the voices already ringing finish on their own.
 set({ duck: 0.3 }); // attenuate everything while a video/call plays; duck: 1 restores
 ```
 

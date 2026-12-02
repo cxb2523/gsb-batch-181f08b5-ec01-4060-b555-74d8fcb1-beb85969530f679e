@@ -1,6 +1,7 @@
-/* Background-tab silence for looping cues. The gate itself needs an AudioContext and
-   a real document.hidden, so behavior is verified in a browser; these guards pin the
-   two decisions that are easy to undo by accident. */
+/* Background-tab and mute handling for looping cues. The full pause/resume
+   lifecycle is exercised behaviorally in loop.test.mjs with a fake
+   AudioContext and a manual clock; these guards pin the structural decisions
+   that are easy to undo by accident. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -20,17 +21,24 @@ test("loop repetitions are gated on tab visibility, not just mute", () => {
     "guard the document reference - the module is imported in node by this very suite");
 });
 
-test("the loop interval actually uses the gate", () => {
-  assert.ok(/setInterval\(\(\) => \{ if \(loopAudible\(\)\) once\(\); \}/.test(src),
-    "the loop must call loopAudible(), or the gate is dead code");
+test("a gate change reconciles every registered loop's timer", () => {
+  /* the gate is no longer consulted inside a firing interval: pausing is a real
+     lifecycle transition that tears the timer down. Both gate entry points must
+     sweep the registered loops, or mute/visibility changes become dead code. */
+  assert.ok(/for \(const loop of activeLoops\) loop\.sync\(\)/.test(src),
+    "mute and visibility changes must reconcile every active loop");
+  assert.ok(/document\.addEventListener\("visibilitychange"/.test(src),
+    "the visibility gate needs a visibilitychange listener to re-arm timers");
+  assert.ok(/function makeLoop\(/.test(src) && /loop\.sync\(\)/.test(src),
+    "each loop owns a sync() that arms or pauses its own timer");
 });
 
 test("one-shots are NOT gated: a background ping is the whole point of a ping", () => {
-  /* only the loop's setInterval may consult the gate; the initial once() must not */
+  /* only the loop machinery may consult the gate; the initial once() must not */
   const perform = src.match(/function perform\([\s\S]*?\n\}\n/);
   assert.ok(perform, "perform() not found");
   const beforeLoop = perform[0].slice(0, perform[0].indexOf("if (opts.loop)"));
-  assert.ok(!/loopAudible/.test(beforeLoop),
+  assert.ok(!/loopAudible|makeLoop/.test(beforeLoop),
     "the first performance must fire regardless of visibility");
 });
 

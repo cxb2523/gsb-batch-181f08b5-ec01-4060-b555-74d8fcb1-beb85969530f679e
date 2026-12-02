@@ -5,7 +5,7 @@
    https://github.com/eakbulut/foley
    ============================================================ */
 
-export const version = "2.9.0";
+export const version = "2.10.0";
 
 /* ---------------- engine ---------------- */
 const T = {
@@ -476,7 +476,11 @@ export function set(opts) {
     T.settings.space = opts.space;
     if (T.ctx) T.wet.gain.setTargetAtTime(opts.space, T.ctx.currentTime, 0.02);
   }
-  if (opts.muted != null) { T.settings.muted = opts.muted; T.applyGain(); }
+  if (opts.muted != null) {
+    T.settings.muted = opts.muted;
+    T.applyGain();
+    for (const loop of activeLoops) loop.sync();
+  }
   if (opts.transpose != null) T.settings.transpose = opts.transpose;
   if (opts.hover != null) T.settings.hover = opts.hover;
   if (opts.theme != null) {
@@ -551,16 +555,67 @@ export function panFor(el) {
 }
 
 /* A loop in a backgrounded tab is noise from a page the user can't see, and an
-   AudioContext is not reliably suspended there - so repetitions are skipped while the
-   tab is hidden. One-shots are deliberately left alone: a ping for an incoming message
-   is exactly what a background tab should still be allowed to do. setInterval keeps
-   running either way, so the loop simply picks up again when the tab comes back. */
+   AudioContext is not reliably suspended there - so looping performances are
+   paused (their timer is torn down) while the tab is hidden or the engine is
+   muted. Pausing is a real lifecycle state, not a check inside a firing timer:
+   no rescheduling happens at all while the gate is shut, so nothing is queued
+   and nothing is "owed". When the gate opens again each loop arms a fresh timer
+   from that moment and simply continues - missed repetitions are never made up.
+   One-shots are deliberately left alone: a ping for an incoming message is
+   exactly what a background tab should still be allowed to do. */
 function loopAudible() {
   return !T.settings.muted && !(typeof document !== "undefined" && document.hidden);
 }
 
-/* shared performance path: cooldown, humanization, loop, stop handle, emit */
-function perform(key, spec, opts, emitName, emitFamily) {
+/* Every live looping performance registers here, so a gate change (mute or
+   visibility) can pause/resume the whole set with one sweep. A handle that has
+   been stopped removes itself, which is what keeps a re-triggered same-named
+   loop from ever touching the previous performance. */
+const activeLoops = new Set();
+let visibilityWired = false;
+
+function wireVisibility() {
+  if (visibilityWired || typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  visibilityWired = true;
+  document.addEventListener("visibilitychange", () => {
+    for (const loop of activeLoops) loop.sync();
+  });
+}
+
+function makeLoop(everyMs, fire) {
+  const loop = {
+    timer: null,
+    stopped: false,
+    clearTimer() {
+      if (this.timer != null) { clearInterval(this.timer); this.timer = null; }
+    },
+    arm() {
+      if (this.stopped || this.timer != null) return;
+      this.timer = setInterval(fire, Math.max(80, everyMs));
+    },
+    pause() { this.clearTimer(); },
+    /* reconcile state with the gate: timer exists only while audible and alive */
+    sync() {
+      if (this.stopped) return;
+      if (loopAudible()) this.arm(); else this.pause();
+    },
+    stop() {
+      this.stopped = true;
+      this.clearTimer();
+      activeLoops.delete(this);
+    },
+  };
+  activeLoops.add(loop);
+  wireVisibility();
+  loop.sync();
+  return loop;
+}
+
+/* shared performance path: cooldown, humanization, loop, stop handle, emit.
+   resolveSpec, when given, is re-invoked for every loop repetition, so a theme
+   or sound-set change mid-loop reaches the next repetition while the voices
+   already scheduled simply finish on their own. */
+function perform(key, spec, opts, emitName, emitFamily, resolveSpec) {
   const nowMs = performance.now();
   if (nowMs - (T._cool[key] || 0) < 60) return;
   T._cool[key] = nowMs;
@@ -591,7 +646,7 @@ function perform(key, spec, opts, emitName, emitFamily) {
      do. A tail that swings with the source reads as the walls moving, not the button. */
   const sendBus = ctx.createGain(); sendBus.connect(T.verb);
 
-  function once() {
+  function once(currentSpec) {
     const t0 = ctx.currentTime + 0.015;
     const prevT = T.settings.transpose;
     /* humanization: +/-30 cents and +/-8% level per performance - whole cue shifts together */
@@ -599,30 +654,35 @@ function perform(key, spec, opts, emitName, emitFamily) {
     T.settings.transpose = prevT + (opts.pitch || 0) + drift;
     T._scale = (opts.volume != null ? opts.volume : 1) * (0.92 + Math.random() * 0.16);
     T._bus = bus; T._sendBus = sendBus;
-    runSpec(spec, t0);
+    runSpec(currentSpec, t0);
     T._bus = null; T._sendBus = null;
     T._scale = 1;
     T.settings.transpose = prevT;
   }
-  once();
+  once(spec);
 
-  let iv = null;
+  let loop = null;
   if (opts.loop) {
     const period = ((opts.every != null ? opts.every : specDuration(spec)) + 0.06) * 1000;
-    iv = setInterval(() => { if (loopAudible()) once(); }, Math.max(80, period));
+    loop = makeLoop(period, () => once(resolveSpec ? resolveSpec() : spec));
   }
   emit("play", { name: emitName, family: emitFamily });
 
   let stopped = false;
+  let disconnectTimer = null;
   return {
     stop() {
       if (stopped) return;
       stopped = true;
-      if (iv) clearInterval(iv);
+      /* the whole lifecycle ends here: no timer ticks again, and the bus fades
+         so nothing already ringing can outlast the performance it belonged to */
+      if (loop) loop.stop();
       const t = ctx.currentTime;
       bus.gain.setTargetAtTime(0, t, 0.02);
       sendBus.gain.setTargetAtTime(0, t, 0.02);
-      setTimeout(() => { try { bus.disconnect(); sendBus.disconnect(); if (place) place.disconnect(); } catch (e) { /* already gone */ } }, 300);
+      disconnectTimer = setTimeout(() => {
+        try { bus.disconnect(); sendBus.disconnect(); if (place) place.disconnect(); } catch (e) { /* already gone */ }
+      }, 300);
     },
   };
 }
@@ -635,7 +695,9 @@ function perform(key, spec, opts, emitName, emitFamily) {
 export function play(name, opts) {
   const cue = CUES[name];
   if (!cue) return;
-  return perform(name, effectiveSpec(name), opts, name, cue.cat);
+  /* re-resolved on every loop repetition so a mid-loop theme/sound-set switch
+     changes the next repetition without silencing or doubling the current one */
+  return perform(name, effectiveSpec(name), opts, name, cue.cat, () => effectiveSpec(name));
 }
 
 /** Play a custom spec (array of layers). It is normalized/clamped first.

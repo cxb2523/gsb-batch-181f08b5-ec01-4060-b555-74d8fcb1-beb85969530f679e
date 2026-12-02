@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.10.0
+- **Looping cues now have an explicit, predictable lifecycle.** A loop is a registered object with one timer that exists only while it is audible; muting (`set({ muted: true })`) or hiding the page *tears the timer down* instead of leaving a firing interval that skips work. Unmuting or returning to visibility arms a fresh timer from that moment and simply continues — the repetitions that would have landed while the gate was shut are never made up, so nothing is queued or "owed".
+- **Theme and sound-set changes reach a running loop immediately.** Every repetition now re-resolves the cue's effective spec, so `set({ theme })` mid-loop changes the next repetition's timbre and pitch while the voices already scheduled ring out naturally — no whole-cue silence, no doubled voices.
+- **`stop()` ends the whole performance, not just the fade.** It clears the loop timer and fades the performance's own buses; the handle is idempotent, and a stopped loop unregisters itself, so re-triggering the same cue can never revive or touch the previous performance's timer.
+- **Page visibility behaves exactly like mute** (`visibilitychange` drives the same pause/resume sweep), and one-shot cues stay completely untouched by the loop gates — a `ping` for an incoming message still sounds from a hidden or muted-engine page, since muting attenuates the master rather than scheduling silence.
+- Test coverage: a fake `AudioContext` plus a manual clock (`test/loop.test.mjs`) records scheduling counts, timer teardown, post-theme pitch shifts, bus disconnection, repeat-`stop()` safety, same-cue replay isolation, and hide/show pause-resume without real timers or an audio device.
+
 ## 2.9.0
 - **`observe()`**: sound elements that appear, leave, or change state — `data-foley-enter`, `data-foley-exit`, `data-foley-change`. A toast mounting, a dialog unmounting, a drawer flipping `aria-expanded` all used to need a lifecycle hook or an effect; now they need an attribute. One `MutationObserver` per root.
 - Opt-in rather than started by `bind()`, because it watches for the life of the page: the usual `bind` + `play` + `set` bundle is byte-identical before and after this release (5.9 kB), since `observe` tree-shakes out when unused.
