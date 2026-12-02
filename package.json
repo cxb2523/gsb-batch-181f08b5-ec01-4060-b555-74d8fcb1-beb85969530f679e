@@ -1,0 +1,39 @@
+{
+	"name": "truedraft",
+	"private": true,
+	"version": "0.0.1",
+	"type": "module",
+	"packageManager": "pnpm@11.28.11+sha512.740184d10f81f5d5b165be88560ee7ba62406c4134896abc27a580109eec2f47c1e41d91251c944c2cababcb1c22461799ebb72de2ec625af2030b0e36c735a3",
+	"imports": {
+		"#lib": "./src/lib/index.js",
+		"#lib/*": "./src/lib/*"
+	},
+	"scripts": {
+		"dev": "vite dev",
+		"build": "vite build && wrangler deploy --dry-run --outdir dist",
+		"prepare": "svelte-kit sync",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"test": "vitest run",
+		"db:migrate": "yes | wrangler d1 migrations apply truedraft --local",
+		"db:query": "wrangler d1 execute truedraft --local --command"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "5.20261019.1",
+		"@sveltejs/adapter-cloudflare": "^8.0.1",
+		"@sveltejs/kit": "^3.1.0",
+		"@sveltejs/vite-plugin-svelte": "^7.1.2",
+		"@types/node": "^22.19.20",
+		"@types/three": "^0.187.0",
+		"svelte": "^5.57.1",
+		"svelte-check": "^4.7.5",
+		"typescript": "^6.0.0",
+		"vite": "^8.0.16",
+		"vitest": "^5.1.1",
+		"wrangler": "^4.165.0"
+	},
+	"dependencies": {
+		"jspdf": "^4.2.1",
+		"pdfjs-dist": "^6.5.438",
+		"three": "^0.187.0"
+	}
+}

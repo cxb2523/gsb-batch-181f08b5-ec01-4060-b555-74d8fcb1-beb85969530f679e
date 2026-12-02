@@ -1,0 +1,6 @@
+minimumReleaseAge: 10080
+onlyBuiltDependencies: []
+allowBuilds:
+  core-js: set this to true or false
+  esbuild: false
+  workerd: false

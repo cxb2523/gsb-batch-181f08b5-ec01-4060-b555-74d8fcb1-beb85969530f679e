@@ -1,0 +1,58 @@
+# TrueDraft CAD
+
+> Open-source (AGPL-3.0) browser-native 2D and multi-story 3D architectural floor plan CAD studio with zero signup required to draft, trace sketches, import AutoCAD .DXF files, inspect 3D cutaways and walkthroughs, and compute material takeoffs.
+
+## Key Capabilities
+
+- Precision 2D architectural floor plan drafting in imperial (ft-in) or metric (m) units with snap guides, live dimension chains, and automatic room area detection.
+- Multi-story building support with aligned floor levels, basements, lofts, and combined whole-building material takeoffs.
+- Real-time 3D cutaway and first-person walkthrough viewport powered by Three.js.
+- Sketch and photo tracing to convert hand-drawn floor plans or reference images into editable CAD walls.
+- AutoCAD .DXF import and layered R12 .DXF export using standard AIA architectural layers (A-WALL, A-DOOR, A-GLAZ, A-ELEC, A-PLMB, A-AREA).
+- True-to-scale 1/4" = 1'-0" (plus 3/16"=1', 1/8"=1', 1:50, 1:100) vector Blueprint PDF sheets on Letter, Tabloid 11x17, and Arch D 24x36 with title blocks, door and window schedules, 3D .OBJ export, watertight binary .STL 3D-print export (1:50 to 1:200 with 1.2 mm FDM wall enforcement and Split-by-Floor multi-story support), and .CSV drywall, paint, baseboard, and flooring material takeoffs.
+
+## Free vs One-Time Licenses
+
+- **Free (Zero Signup):** Draft unlimited 2D/3D floor plans in the browser, load all 14 starter templates, run 1 free AI sketch/photo trace, import .DXF files, inspect 3D cutaways and walkthroughs, and preview watermarked blueprint sheets and live material takeoffs.
+- **Single Project Pack ($9 one-time):** Clean watermark-free Scaled Blueprint PDF, layered AutoCAD .DXF, 3D .OBJ, 4K PNG, SVG, and .CSV takeoff exports plus 5 AI sketch traces for one project.
+- **Pro Lifetime ($29 one-time):** Unlimited clean exports across unlimited projects forever, multi-story PDF packets & stacked 3D .OBJ, 25 AI sketch traces, custom title block, commercial use, cloud save, and portable license key recovery.
+- **Studio & Contractor ($79 one-time, 5 seats):** Everything in Pro for 5 team seats, 500 AI sketch traces, custom firm branding on title blocks, and commercial client deliverables.
+- **Billing & Refunds:** Zero subscriptions, zero recurring renewals, and a 14-day no-questions-asked refund guarantee.
+
+## Interactive Tools & Floor Plan Guides
+
+- [TrueDraft CAD Home](https://www.truedraftcad.com/): Overview of the browser-native 2D/3D architectural floor plan CAD studio and one-time license options.
+- [Interactive CAD Studio](https://www.truedraftcad.com/studio): Full-screen 2D/3D floor plan editor with zero signup required.
+- [Floor Plan Templates Catalog](https://www.truedraftcad.com/templates): 14 editable architectural starter templates including houses, ADUs, barndominiums, basements, garages, and kitchens.
+- [Sketch & Photo to CAD](https://www.truedraftcad.com/sketch-to-cad): Trace hand-drawn sketches and floor plan photos into scaled editable CAD drawings.
+- [Floor Plan to AutoCAD .DXF](https://www.truedraftcad.com/floor-plan-to-dxf): Convert floor plans into layered AutoCAD R12 .DXF files organized by AIA layers.
+- [Two-Story House Plan Maker](https://www.truedraftcad.com/two-story-house-plan-maker): Draft aligned multi-level residential house plans with stair alignment and combined takeoffs.
+- [ADU Floor Plan Maker](https://www.truedraftcad.com/adu-floor-plan-maker): Plan backyard ADUs and garage conversions with square-footage and setback reference tools.
+- [Barndominium Floor Plan Maker](https://www.truedraftcad.com/barndominium-floor-plan-maker): Design post-frame barndominiums and shop-house footprints with clear-span bay calculators.
+- [Finished Basement Floor Plan Maker](https://www.truedraftcad.com/basement-floor-plan-maker): Plan finished basement suites with an IRC R310 egress window and R305 ceiling height calculator.
+- [Detached Garage & Workshop Floor Plan Maker](https://www.truedraftcad.com/garage-floor-plan-maker): Design 2-car, 3-car, and workshop garages with vehicle bay clearance and slab volume calculators.
+- [Kitchen Floor Plan Maker](https://www.truedraftcad.com/kitchen-floor-plan-maker): Plan kitchen remodels with an NKBA work triangle, island aisle clearance, and countertop takeoff calculator.
+- [Bathroom Floor Plan Maker](https://www.truedraftcad.com/bathroom-floor-plan-maker): Design primary and hall bathrooms with an IRC and NKBA clearance checker, exhaust fan CFM sizer, and wet-zone tile and backer board takeoff calculator.
+- [Duplex Floor Plan Maker](https://www.truedraftcad.com/duplex-floor-plan-maker): Plan side-by-side and two-story duplexes with a buildable lot coverage, IRC R302 party-wall separation, and combined two-unit material takeoff calculator.
+- [Office Floor Plan Maker](https://www.truedraftcad.com/office-floor-plan-maker): Lay out small commercial office suites with a desk density, IBC Business Group B occupancy load, ADA aisle clearance, and workstation circuit calculator.
+- [2D Blueprint to 3D](https://www.truedraftcad.com/blueprint-to-3d): Turn 2D floor plans and blueprints into real-time 3D cutaways, walkthroughs, and .OBJ meshes.
+- [Floor Plan to 3D Print .STL](https://www.truedraftcad.com/floor-plan-to-stl): Convert floor plans into watertight binary .STL files for FDM 3D printing with an interactive scale and build-plate fit calculator, 1.2 mm minimum wall enforcement, and Split-by-Floor multi-story exports.
+- [Material Takeoff Calculator](https://www.truedraftcad.com/material-takeoff-calculator): Estimate drywall sheets, interior paint gallons, baseboard linear feet, and flooring square footage directly from room dimensions.
+- [No-Subscription Floor Plan Software](https://www.truedraftcad.com/floor-plan-software-no-subscription): Compare one-time CAD licensing against recurring monthly floor plan software subscriptions.
+- [Open Source & Self-Hosting](https://www.truedraftcad.com/open-source): Source code, AGPL-3.0 license details, and self-hosting instructions.
+- [14-Day Refund Guarantee](https://www.truedraftcad.com/refunds): Direct self-service refund request and support contact details.
+- [Account & License Recovery](https://www.truedraftcad.com/account): Email sign-in, saved cloud projects, and license key lookup.
+- [Legal, Terms & Privacy](https://www.truedraftcad.com/legal): Terms of service, privacy policy, and conceptual drafting disclaimer.
+
+## Open Source & Technical Stack
+
+- **Repository:** https://github.com/truedraftcad/truedraft-cad
+- **License:** GNU Affero General Public License v3.0 (AGPL-3.0)
+- **Stack:** SvelteKit 5, TypeScript, Three.js, pure-TypeScript 2D planar CAD geometry engine, pdf-lib vector blueprint exporter, and AutoCAD R12 .DXF exporter.
+
+## Contact & Legal
+
+- **Email:** anders@truedraftcad.com
+- **Phone:** +1 (256) 377-6675
+- **Operator:** Lindberg Moore LLC, 2261 Market Street #31560, San Francisco, CA 94114, United States
+- **Conceptual Drafting Disclaimer:** TrueDraft CAD generates scaled architectural floor plans, CAD files, and material estimates for space planning, renovation design, and contractor communication. Verify all measurements on site before construction. Building permit submissions in your jurisdiction may require review and a stamp from a licensed architect or structural engineer.
