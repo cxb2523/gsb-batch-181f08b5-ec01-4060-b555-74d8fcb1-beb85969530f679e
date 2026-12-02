@@ -858,9 +858,11 @@ export async function createTypographyEngine(canvas) {
       offCanvas,
       ctx,
       tex: null,
-      settledCached: false,
-      lastWasActive: false,
-      lastYouHighlight: false,
+      // Deterministic texture-cache key: the 2D canvas is re-rasterized only when
+      // an input that actually affects its pixels changes. Time is part of the key,
+      // so scrubbing backward/forward always repaints instead of reusing a frame
+      // left behind by a previous visit. `null` = never painted yet.
+      cacheKey: null,
     };
   });
 
@@ -1383,10 +1385,16 @@ export async function createTypographyEngine(canvas) {
     c.restore();
   }
 
-  let lastShellUpdateFrame = -1;
+  let lastShellCacheKey = '';
   function updateShellTexture(t, f0, activeLineIdx, activeCol, kick) {
-    if (f0 === lastShellUpdateFrame) return;
-    lastShellUpdateFrame = f0;
+    // The shell canvas depends on continuous time (minimap typed chars, terminal
+    // type-in, status-bar counters), the active line/column and the kick envelope.
+    // Keying on every one of those inputs — including the raw time — makes the
+    // texture a pure function of the current state: two visits to the same state
+    // reuse it, while a different time inside the same animation frame repaints.
+    const cacheKey = `${t.toFixed(5)}|${f0}|${activeLineIdx}|${activeCol}|${kick}`;
+    if (cacheKey === lastShellCacheKey) return;
+    lastShellCacheKey = cacheKey;
 
     const c = shellCtx;
     c.clearRect(0, 0, SHELL_W, SHELL_H);
@@ -1553,9 +1561,44 @@ export async function createTypographyEngine(canvas) {
     return { fbo, tex, w, h };
   }
 
+  function deleteFboPair(pair) {
+    if (!pair) return;
+    gl.deleteFramebuffer(pair.fbo);
+    gl.deleteTexture(pair.tex);
+  }
+
   function ensureFramebuffers(w, h) {
-    if (w === fboW && h === fboH) return;
+    if (w === fboW && h === fboH && sceneFBO) return;
+
+    // Release every offscreen target from the previous size BEFORE creating new
+    // ones. Overwriting the handles without deleting would leak GPU memory on
+    // every resize and leave stale textures bound to the new framebuffers.
+    if (sceneFBO) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(sceneFBO);
+      gl.deleteTexture(sceneColorTex);
+      gl.deleteTexture(sceneCocTex);
+      gl.deleteFramebuffer(dofFBO);
+      gl.deleteTexture(dofTex);
+      deleteFboPair(mistA);
+      deleteFboPair(mistB);
+      deleteFboPair(glowTightA);
+      deleteFboPair(glowTightB);
+      deleteFboPair(glowMidA);
+      deleteFboPair(glowMidB);
+      deleteFboPair(glowWideA);
+      deleteFboPair(glowWideB);
+      deleteFboPair(anamA);
+      deleteFboPair(anamB);
+    }
+
     fboW = w; fboH = h;
+
+    // Downscale chain must never reach a zero dimension (a 0x0 texture makes its
+    // framebuffer incomplete and raises GL_INVALID_FRAMEBUFFER_OPERATION on draw).
+    const halfW = Math.max(1, w >> 1), halfH = Math.max(1, h >> 1);
+    const quartW = Math.max(1, w >> 2), quartH = Math.max(1, h >> 2);
+    const eighthW = Math.max(1, w >> 3), eighthH = Math.max(1, h >> 3);
 
     sceneFBO = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFBO);
@@ -1564,22 +1607,28 @@ export async function createTypographyEngine(canvas) {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneColorTex, 0);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, sceneCocTex, 0);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error('Scene framebuffer incomplete at ' + w + 'x' + h);
+    }
 
     dofFBO = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, dofFBO);
     dofTex = makeRenderTex(w, h, true);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, dofTex, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error('DOF framebuffer incomplete at ' + w + 'x' + h);
+    }
 
-    mistA      = makeFboPair(w >> 1, h >> 1);
-    mistB      = makeFboPair(w >> 1, h >> 1);
-    glowTightA = makeFboPair(w >> 1, h >> 1);
-    glowTightB = makeFboPair(w >> 1, h >> 1);
-    glowMidA   = makeFboPair(w >> 2, h >> 2);
-    glowMidB   = makeFboPair(w >> 2, h >> 2);
-    glowWideA  = makeFboPair(w >> 3, h >> 3);
-    glowWideB  = makeFboPair(w >> 3, h >> 3);
-    anamA      = makeFboPair(w >> 2, h >> 2);
-    anamB      = makeFboPair(w >> 2, h >> 2);
+    mistA      = makeFboPair(halfW, halfH);
+    mistB      = makeFboPair(halfW, halfH);
+    glowTightA = makeFboPair(halfW, halfH);
+    glowTightB = makeFboPair(halfW, halfH);
+    glowMidA   = makeFboPair(quartW, quartH);
+    glowMidB   = makeFboPair(quartW, quartH);
+    glowWideA  = makeFboPair(eighthW, eighthH);
+    glowWideB  = makeFboPair(eighthW, eighthH);
+    anamA      = makeFboPair(quartW, quartH);
+    anamB      = makeFboPair(quartW, quartH);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
@@ -1596,13 +1645,30 @@ export async function createTypographyEngine(canvas) {
       pl.ghostText ? pl.ghostText.tAccept + 0.45 : 0,
       pl.tooltip ? pl.tooltip.t1 + 0.35 : 0
     );
-    const activeStateChanged = pl.lastWasActive !== isActiveLine;
-    const youStateChanged = pl.youSpans.length > 0 && pl.lastYouHighlight !== youHighlightOn;
     const hasSelectActive = pl.selectSpans && pl.selectSpans.length > 0;
-    const needsDynamic = isActiveLine || t <= settleCutoff || activeStateChanged || youStateChanged || !!pl.squiggle || hasSelectActive || !!pl.ghostText || !!pl.tooltip;
-    if (!needsDynamic && pl.settledCached) return true;
-    pl.lastWasActive = isActiveLine;
-    pl.lastYouHighlight = youHighlightOn;
+    const needsDynamic = isActiveLine || t <= settleCutoff || !!pl.squiggle || hasSelectActive || !!pl.ghostText || !!pl.tooltip;
+
+    // A selection block visible at this exact instant (its alpha/width are time
+    // driven), so its presence has to participate in the cache decision.
+    let selectVisible = false;
+    if (hasSelectActive) {
+      for (const sp of pl.selectSpans) {
+        if (t >= sp.t0 && t <= sp.t1 + 0.25) { selectVisible = true; break; }
+      }
+    }
+
+    // Deterministic cache key covering every input the 2D canvas depends on.
+    //  - Dynamic phase: the raw time is in the key, so any scrub (forward or
+    //    backward) to a different instant repaints with that instant's content;
+    //    revisiting the exact same state reuses the texture.
+    //  - Settled phase: only state flips (active line, word highlight, selection)
+    //    can change pixels, so the key omits time and the texture stays cached.
+    const statePart = `${isActiveLine ? 1 : 0}|${youHighlightOn ? 1 : 0}|${selectVisible ? 1 : 0}`;
+    const cacheKey = needsDynamic
+      ? `dyn|${t.toFixed(5)}|${statePart}`
+      : `settled|${statePart}`;
+    if (cacheKey === pl.cacheKey) return true;
+    pl.cacheKey = cacheKey;
 
     const c = pl.ctx;
     c.clearRect(0, 0, LINE_CANVAS_W, LINE_CANVAS_H);
@@ -1920,7 +1986,6 @@ export async function createTypographyEngine(canvas) {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, pl.offCanvas);
     gl.generateMipmap(gl.TEXTURE_2D);
 
-    pl.settledCached = !needsDynamic;
     return true;
   }
 
@@ -2337,11 +2402,11 @@ export async function createTypographyEngine(canvas) {
   }
 
   function resetState() {
-    lastShellUpdateFrame = -1;
+    // Invalidate every texture cache so the next frame is computed purely from
+    // its own time/state, never from content painted before the reset.
+    lastShellCacheKey = '';
     for (const pl of parsedLines) {
-      pl.settledCached = false;
-      pl.lastWasActive = false;
-      pl.lastYouHighlight = false;
+      pl.cacheKey = null;
     }
   }
 
@@ -2349,5 +2414,19 @@ export async function createTypographyEngine(canvas) {
     meta: META,
     renderAtTime,
     resetState,
+    // Determinism diagnostics: read-only snapshots of the internal texture-cache
+    // state. Used by the scrub/resize tests; safe to call at any time.
+    _debug() {
+      return {
+        fboW,
+        fboH,
+        shellCacheKey: lastShellCacheKey,
+        lines: parsedLines.map((pl, i) => ({
+          lineIdx: i,
+          blank: !!pl.blank,
+          cacheKey: pl.cacheKey,
+        })),
+      };
+    },
   };
 }
