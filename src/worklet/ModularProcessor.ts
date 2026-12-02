@@ -35,29 +35,68 @@ export class ModularProcessor extends AudioWorkletProcessor {
       return;
     }
     if (msg.type === 'loadGraph') {
+      const generation = msg.generation;
       try {
         this.loadGraph(msg.graph);
-        this.port.postMessage({ type: 'graphLoaded', success: true });
+        this.port.postMessage({ type: 'graphLoaded', success: true, generation });
       } catch (err) {
         this.port.postMessage({
           type: 'error',
           message: err instanceof Error ? err.message : 'Unknown error',
+          generation,
         });
       }
     }
   }
 
+  /**
+   * Applies a new graph while preserving DSP state.
+   *
+   * Modules already present keep their instance (and therefore oscillator
+   * phase, delay tails, slew position, ...). Only added ids get a fresh
+   * instance; removed ids are disposed so their buffers are released. Every
+   * surviving instance is then fully re-bound: fresh input/output buffers and
+   * fresh connection references, so no stale buffer from the previous graph
+   * can survive a rewiring.
+   */
   loadGraph(graph: Graph): void {
-    this.modules.clear();
-    this.sortedModules = [];
-    this.outputModule = null;
+    const nextIds = new Set<string>();
 
     for (const modDef of graph.modules) {
-      const module = this.createModule(modDef);
-      this.modules.set(modDef.id, module);
+      nextIds.add(modDef.id);
+      const existing = this.modules.get(modDef.id);
 
+      if (existing) {
+        if (existing.kind !== modDef.kind) {
+          // Same id but a different module kind: the old instance cannot be
+          // reused. Dispose it and build the new kind from scratch.
+          existing.dispose();
+          this.modules.set(modDef.id, this.createModule(modDef));
+        } else {
+          // Reuse the running instance. Adopt the graph's parameter snapshot
+          // (a slider edit that was already applied live stays in effect, and
+          // a reload can never resurrect a stale value) and re-read any
+          // cached param fields without touching DSP state.
+          existing.rebindParams(modDef.params || {});
+        }
+      } else {
+        this.modules.set(modDef.id, this.createModule(modDef));
+      }
+    }
+
+    // Dispose and forget modules that the new graph no longer contains.
+    for (const [id, module] of this.modules) {
+      if (!nextIds.has(id)) {
+        module.dispose();
+        this.modules.delete(id);
+      }
+    }
+
+    this.outputModule = null;
+    for (const modDef of graph.modules) {
       if (modDef.kind === 'OUTPUT') {
-        this.outputModule = module as OutputModule;
+        this.outputModule = this.modules.get(modDef.id) as OutputModule;
+        break;
       }
     }
 
@@ -89,6 +128,12 @@ export class ModularProcessor extends AudioWorkletProcessor {
     return new ModuleClass(def.id, def.kind, def.params || {});
   }
 
+  /**
+   * Rebinds every surviving instance to fresh I/O buffers and rebuilds the
+   * connection/topology tables. Connection sources always point at the
+   * current output buffers — references from a previous wiring are dropped —
+   * so reused modules can never read or write a stale buffer.
+   */
   rebuild(connections: Connection[]): void {
     const inDegree = new Map<string, number>();
     const adjacency = new Map<string, string[]>();
@@ -100,6 +145,7 @@ export class ModularProcessor extends AudioWorkletProcessor {
 
       // Initialize output buffers
       const outputPorts = this.getOutputPorts(module.kind);
+      module.outputs = {};
       for (const port of outputPorts) {
         module.outputs[port] = new Float32Array(128);
       }
@@ -164,9 +210,10 @@ export class ModularProcessor extends AudioWorkletProcessor {
     // Handle circular patching (feedback loops)
     // Any modules not in sorted are part of cycles - process them after sorted ones
     // Feedback connections naturally have a 1-block delay (~2.7ms at 48kHz)
+    const sortedSet = new Set(sorted);
     const unsorted: string[] = [];
     for (const [id] of this.modules) {
-      if (!sorted.includes(id)) {
+      if (!sortedSet.has(id)) {
         unsorted.push(id);
       }
     }
@@ -203,6 +250,47 @@ export class ModularProcessor extends AudioWorkletProcessor {
       OUTPUT: ['out'],
     };
     return ports[kind] || [];
+  }
+
+  /** Test/introspection hook: the live DSP instance for a module id. */
+  getModule(id: string): Module | undefined {
+    return this.modules.get(id);
+  }
+
+  /** Test/introspection hook: current processing order, ids only. */
+  getSortedModuleIds(): string[] {
+    return this.sortedModules.map((m) => m.id);
+  }
+
+  /** Test/introspection hook: every input binding after the latest rebuild. */
+  getConnectionBindings(): Array<{
+    targetId: string;
+    targetPort: string;
+    sourceId: string;
+    sourcePort: string;
+    buffer: Float32Array;
+  }> {
+    const bindings: Array<{
+      targetId: string;
+      targetPort: string;
+      sourceId: string;
+      sourcePort: string;
+      buffer: Float32Array;
+    }> = [];
+    for (const module of this.sortedModules) {
+      for (const [targetPort, sources] of Object.entries(module.inputConnections)) {
+        for (const source of sources) {
+          bindings.push({
+            targetId: module.id,
+            targetPort,
+            sourceId: source.sourceId,
+            sourcePort: source.sourcePort,
+            buffer: source.buffer,
+          });
+        }
+      }
+    }
+    return bindings;
   }
 
   private getScopeSamples(module: Module): number[] | null {

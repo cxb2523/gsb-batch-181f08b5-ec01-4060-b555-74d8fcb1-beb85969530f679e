@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2020"],
+    "types": []
+  },
+  "include": [
+    "src/test/**/*",
+    "src/worklet/**/*",
+    "src/hooks/engineSync.ts",
+    "src/types/**/*"
+  ],
+  "exclude": ["node_modules", "dist"]
+}

@@ -37,7 +37,26 @@ export abstract class Module {
     this.applyParams();
   }
 
+  /**
+   * Adopts a parameter snapshot from a reloaded graph and refreshes any
+   * cached fields. DSP state (phase, delay buffers, slew position) is left
+   * untouched, so a reused instance keeps sounding with the new values.
+   */
+  rebindParams(params: ModuleParams): void {
+    this.params = { ...(params || {}) };
+    this.applyParams();
+  }
+
   protected applyParams(): void {}
+
+  /**
+   * Release DSP resources (delay buffers, scratch memory) when the module is
+   * removed from the graph. Stateless modules can keep the default no-op.
+   * Called once by ModularProcessor when the module's id disappears.
+   */
+  dispose(): void {
+    this.scratchBuffers.clear();
+  }
 
   getScratchBuffer(): Float32Array {
     if (!this.scratchBuffers.has('temp')) {

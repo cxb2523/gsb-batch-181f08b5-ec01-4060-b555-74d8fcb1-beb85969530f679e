@@ -3,6 +3,9 @@ import type { Graph } from './graph';
 export interface LoadGraphMessage {
   type: 'loadGraph';
   graph: Graph;
+  // Monotonic reload id; echoed back on graphLoaded/error so the UI can
+  // match an ack to the specific loadGraph that produced it.
+  generation: number;
 }
 
 export interface SetParamMessage {
@@ -15,11 +18,13 @@ export interface SetParamMessage {
 export interface GraphLoadedMessage {
   type: 'graphLoaded';
   success: true;
+  generation: number;
 }
 
 export interface ErrorMessage {
   type: 'error';
   message: string;
+  generation?: number;
 }
 
 export interface ScopeFrame {

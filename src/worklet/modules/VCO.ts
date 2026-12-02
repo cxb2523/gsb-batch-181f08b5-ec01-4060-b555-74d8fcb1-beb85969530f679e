@@ -30,6 +30,16 @@ export class VCO extends Module {
     this.shape = (params.vcoShape as 'sine' | 'tri' | 'saw' | 'square') || 'saw';
   }
 
+  /** Test/introspection hook: current oscillator phase in [0, 1). */
+  get phaseValue(): number {
+    return this.phase;
+  }
+
+  /** Test/introspection hook: cached base frequency (volts). */
+  get freqValue(): number {
+    return this.freq;
+  }
+
   process(): void {
     const out = this.outputs.out;
     const pitch = this.inputs.pitch || new Float32Array(128);

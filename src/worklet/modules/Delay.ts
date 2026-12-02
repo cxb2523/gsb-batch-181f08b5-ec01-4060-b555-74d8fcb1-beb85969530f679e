@@ -11,7 +11,7 @@ export const DELAY_PARAM_KEYS = {
 } as const;
 
 export class Delay extends Module {
-  private buffer: Float32Array;
+  private buffer: Float32Array | null;
   private writeIndex: number;
   private maxSamples: number;
   private delayTime: number;
@@ -37,6 +37,18 @@ export class Delay extends Module {
     this.mix = params.mix !== undefined ? params.mix : 0.4;
   }
 
+  /** Test/introspection hook: false once the delay line has been released. */
+  get hasBuffer(): boolean {
+    return this.buffer !== null;
+  }
+
+  override dispose(): void {
+    // Drop the (potentially multi-megabyte) ring buffer so a deleted delay
+    // module no longer holds audio memory or stale tail samples.
+    this.buffer = null;
+    super.dispose();
+  }
+
   process(): void {
     const input = this.inputs.in || new Float32Array(128);
     const out = this.outputs.out;
@@ -48,6 +60,8 @@ export class Delay extends Module {
       this.inputConnections.feedback && this.inputConnections.feedback.length > 0;
     const hasMixCv = this.inputConnections.mix && this.inputConnections.mix.length > 0;
     const sr = (globalThis as { sampleRate?: number }).sampleRate || 48000;
+    const buffer = this.buffer;
+    if (!buffer) return;
 
     for (let i = 0; i < 128; i++) {
       const timeMod = hasTimeCv && timeCv ? (timeCv[i] / 5) * 2 : 0;
@@ -63,10 +77,10 @@ export class Delay extends Module {
       let readIndex = this.writeIndex - delaySamples;
       if (readIndex < 0) readIndex += this.maxSamples;
 
-      const delayed = this.buffer[readIndex];
+      const delayed = buffer[readIndex];
       const dry = input[i];
       out[i] = dry * (1 - mix) + delayed * mix;
-      this.buffer[this.writeIndex] = dry + delayed * feedback;
+      buffer[this.writeIndex] = dry + delayed * feedback;
 
       this.writeIndex += 1;
       if (this.writeIndex >= this.maxSamples) this.writeIndex = 0;

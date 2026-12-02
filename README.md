@@ -27,7 +27,9 @@ Open the printed URL, press **▶ Play**, then:
   `Delete` / `Backspace`.
 - **Tweak parameters** with the sliders and selects inside each node. Changes
   go to the engine live; nothing is rebuilt, so oscillators keep their phase
-  and delays keep their tails.
+  and delays keep their tails. Structural changes (adding/removing a module or
+  cable) reuse the surviving DSP instances, so untouched modules keep sounding
+  across the reload too.
 - **Demo patches** loads one of the feedback patches described below.
 - **Randomize** generates a new patch (tick **Binaural** for a slow stereo drone).
 - **Share** copies a link; the URL always tracks the current patch, so a
@@ -87,15 +89,25 @@ The UI is a plain model–view–controller split; the DOM is never the source o
   - `useGraphState.ts`: owns the graph and exposes the actions views dispatch.
   - `useAudioEngine.ts`: AudioWorklet lifecycle. Adding/removing modules or
     cables reloads the engine graph; parameter edits are diffed into `setParam`
-    messages; moving nodes never touches it.
+    messages; moving nodes never touches it. `engineSync.ts` keeps the UI's
+    record of sent parameters aligned with the engine across reloads and
+    replays any parameter edits that arrive while a reload is in flight.
 - **View** — `src/components/`
-  - `board/Board.tsx`, `DraggableNode.tsx`, `Edge.tsx`, `SelectionBox.tsx`: the
+  - `board/Board.tsx`, `DraggableNode.ts`, `Edge.tsx`, `SelectionBox.tsx`: the
     SpaceNotes canvas, adapted to port-to-port cables.
   - `ModuleCard.tsx`, `board/Port.tsx`, `Scope.tsx`: a module node with ports,
     sliders and a live oscilloscope.
 - **Engine** — `src/worklet/`: `ModularProcessor` runs every module's DSP in one
   AudioWorklet, with a `setParam` message that lets modules re-read params in
-  place via `applyParams`.
+  place via `applyParams`. On a graph reload it reuses module instances by id
+  (oscillator phase, delay tails and slew position survive), creates instances
+  only for new ids, disposes removed ones (releasing their buffers), and
+  rebinds every survivor to fresh I/O buffers and connection references.
+- **Tests** — `src/test/` runs under [Vitest](https://vitest.dev/) in Node,
+  using a small AudioWorklet global-scope emulation
+  (`audioWorkletHarness.ts`): instance reuse and topology in
+  `ModularProcessor.test.ts`, parameter reconciliation and reload-window
+  edits in `engineSync.test.ts`.
 
 ## Scripts
 
@@ -104,7 +116,9 @@ npm run dev         # dev server
 npm run build       # type-check + production build (dist/)
 npm run preview     # serve dist/
 npm run lint        # eslint
-npm run type-check  # app + worklet type-check
+npm run type-check  # app + worklet + test type-check
+npm test            # vitest unit tests (node, no browser needed)
+npm run test:watch  # vitest in watch mode
 ```
 
 ## Deploying

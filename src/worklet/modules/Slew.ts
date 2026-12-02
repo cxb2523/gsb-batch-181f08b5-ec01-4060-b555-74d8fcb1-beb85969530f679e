@@ -27,6 +27,11 @@ export class Slew extends Module {
     this.fallTime = params.fallTime !== undefined ? Math.max(0.001, params.fallTime) : 0.5;
   }
 
+  /** Test/introspection hook: current slewed output value (volts). */
+  get currentValue(): number {
+    return this.value;
+  }
+
   process(): void {
     const out = this.outputs.out;
     const input = this.inputs.in;
