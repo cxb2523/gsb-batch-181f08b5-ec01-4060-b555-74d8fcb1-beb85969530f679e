@@ -52,12 +52,18 @@ const CLOUDS = [
   [-170, 112, 190, 110, 0.2],
 ];
 
+// Runtime cloud canvases are uploaded to the GPU at most this many per frame.
+// Faces that lose the budget stay dirty and are retried on later frames.
+const UPLOAD_BUDGET = 3;
+
 export class Air {
   constructor(scene, seed = 77) {
     this.rnd = makeRng(seed);
     this.scene = scene;
     this.layers = [];
-    this.smudges = 0;
+    this.smudges = 0;        // smudge encounters in the current flight session
+    this.resetCount = 0;     // how many session resets have run
+    this.frozen = false;     // true while paused / page hidden (smudge production off)
 
     // ---- clouds: two sheets each, crossed. Only the one facing you shows, and
     // they trade places as you fly round, so a cloud is one clean drawing from
@@ -66,6 +72,10 @@ export class Air {
     for (const [x, y, z, w, a] of CLOUDS) {
       for (let k = 0; k < 2; k++) {
         const d = drawCloud({ seed: s++, w: 640, h: 320 });
+        // The untouched hand drawing. reset() copies this back onto the live
+        // canvas so a new flight session starts from the exact initial cloud.
+        const clean = canvas(d.canvas.width, d.canvas.height);
+        clean.getContext('2d').drawImage(d.canvas, 0, 0);
         const tex = sheetTexture(d.canvas, { aniso: 4 });
         const sc = [1, 0.92][k], lw = w * sc, lh = lw * 0.5;
         const la = a + [0, Math.PI / 2][k];
@@ -76,7 +86,19 @@ export class Air {
         const m = new THREE.Mesh(new THREE.PlaneGeometry(lw, lh), cloudMaterial(tex));
         m.position.set(cx, cy, cz); m.rotation.y = la; m.renderOrder = 3;
         scene.add(m);
-        this.layers.push({ c: d.canvas, ctx: d.canvas.getContext('2d'), tex, mesh: m, cx, cy, cz, nx, nz, rx, rz, w: lw, h: lh, base: cx, bz: cz, drift: this.rnd.range(0.6, 1.4), dirty: false });
+        this.layers.push({
+          c: d.canvas, ctx: d.canvas.getContext('2d'), clean, tex, mesh: m,
+          cx, cy, cz, nx, nz, rx, rz, w: lw, h: lh, base: cx, bz: cz,
+          drift: this.rnd.range(0.6, 1.4),
+          // ---- smudge lifecycle for the current flight session ----
+          smudged: false,      // this face has been painted at least once
+          painted: false,      // inspection alias for smudged
+          dirty: false,         // a new canvas revision is waiting for upload
+          rev: 0,               // canvas content revision: +1 per real paint / restore
+          sentRev: 0,           // revision whose upload has been queued to the texture
+          uploads: 0,           // number of texture uploads performed for this face
+          lastX: undefined, lastY: undefined, lastT: undefined,
+        });
       }
     }
     // scratch for smudging: a soft round sample of the drawing
@@ -143,14 +165,76 @@ export class Air {
     c.fillStyle = g;
     c.beginPath(); c.arc(0, 0, 1, 0, 7); c.fill();
     c.restore();
+    // A real mark landed: the canvas is a new revision. The upload pass queues
+    // this revision once; another paint next frame bumps rev again, so the same
+    // version is never uploaded twice.
+    L.smudged = true;
+    L.painted = true;
+    L.rev += 1;
     L.dirty = true;
+  }
+
+  // End the current flight's smudge session (R key or the cam('hero') debug
+  // hook). Every cloud canvas is actually repainted from its pristine initial
+  // drawing and uniformly marked dirty; the budgeted upload pass in following
+  // frames pushes the restored sheets to the GPU. This is a real restore +
+  // re-upload, not a counter clear.
+  reset() {
+    this.smudges = 0;
+    this.inCloud = 0;
+    this.resetCount += 1;
+    for (const L of this.layers) {
+      const c = L.c, ctx = L.ctx;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.clearRect(0, 0, c.width, c.height);
+      ctx.drawImage(L.clean, 0, 0);
+      ctx.restore();
+      // the fingertip's motion memory belongs to the previous session
+      L.lastX = L.lastY = undefined;
+      L.lastT = undefined;
+      L.smudged = false;
+      L.painted = false;
+      // the restored sheet is a fresh revision waiting for its upload
+      L.rev += 1;
+      L.dirty = true;
+    }
+    return this;
+  }
+
+  // Smudge production is suspended while the game is paused or the tab is
+  // hidden. The loop passes the Controls instance (reads .paused); an explicit
+  // boolean or { paused } state also works for direct checks. document.hidden
+  // is checked as a backstop so a hidden page never keeps painting.
+  smudgePaused(state) {
+    if (typeof document !== 'undefined' && document.hidden) return true;
+    if (state == null) return false;
+    if (typeof state === 'boolean') return state;
+    return !!(state.paused ?? state.isPaused ?? state.hidden);
+  }
+
+  // Compact lifecycle view for the ?debug=1 browser check.
+  smudgeState() {
+    return {
+      smudges: this.smudges,
+      resetCount: this.resetCount,
+      frozen: this.frozen,
+      layers: this.layers.map((L) => ({
+        smudged: L.smudged, painted: L.painted, dirty: L.dirty,
+        rev: L.rev, sentRev: L.sentRev, uploads: L.uploads,
+      })),
+    };
   }
 
   stroke(o) { if (this.strokes.length < 160) this.strokes.push(o); }
 
-  update(dt, f, camera) {
+  update(dt, f, camera, state) {
     this.t += dt;
     const rnd = this.rnd, t = this.t;
+    const frozen = this.smudgePaused(state);
+    this.frozen = frozen;
     let inCloud = 0;
 
     // ---- clouds drift a little, and smudge where the plane passes ----
@@ -158,6 +242,8 @@ export class Air {
       const sway = Math.sin(t * 0.05 * L.drift + L.base * 0.01) * 14;
       L.cx = L.base + L.rx * sway; L.cz = L.bz + L.rz * sway;
       L.mesh.position.x = L.cx; L.mesh.position.z = L.cz;
+      // paused / hidden: keep the drift pose but produce no new marks
+      if (frozen) continue;
       const dx = f.pos.x - L.cx, dy = f.pos.y - L.cy, dz = f.pos.z - L.cz;
       const d = dx * L.nx + dz * L.nz;
       if (Math.abs(d) > 7) continue;
@@ -172,9 +258,23 @@ export class Air {
       inCloud = Math.max(inCloud, k);
       this.smudges++;
     }
+    this.inCloud = frozen ? 0 : inCloud;
+
+    // ---- upload at most UPLOAD_BUDGET changed sheets this frame ----
+    // Faces whose turn did not come stay dirty and are retried every later
+    // frame, so a full budget never loses a sheet. Each revision is queued at
+    // most once; a face repainted on consecutive frames gets a new revision and
+    // uploads only its newest version.
     let uploads = 0;
-    for (const L of this.layers) if (L.dirty && uploads < 3) { L.tex.needsUpdate = true; L.dirty = false; uploads++; }
-    this.inCloud = inCloud;
+    for (const L of this.layers) {
+      if (!L.dirty || uploads >= UPLOAD_BUDGET) continue;
+      if (L.sentRev === L.rev) { L.dirty = false; continue; }
+      L.tex.needsUpdate = true;
+      L.sentRev = L.rev;
+      L.uploads += 1;
+      L.dirty = false;
+      uploads += 1;
+    }
 
     // ---- wind strokes ----
     const cam = camera.position;

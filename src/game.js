@@ -88,7 +88,7 @@ export async function boot(q, loader, onReady) {
     town: { position: [...CAMERAS.town.pos], target: [...CAMERAS.town.at] },
     motion: { position: chase.pos.toArray(), target: chase.look.toArray() },
   };
-  let controls = null, plane = null;
+  let controls = null, plane = null, air = null;
   installWorldTaste({
     camera, ready, cameras: shots,
     setTimeScale: (s) => { timeScale = s; },
@@ -96,6 +96,9 @@ export async function boot(q, loader, onReady) {
       if (name === 'hero' || name === 'motion') {
         fixed = null; hold = name === 'hero';
         flight.reset(); chase.snap(flight);
+        // the taste shots replay the spawn flight: cloud smudges belong to the
+        // previous session and must be restored before the new one is framed
+        if (air) air.reset();
         if (controls) { controls.started = true; controls.paused = false; }
       } else { fixed = { pos: shots[name].position, at: shots[name].target }; hold = true; }
     },
@@ -112,7 +115,7 @@ export async function boot(q, loader, onReady) {
   };
   const t0 = performance.now();
   const world = await buildWorld(scene, renderer, step);
-  const air = new Air(scene);
+  air = new Air(scene);
   plane = buildPlane();
   scene.add(plane);
   // its shadow on the map: a soft smudge that slides away from the sun
@@ -152,7 +155,7 @@ export async function boot(q, loader, onReady) {
       else if (what === 'pause') { sound.hush(true); if (showHud) { hintEl.hidden = false; requestAnimationFrame(() => hintEl.classList.add('on')); } }
       else if (what === 'resume') { sound.hush(false); hintEl.classList.remove('on'); timer.reset(); }
       else if (what === 'mute') sound.setMuted(!sound.muted);
-      else if (what === 'reset') { flight.reset(); chase.snap(flight); }
+      else if (what === 'reset') { flight.reset(); chase.snap(flight); air.reset(); }
       else if (what === 'key') { if (controls.started) sound.start(); void arg; }
     },
   });
@@ -201,7 +204,9 @@ export async function boot(q, loader, onReady) {
     if (!fixed) chase.update(flight, Math.max(live ? dt : 0, 1e-4)); else setFixed(fixed);
     for (const s of world.spin) s.mesh.rotation.z = worldT * s.speed;
     world.sky.position.set(camera.position.x, 0, camera.position.z);
-    air.update(dt, flight, camera);
+    // pass Controls so Air can freeze smudge production while paused; Air also
+    // checks document.hidden for the visibilitychange path
+    air.update(dt, flight, camera, controls);
     // a rustle as the plane enters cloud
     let rustle = 0;
     if (air.inCloud > 0.3 && worldT - lastRustle > 0.5) { rustle = 0.7; lastRustle = worldT; }
@@ -253,7 +258,7 @@ export async function boot(q, loader, onReady) {
     gpu, world, flight, air, camera, renderer, scene, U, buildMs, sound, tick, controls, planeScreen, steps: done,
     fps: () => fps,
     info: () => ({ calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, textures: renderer.info.memory.textures, geometries: renderer.info.memory.geometries }),
-    cam(name) { if (name === 'hero') { flight.reset(); flight.pose(plane); chase.snap(flight); } else setFixed(CAMERAS[name]); },
+    cam(name) { if (name === 'hero') { flight.reset(); flight.pose(plane); chase.snap(flight); air.reset(); } else setFixed(CAMERAS[name]); },
     // social preview: one composed frame with the title lettered in pen
     async og(name = 'og-image', w = 1280, h = 640) {
       const { Pen } = await import('./draw/ink.js');
