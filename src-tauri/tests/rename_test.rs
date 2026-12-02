@@ -8,6 +8,13 @@ mod common;
 
 use lyra_music_lib::storage::{library_repo, playlist_repo};
 
+/// `update_track_paths_by_prefix` matches on `MAIN_SEPARATOR_STR`, so the
+/// fixture paths must use the platform separator (`/` on Unix — unchanged
+/// there, `\` on Windows).
+fn p(path: &str) -> String {
+    path.replace('/', std::path::MAIN_SEPARATOR_STR)
+}
+
 #[test]
 fn test_update_track_path_preserves_identity() {
     let conn = common::create_test_db();
@@ -56,32 +63,32 @@ fn test_update_track_path_untracked_source_updates_nothing() {
 fn test_update_track_paths_by_prefix_updates_children_only() {
     let conn = common::create_test_db();
     let mut inside = common::create_test_track(1);
-    inside.file_path = "/music/AlbumA/01.mp3".to_string();
+    inside.file_path = p("/music/AlbumA/01.mp3");
     let inside_id = library_repo::insert_track(&conn, &inside).unwrap();
     let mut nested = common::create_test_track(2);
-    nested.file_path = "/music/AlbumA/disc2/02.mp3".to_string();
+    nested.file_path = p("/music/AlbumA/disc2/02.mp3");
     let nested_id = library_repo::insert_track(&conn, &nested).unwrap();
     // Sibling directory sharing the prefix string must not be touched.
     let mut sibling = common::create_test_track(3);
-    sibling.file_path = "/music/AlbumA2/03.mp3".to_string();
+    sibling.file_path = p("/music/AlbumA2/03.mp3");
     let sibling_id = library_repo::insert_track(&conn, &sibling).unwrap();
     library_repo::increment_play_count(&conn, inside_id).unwrap();
 
     let updated =
-        library_repo::update_track_paths_by_prefix(&conn, "/music/AlbumA", "/music/AlbumB")
+        library_repo::update_track_paths_by_prefix(&conn, &p("/music/AlbumA"), &p("/music/AlbumB"))
             .unwrap();
     assert_eq!(updated, 2);
 
     assert_eq!(
-        library_repo::get_track_id_by_path(&conn, "/music/AlbumB/01.mp3").unwrap(),
+        library_repo::get_track_id_by_path(&conn, &p("/music/AlbumB/01.mp3")).unwrap(),
         Some(inside_id)
     );
     assert_eq!(
-        library_repo::get_track_id_by_path(&conn, "/music/AlbumB/disc2/02.mp3").unwrap(),
+        library_repo::get_track_id_by_path(&conn, &p("/music/AlbumB/disc2/02.mp3")).unwrap(),
         Some(nested_id)
     );
     assert_eq!(
-        library_repo::get_track_id_by_path(&conn, "/music/AlbumA2/03.mp3").unwrap(),
+        library_repo::get_track_id_by_path(&conn, &p("/music/AlbumA2/03.mp3")).unwrap(),
         Some(sibling_id)
     );
     let found = library_repo::get_track_by_id(&conn, inside_id)
@@ -95,22 +102,23 @@ fn test_update_track_paths_by_prefix_treats_wildcards_literally() {
     let conn = common::create_test_db();
     // `_` is a single-char wildcard under LIKE — the match must be literal.
     let mut literal = common::create_test_track(1);
-    literal.file_path = "/music/a_b/01.mp3".to_string();
+    literal.file_path = p("/music/a_b/01.mp3");
     let literal_id = library_repo::insert_track(&conn, &literal).unwrap();
     let mut lookalike = common::create_test_track(2);
-    lookalike.file_path = "/music/axb/02.mp3".to_string();
+    lookalike.file_path = p("/music/axb/02.mp3");
     let lookalike_id = library_repo::insert_track(&conn, &lookalike).unwrap();
 
     let updated =
-        library_repo::update_track_paths_by_prefix(&conn, "/music/a_b", "/music/renamed").unwrap();
+        library_repo::update_track_paths_by_prefix(&conn, &p("/music/a_b"), &p("/music/renamed"))
+            .unwrap();
     assert_eq!(updated, 1);
 
     assert_eq!(
-        library_repo::get_track_id_by_path(&conn, "/music/renamed/01.mp3").unwrap(),
+        library_repo::get_track_id_by_path(&conn, &p("/music/renamed/01.mp3")).unwrap(),
         Some(literal_id)
     );
     assert_eq!(
-        library_repo::get_track_id_by_path(&conn, "/music/axb/02.mp3").unwrap(),
+        library_repo::get_track_id_by_path(&conn, &p("/music/axb/02.mp3")).unwrap(),
         Some(lookalike_id)
     );
 }

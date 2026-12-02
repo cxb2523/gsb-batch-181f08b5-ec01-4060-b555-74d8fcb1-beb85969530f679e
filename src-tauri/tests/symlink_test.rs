@@ -1,3 +1,8 @@
+// Symlink creation uses `std::os::unix::fs::symlink`; there is no Windows
+// equivalent in these tests (directory symlinks need elevated privileges),
+// so the whole file is Unix-only.
+#![cfg(unix)]
+
 mod common;
 
 use std::time::Duration;
