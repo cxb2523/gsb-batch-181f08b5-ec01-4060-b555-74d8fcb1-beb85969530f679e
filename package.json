@@ -1,0 +1,12 @@
+{
+  "name": "drivemad-webview-session-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Session-based webview open/execute/close flow for DriveMad (js/script.js) and its tests",
+  "scripts": {
+    "test": "node tests/webview-session.test.js",
+    "test:browser": "node tests/browser-runner.js",
+    "serve": "node tests/static-server.js"
+  },
+  "devDependencies": {}
+}

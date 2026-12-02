@@ -1,0 +1,9 @@
+# Test-only dependency installed for the optional puppeteer-core experiment.
+# The shipped tests run with plain Node and the system browser, no install needed.
+tests/node_modules/
+tests/_dump-page.html
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.log

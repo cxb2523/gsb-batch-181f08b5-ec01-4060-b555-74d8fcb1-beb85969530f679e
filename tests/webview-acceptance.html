@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>DriveMad webview session acceptance tests</title>
+    <style>
+      body {
+        font-family: ui-monospace, Menlo, Consolas, monospace;
+        margin: 24px;
+        background: #0f1115;
+        color: #d7dbe0;
+      }
+      h1 { font-size: 18px; }
+      #log { white-space: pre-wrap; font-size: 13px; line-height: 1.5; }
+      .pass { color: #7ee787; }
+      .fail { color: #ff7b72; font-weight: bold; }
+      .info { color: #79c0ff; }
+      button { margin: 4px 6px 16px 0; padding: 8px 14px; font: inherit; cursor: pointer; }
+      #summary { font-size: 15px; margin: 12px 0; }
+      #webview_content {
+        display: none;
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 320px;
+        height: 240px;
+        border: 1px dashed #444;
+      }
+      .webview { width: 100%; height: 100%; border: 0; }
+    </style>
+  </head>
+  <body>
+    <h1>DriveMad webview session — acceptance scenarios</h1>
+    <p>
+      Stubs the Emscripten runtime, loads the real <code>js/script.js</code>,
+      then drives: open-then-immediately-close, two pages opened in a row, and
+      multiple scripts injected before load finishes.
+    </p>
+    <button id="run">Run all scenarios</button>
+    <button id="manual-open-a">Open page A</button>
+    <button id="manual-open-b">Open page B</button>
+    <button id="manual-inject">Inject script (now)</button>
+    <button id="manual-close">Close</button>
+    <div id="summary"></div>
+    <div id="log"></div>
+
+    <div id="canvas_border">
+      <div id="play_content"></div>
+      <canvas id="canvas" tabindex="-1"></canvas>
+      <div id="gradient"></div>
+      <div id="webview_content"></div>
+    </div>
+    <progress id="progress" value="0" max="100"></progress>
+
+    <script src="webview-stubs.js"></script>
+    <script src="../js/script.js"></script>
+    <script src="webview-scenarios.js"></script>
+    <script>
+      const logEl = document.getElementById("log");
+      const summaryEl = document.getElementById("summary");
+      let passed = 0;
+      let failed = 0;
+
+      function line(text, cls) {
+        const span = document.createElement("div");
+        span.className = cls || "";
+        span.textContent = text;
+        logEl.appendChild(span);
+      }
+      function check(name, cond, detail) {
+        if (cond) {
+          passed++;
+          line("  PASS  " + name, "pass");
+        } else {
+          failed++;
+          line("  FAIL  " + name + (detail ? " -> " + detail : ""), "fail");
+        }
+      }
+
+      async function runAll() {
+        passed = 0;
+        failed = 0;
+        logEl.textContent = "";
+        WebviewTestEnv.ccallLog.length = 0;
+        WebviewTestEnv.focusEvents.length = 0;
+        WebviewTestEnv.installCcall();
+        try {
+          await WebviewScenarios.run(WebviewTestEnv, { check, line });
+          if (WebviewTestEnv.problems.length) {
+            for (const p of WebviewTestEnv.problems) line("  FAIL  " + p, "fail");
+            failed += WebviewTestEnv.problems.length;
+          }
+        } catch (err) {
+          line(
+            "UNCAUGHT ERROR: " + (err && err.stack ? err.stack : err),
+            "fail"
+          );
+          failed++;
+        }
+        summaryEl.textContent =
+          (failed === 0 ? "ALL PASSED" : failed + " FAILED") +
+          "  (passed=" + passed + ", failed=" + failed + ")";
+        summaryEl.className = failed === 0 ? "pass" : "fail";
+        summaryEl.setAttribute("data-verdict", failed === 0 ? "PASSED" : "FAILED");
+        line(
+          "Also check the browser console: there must be no uncaught exceptions.",
+          "info"
+        );
+      }
+
+      document.getElementById("manual-open-a").onclick = () =>
+        webViewOpen("/page-a.html");
+      document.getElementById("manual-open-b").onclick = () =>
+        webViewOpen("/page-b.html");
+      document.getElementById("manual-inject").onclick = () =>
+        webViewExecuteJS("console.log('injected at " + Date.now() + "')");
+      document.getElementById("manual-close").onclick = () => webViewClose();
+      document.getElementById("run").onclick = runAll;
+
+      runAll();
+    </script>
+  </body>
+</html>

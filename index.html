@@ -872,9 +872,20 @@
             },
           };
           var notifications = [];
-          var webViewIframe = null;
-          var storedScripts = [];
-          var webviewDomLoaded = false;
+
+          // -------------------------------------------------------------------
+          // Webview session management
+          //
+          // Every webViewOpen() creates an independent session with a unique
+          // id. A session owns its iframe, its DOMContentLoaded listener and
+          // the queue of scripts requested before the page finished loading.
+          // Closing a page - or replacing it with another one - tears the
+          // whole session down, so queued scripts can never be delivered into
+          // a later page and a removed iframe can no longer talk to the game.
+          // -------------------------------------------------------------------
+          var webViewSession = null;
+          var webViewSessionSeq = 0;
+          var webViewMessageHandler = null;
           async function isUrlFound(url) {
             try {
               const response = await fetch(url, {
@@ -895,19 +906,201 @@
             });
           }
 
-          function postStored() {
-            for (var i = 0; i < storedScripts.length; i++) {
-              webViewIframe.contentWindow.postMessage(
-                "eval:" + storedScripts[i],
-                "*",
-              );
+          // Registers a single, stable message listener for the lifetime of
+          // the page. It only forwards messages that originate from the iframe
+          // of the session currently open, so messages from replaced/closed
+          // frames are dropped.
+          function ensureWebViewMessageListener() {
+            if (webViewMessageHandler !== null) {
+              return;
             }
-            storedScripts = [];
+            webViewMessageHandler = function (event) {
+              var session = webViewSession;
+              if (
+                !session ||
+                session.closed ||
+                !session.iframe ||
+                event.source !== session.iframe.contentWindow
+              ) {
+                return;
+              }
+              try {
+                webViewPostMessage(event.data);
+              } catch (err) {
+                // Forwarding a message must never break the host page.
+              }
+            };
+            window.addEventListener("message", webViewMessageHandler);
           }
 
-          function onWebviewDomContentLoaded() {
-            webviewDomLoaded = true;
-            postStored();
+          function postScriptToSession(session, jsString) {
+            if (!session || session.closed || !session.iframe) {
+              return;
+            }
+            var targetWindow = session.iframe.contentWindow;
+            if (!targetWindow) {
+              return;
+            }
+            targetWindow.postMessage("eval:" + jsString, "*");
+          }
+
+          function flushSessionScripts(session) {
+            if (!session || session.closed) {
+              return;
+            }
+            var queued = session.pendingScripts;
+            for (var i = 0; i < queued.length; i++) {
+              postScriptToSession(session, queued[i]);
+            }
+            session.pendingScripts.length = 0;
+          }
+
+          function createWebViewSession(html, content) {
+            var iframe = document.createElement("iframe");
+            iframe.classList.add("webview");
+            iframe.allowtransparency = true;
+
+            var session = {
+              id: ++webViewSessionSeq,
+              iframe: iframe,
+              content: content,
+              domLoaded: false,
+              closed: false,
+              pendingScripts: [],
+              onDomContentLoaded: null,
+              loadTimer: null,
+            };
+
+            function markLoaded() {
+              // Events or timers from a frame that is no longer live must not
+              // flush anything into the game or a replacement page.
+              if (
+                session.closed ||
+                webViewSession !== session ||
+                session.domLoaded
+              ) {
+                return;
+              }
+              session.domLoaded = true;
+              if (session.loadTimer !== null) {
+                clearTimeout(session.loadTimer);
+                session.loadTimer = null;
+              }
+              flushSessionScripts(session);
+            }
+            session.onDomContentLoaded = markLoaded;
+
+            content.appendChild(iframe);
+            var iframeWindow = iframe.contentWindow;
+            iframeWindow.addEventListener(
+              "DOMContentLoaded",
+              session.onDomContentLoaded,
+            );
+            iframeWindow.document.open();
+            iframeWindow.document.write(html);
+            iframeWindow.document.close();
+
+            // Some browsers (notably recent Chrome for document.write-created
+            // about:blank frames) never deliver DOMContentLoaded and jump
+            // straight to readyState "complete". Poll readyState with a
+            // bounded fallback so the session always reaches a loaded state
+            // and queued scripts cannot hang.
+            var elapsedMs = 0;
+            var pollIntervalMs = 50;
+            var maxWaitMs = 3000;
+            // Started via startLoadWatch() only once this session has been
+            // registered as the live one; running it inline during
+            // construction would observe the still-null global session and
+            // bail out immediately.
+            function pollLoad() {
+              if (
+                session.closed ||
+                webViewSession !== session ||
+                session.domLoaded
+              ) {
+                return;
+              }
+              var readyState = "";
+              try {
+                readyState = iframeWindow.document
+                  ? iframeWindow.document.readyState
+                  : "";
+              } catch (err) {
+                readyState = "";
+              }
+              elapsedMs += pollIntervalMs;
+              if (
+                readyState === "complete" ||
+                readyState === "interactive" ||
+                elapsedMs >= maxWaitMs
+              ) {
+                markLoaded();
+              } else {
+                session.loadTimer = setTimeout(pollLoad, pollIntervalMs);
+              }
+            }
+
+            session.startLoadWatch = function () {
+              pollLoad();
+            };
+
+            return session;
+          }
+
+          // Idempotent cleanup: safe to call several times for the same
+          // session and on half-initialised sessions left by a failed open.
+          function destroyWebViewSession(session) {
+            if (!session || session.closed) {
+              return;
+            }
+            session.closed = true;
+
+            // Scripts queued for this page die with the session; they must
+            // never be replayed against a different (newer) page.
+            session.pendingScripts.length = 0;
+
+            try {
+              if (session.loadTimer !== null) {
+                clearTimeout(session.loadTimer);
+                session.loadTimer = null;
+              }
+            } catch (err) {}
+
+            try {
+              if (session.onDomContentLoaded && session.iframe) {
+                var iframeWindow = session.iframe.contentWindow;
+                if (iframeWindow) {
+                  iframeWindow.removeEventListener(
+                    "DOMContentLoaded",
+                    session.onDomContentLoaded,
+                  );
+                }
+              }
+            } catch (err) {
+              // The inner window may already be gone; nothing else to detach.
+            }
+
+            try {
+              if (session.iframe && session.iframe.parentNode) {
+                session.iframe.parentNode.removeChild(session.iframe);
+              }
+            } catch (err) {}
+
+            session.iframe = null;
+            session.content = null;
+            session.onDomContentLoaded = null;
+          }
+
+          function restoreGameFocus() {
+            setTimeout(function () {
+              try {
+                Module.ccall("set_game_focus", "v", ["number"], [true]);
+                var canvas = document.getElementById("canvas");
+                if (canvas && typeof canvas.focus === "function") {
+                  canvas.focus();
+                }
+              } catch (err) {}
+            }, 100);
           }
 
           function webViewPostMessage(message) {
@@ -915,71 +1108,110 @@
           }
 
           function webViewError(type, message) {
-            webViewPostMessage(`error|${type}|${message}`);
+            try {
+              webViewPostMessage(
+                "error|" +
+                  type +
+                  "|" +
+                  (message && message.message ? message.message : message),
+              );
+            } catch (err) {}
           }
 
           function webViewClose() {
+            var content = null;
             try {
-              var content = document.getElementById("webview_content");
-              content.style.display = "none";
-              if (content.contains(webViewIframe)) {
-                webviewDomLoaded = false;
-                webViewIframe.contentWindow.removeEventListener(
-                  "DOMContentLoaded",
-                  onWebviewDomContentLoaded,
-                );
-                content.removeChild(webViewIframe);
+              content = document.getElementById("webview_content");
+              var session = webViewSession;
+              if (session) {
+                destroyWebViewSession(session);
+                if (webViewSession === session) {
+                  webViewSession = null;
+                }
               }
-              setTimeout(function () {
-                Module.ccall("set_game_focus", "v", ["number"], [true]);
-              }, 100);
             } catch (err) {
-              webViewError("unknown", err);
+              try {
+                webViewError("close", err);
+              } catch (err2) {}
+            } finally {
+              try {
+                if (content) {
+                  content.style.display = "none";
+                }
+              } catch (err2) {}
+              restoreGameFocus();
             }
           }
 
           function webViewOpen(path) {
+            var html;
             try {
-              let arr = readLocalFile(path);
-              let html = new TextDecoder("utf-8").decode(arr);
-              if (webViewIframe == null) {
-                window.onmessage = function (e) {
-                  webViewPostMessage(e.data);
-                };
-              }
-              html = html.replace("common.js", `webapp/view_common.js`);
-              html = html.replace("common.css", `webapp/view_common.css`);
-              var content = document.getElementById("webview_content");
-              content.style.display = "block";
-              webViewIframe = document.createElement("iframe");
-              webViewIframe.classList.add("webview");
-              webViewIframe.allowtransparency = true;
-              content.appendChild(webViewIframe);
-              webViewIframe.contentWindow.document.open();
-              webviewDomLoaded = false;
-              webViewIframe.contentWindow.addEventListener(
-                "DOMContentLoaded",
-                onWebviewDomContentLoaded,
-              );
-              webViewIframe.contentWindow.document.write(html);
-              webViewIframe.contentWindow.document.close();
+              var arr = readLocalFile(path);
+              html = new TextDecoder("utf-8").decode(arr);
             } catch (err) {
-              webViewError("unknown", err);
+              // The page could not even be read: leave any currently open
+              // page and session untouched rather than tearing down working
+              // state.
+              webViewError("open", err);
+              return;
+            }
+
+            var session = null;
+            try {
+              html = html.replace("common.js", "webapp/view_common.js");
+              html = html.replace("common.css", "webapp/view_common.css");
+
+              ensureWebViewMessageListener();
+
+              var content = document.getElementById("webview_content");
+
+              // Replace any session still open: its iframe, listener and
+              // queued scripts are removed before the new page is created.
+              if (webViewSession) {
+                destroyWebViewSession(webViewSession);
+                webViewSession = null;
+              }
+
+              content.style.display = "block";
+              session = createWebViewSession(html, content);
+              webViewSession = session;
+              // Now that the session is the live one, begin watching for
+              // load. The first check often resolves immediately.
+              session.startLoadWatch();
+            } catch (err) {
+              // Roll back anything created for this failed open so no hidden
+              // iframe or dangling listener is left behind.
+              try {
+                if (webViewSession) {
+                  destroyWebViewSession(webViewSession);
+                  webViewSession = null;
+                }
+                var failedContent = document.getElementById("webview_content");
+                if (failedContent) {
+                  failedContent.style.display = "none";
+                }
+              } catch (rollbackErr) {}
+              webViewError("open", err);
             }
           }
 
           function webViewExecuteJS(jsString) {
+            var session = webViewSession;
+            if (!session || session.closed) {
+              // No live page to receive the script. Dropping it is safer than
+              // risking delivery into a replaced or removed frame.
+              return;
+            }
             try {
-              if (!webviewDomLoaded) {
-                storedScripts.push(jsString);
-              } else {
-                webViewIframe.contentWindow.postMessage(
-                  "eval:" + jsString,
-                  "*",
-                );
+              if (!session.domLoaded) {
+                // Bound to this session: it can only be flushed by this
+                // session's own DOMContentLoaded, never by a later page.
+                session.pendingScripts.push(jsString);
+                return;
               }
+              postScriptToSession(session, jsString);
             } catch (err) {
-              webViewError("unknown", err);
+              webViewError("execute", err);
             }
           }
 
