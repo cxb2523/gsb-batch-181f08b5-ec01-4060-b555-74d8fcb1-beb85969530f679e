@@ -1,11 +1,13 @@
 "use client";
 
 import { useMemo } from "react";
-import { useMetronome, makeTapTempo } from "@/lib/audio/use-metronome";
+import {
+  useMetronome,
+  makeTapTempo,
+  MIN_BPM,
+  MAX_BPM,
+} from "@/lib/audio/use-metronome";
 import { SuedeSocialBridge, socialAction } from "@/components/SuedeSocialBridge";
-
-const MIN_BPM = 30;
-const MAX_BPM = 280;
 
 const REGISTRY_CYAN = "#22d3ee";
 const RIGHTS_RED = "#9f101a";
@@ -14,9 +16,10 @@ export function Metronome() {
   const m = useMetronome({ initialBpm: 90, initialBeatsPerBar: 4 });
   const tapTempo = useMemo(() => makeTapTempo(), []);
 
+  // The hook clamps to MIN_BPM..MAX_BPM and rounds; Tap tempo flows through
+  // the same path as the slider and the +/- buttons.
   const onBpmChange = (value: number) => {
-    const next = Math.max(MIN_BPM, Math.min(MAX_BPM, Math.round(value)));
-    m.setBpm(next);
+    m.setBpm(value);
   };
 
   const onTap = () => {
@@ -201,7 +204,11 @@ function BeatIndicator({
       aria-hidden
     >
       {Array.from({ length: beatsPerBar }, (_, i) => {
-        const isCurrent = running && currentBeat === i;
+        // Defensive: after a meter switch the highlighted index must always
+        // fall inside the new bar, never past the number of dots.
+        const safeBeat =
+          currentBeat !== null && currentBeat < beatsPerBar ? currentBeat : null;
+        const isCurrent = running && safeBeat === i;
         const isDownbeat = i === 0;
         return (
           <span

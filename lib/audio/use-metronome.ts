@@ -1,14 +1,20 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  MetronomeScheduler,
+  clampBpm,
+  MIN_BPM,
+  MAX_BPM,
+} from "./metronome-scheduler";
 
-// Chris Wilson's "A Tale of Two Clocks" lookahead scheduler.
-// AudioContext.currentTime gives sample-accurate timing; setInterval drives
-// the scheduling loop (which only queues events, never plays them directly).
-// Ported from Strumly.
+export { makeTapTempo } from "./tap-tempo";
+export { MIN_BPM, MAX_BPM, clampBpm };
 
-const LOOKAHEAD_MS = 25;
-const SCHEDULE_AHEAD_S = 0.1;
+// React binding for the lookahead scheduler in ./metronome-scheduler.
+// BPM and beats-per-bar live in refs: the scheduling loop reads them live on
+// every pass, so dragging the tempo or switching time signature takes effect
+// at the next beat boundary without restarting the clock.
 
 export interface UseMetronomeOptions {
   initialBpm?: number;
@@ -16,81 +22,83 @@ export interface UseMetronomeOptions {
 }
 
 export function useMetronome(opts: UseMetronomeOptions = {}) {
-  const [bpm, setBpm] = useState(opts.initialBpm ?? 90);
-  const [beatsPerBar, setBeatsPerBar] = useState(opts.initialBeatsPerBar ?? 4);
+  const [bpm, setBpmState] = useState(clampBpm(opts.initialBpm ?? 90));
+  const [beatsPerBar, setBeatsPerBarState] = useState(opts.initialBeatsPerBar ?? 4);
   const [running, setRunning] = useState(false);
   const [currentBeat, setCurrentBeat] = useState<number | null>(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const nextNoteTimeRef = useRef<number>(0);
-  const beatCounterRef = useRef<number>(0);
-  const timerRef = useRef<number | null>(null);
+  const engineRef = useRef<MetronomeScheduler | null>(null);
   const bpmRef = useRef(bpm);
   const beatsRef = useRef(beatsPerBar);
 
-  useEffect(() => {
-    bpmRef.current = bpm;
-  }, [bpm]);
-  useEffect(() => {
-    beatsRef.current = beatsPerBar;
-  }, [beatsPerBar]);
-
-  useEffect(() => () => stop(), []); // cleanup on unmount
-
-  const scheduleClick = useCallback((beatIndex: number, time: number) => {
-    const ctx = audioCtxRef.current;
-    if (!ctx) return;
-    const isDownbeat = beatIndex === 0;
-    const osc = ctx.createOscillator();
-    const env = ctx.createGain();
-    osc.frequency.value = isDownbeat ? 1200 : 800;
-    env.gain.setValueAtTime(0.0001, time);
-    env.gain.exponentialRampToValueAtTime(isDownbeat ? 0.6 : 0.4, time + 0.001);
-    env.gain.exponentialRampToValueAtTime(0.0001, time + 0.05);
-    osc.connect(env).connect(ctx.destination);
-    osc.start(time);
-    osc.stop(time + 0.06);
-
-    const delayMs = Math.max(0, (time - ctx.currentTime) * 1000);
-    window.setTimeout(() => setCurrentBeat(beatIndex), delayMs);
+  const getEngine = useCallback((): MetronomeScheduler => {
+    const existing = engineRef.current;
+    if (existing) return existing;
+    if (!audioCtxRef.current) audioCtxRef.current = new AudioContext();
+    const engine = new MetronomeScheduler({
+      context: audioCtxRef.current,
+      // Refs, not state: the scheduler always sees the latest values.
+      readBpm: () => bpmRef.current,
+      readBeatsPerBar: () => beatsRef.current,
+      onBeat: (beat) => setCurrentBeat(beat),
+    });
+    engineRef.current = engine;
+    return engine;
   }, []);
 
-  const scheduler = useCallback(() => {
-    const ctx = audioCtxRef.current;
-    if (!ctx) return;
-    while (nextNoteTimeRef.current < ctx.currentTime + SCHEDULE_AHEAD_S) {
-      const beatIdx = beatCounterRef.current % beatsRef.current;
-      scheduleClick(beatIdx, nextNoteTimeRef.current);
-      const secondsPerBeat = 60.0 / bpmRef.current;
-      nextNoteTimeRef.current += secondsPerBeat;
-      beatCounterRef.current += 1;
-    }
-  }, [scheduleClick]);
-
-  function start() {
-    if (running) return;
-    if (!audioCtxRef.current) audioCtxRef.current = new AudioContext();
-    const ctx = audioCtxRef.current;
-    if (ctx.state === "suspended") ctx.resume();
-    beatCounterRef.current = 0;
-    nextNoteTimeRef.current = ctx.currentTime + 0.05;
+  const start = useCallback(() => {
+    const engine = getEngine();
+    if (engine.running) return;
+    engine.start();
     setRunning(true);
-    timerRef.current = window.setInterval(scheduler, LOOKAHEAD_MS);
-  }
+  }, [getEngine]);
 
-  function stop() {
-    if (timerRef.current !== null) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
+  const stop = useCallback(() => {
+    const engine = engineRef.current;
+    if (engine) engine.stop();
     setRunning(false);
     setCurrentBeat(null);
-  }
+  }, []);
 
-  function toggle() {
-    if (running) stop();
+  const toggle = useCallback(() => {
+    if (engineRef.current?.running) stop();
     else start();
-  }
+  }, [start, stop]);
+
+  const setBpm = useCallback((value: number) => {
+    const next = clampBpm(Math.round(value));
+    bpmRef.current = next;
+    setBpmState(next);
+    // Recalculate the next beat's time instead of clearing the queue: the
+    // clicks already handed to the audio clock still play, and everything from
+    // the next boundary onward uses the new interval.
+    engineRef.current?.notifyTempoChanged();
+  }, []);
+
+  const setBeatsPerBar = useCallback((value: number) => {
+    const next = Math.max(1, Math.round(value));
+    beatsRef.current = next;
+    setBeatsPerBarState(next);
+    // A click scheduled under the old meter may still be pending; remap the
+    // highlighted beat into the new bar so the indicator never indexes past
+    // the number of dots, and never highlight a beat while stopped.
+    setCurrentBeat((beat) => (beat === null ? null : beat % next));
+  }, []);
+
+  // Stop and release everything on unmount: clears the lookahead interval,
+  // cancels pending indicator timeouts, tears down scheduled nodes and closes
+  // the AudioContext.
+  useEffect(() => {
+    return () => {
+      const engine = engineRef.current;
+      if (engine) {
+        void engine.dispose();
+        engineRef.current = null;
+        audioCtxRef.current = null;
+      }
+    };
+  }, []);
 
   return {
     bpm,
@@ -103,38 +111,4 @@ export function useMetronome(opts: UseMetronomeOptions = {}) {
     stop,
     toggle,
   };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tap-tempo helper. Pure function, easy to test.
-// Returns BPM averaged from the last N taps (or null if not enough data).
-// Resets the rolling window if a gap > 2s between taps is observed.
-
-const MAX_TAPS = 6;
-const TAP_GAP_RESET_MS = 2000;
-
-export function makeTapTempo() {
-  let timestamps: number[] = [];
-
-  function tap(now: number = performance.now()): number | null {
-    const last = timestamps[timestamps.length - 1];
-    if (last && now - last > TAP_GAP_RESET_MS) {
-      timestamps = [];
-    }
-    timestamps.push(now);
-    if (timestamps.length > MAX_TAPS) timestamps.shift();
-    if (timestamps.length < 2) return null;
-    const intervals: number[] = [];
-    for (let i = 1; i < timestamps.length; i++) {
-      intervals.push(timestamps[i] - timestamps[i - 1]);
-    }
-    const avgMs = intervals.reduce((a, b) => a + b, 0) / intervals.length;
-    return Math.round(60000 / avgMs);
-  }
-
-  function reset() {
-    timestamps = [];
-  }
-
-  return { tap, reset };
 }
