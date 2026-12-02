@@ -6,7 +6,8 @@ import { createDebugTexture }      from '@engine/debugTexture';
 import { DEFAULT_RENDERER_CONFIG } from '@engine/types';
 import type { RendererConfig }     from '@engine/types';
 
-import type { BaseSource }         from '@sources/BaseSource';
+import { SourceSwitcher }          from '@sources/SourceSwitcher';
+import type { SourceFactory }      from '@sources/SourceSwitcher';
 import { ImageSource }             from '@sources/ImageSource';
 import { GifSource }               from '@sources/GifSource';
 import { VideoSource }             from '@sources/VideoSource';
@@ -33,7 +34,7 @@ type LoadState = 'idle' | 'loading' | 'ready' | 'error';
 export default function App() {
   const canvasRef    = useRef<HTMLCanvasElement>(null);
   const rendererRef  = useRef<AsciiRenderer | null>(null);
-  const sourceRef    = useRef<BaseSource | null>(null);
+  const switcherRef  = useRef<SourceSwitcher | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [config, setConfig]             = useState<RendererConfig>(DEFAULT_RENDERER_CONFIG);
@@ -56,14 +57,35 @@ export default function App() {
     const renderer = new AsciiRenderer(canvas, DEFAULT_RENDERER_CONFIG);
     const debugTex = createDebugTexture(512, 512);
     renderer.setSourceTexture(debugTex);
-    renderer.startLoop(undefined, setFps);
     rendererRef.current = renderer;
+
+    // One switcher owns the race-free source lifecycle for this renderer.
+    // It is created inside the effect so StrictMode's setup→cleanup→setup
+    // cycle gets a fresh coordinator each time.
+    const switcher = new SourceSwitcher({
+      // A switch starts (or the app unmounts): detach immediately so the
+      // loop clears to the background and never samples the old texture.
+      onSourceDetached: () => renderer.setSourceTexture(null),
+      // New source is ready and still the latest request: bind its texture.
+      onSourceCommitted: (source) => renderer.setSourceTexture(source.texture),
+      onStatus: (state, message) => {
+        setLoadState(state);
+        setStatusMsg(message);
+      },
+    });
+    switcherRef.current = switcher;
+
+    // The loop is started exactly once; per-frame source ticks are forwarded
+    // through the switcher so swapping sources never restarts the loop.
+    renderer.startLoop(() => switcher.tick(), setFps);
 
     return () => {
       renderer.stopLoop();
+      switcher.dispose();   // releases the active source + invalidates inflight
       renderer.dispose();
       debugTex.dispose();
-      sourceRef.current?.dispose();
+      rendererRef.current = null;
+      switcherRef.current = null;
     };
   }, []);
 
@@ -86,30 +108,12 @@ export default function App() {
   }, []);
 
   // ── Source lifecycle ───────────────────────────────────────────────────
+  // All source replacement (files, webcam, math) funnels through the
+  // switcher's generation-guarded protocol: old source released first,
+  // stale async results discarded, renderer bound only to the winner.
   const loadSource = useCallback(
-    async (factory: () => Promise<BaseSource>, label: string) => {
-      setLoadState('loading');
-      setStatusMsg('Loading…');
-      try {
-        const next = await factory();
-        await next.start();
-
-        // Tear down the previous source only after the new one is live
-        const prev = sourceRef.current;
-        prev?.stop();
-        prev?.dispose();
-        sourceRef.current = next;
-
-        rendererRef.current?.setSourceTexture(next.texture);
-        rendererRef.current?.stopLoop();
-        rendererRef.current?.startLoop(() => sourceRef.current?.tick(), setFps);
-
-        setLoadState('ready');
-        setStatusMsg(label);
-      } catch (err) {
-        setLoadState('error');
-        setStatusMsg(err instanceof Error ? err.message : 'Failed to load media.');
-      }
+    (factory: SourceFactory, label: string): Promise<void> => {
+      return switcherRef.current?.switchTo(factory, label) ?? Promise.resolve();
     },
     [],
   );
@@ -150,7 +154,7 @@ export default function App() {
   const handleMathApply = useCallback(
     (glslSource: string) => {
       // If a MathSource is already active, hot-swap its shader instead of creating a new one.
-      const current = sourceRef.current;
+      const current = switcherRef.current?.active;
       if (current instanceof MathSource) {
         const err = current.setShader(glslSource);
         if (err) {

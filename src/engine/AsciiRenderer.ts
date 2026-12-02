@@ -50,6 +50,7 @@ export class AsciiRenderer {
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(canvas.clientWidth, canvas.clientHeight, false);
+    this.renderer.setClearColor(new THREE.Color(config.bgColor), 1);
 
     // Orthographic camera looking straight at the quad — no perspective needed
     this.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -85,10 +86,17 @@ export class AsciiRenderer {
   // Public API
   // -------------------------------------------------------------------------
 
-  setSourceTexture(tex: THREE.Texture): void {
+  /**
+   * Bind the active source texture to both passes.  Pass `null` while a new
+   * source is loading: render() then clears to the background colour instead
+   * of sampling a stale or already-disposed texture.
+   */
+  setSourceTexture(tex: THREE.Texture | null): void {
     this.sourceTex = tex;
-    this.edgeMat.uniforms['uSource'].value  = tex;
-    this.asciiMat.uniforms['uSource'].value = tex;
+    if (tex) {
+      this.edgeMat.uniforms['uSource'].value  = tex;
+      this.asciiMat.uniforms['uSource'].value = tex;
+    }
   }
 
   updateConfig(patch: Partial<RendererConfig>): void {
@@ -103,10 +111,17 @@ export class AsciiRenderer {
     if (patch.fgColor !== undefined)
       (this.asciiMat.uniforms['uFgColor'].value as THREE.Color).set(patch.fgColor);
 
-    if (patch.bgColor !== undefined)
+    if (patch.bgColor !== undefined) {
       (this.asciiMat.uniforms['uBgColor'].value as THREE.Color).set(patch.bgColor);
+      this.renderer.setClearColor(new THREE.Color(patch.bgColor), 1);
+    }
 
-    // Charset or font changes require a full atlas rebuild
+    // Cell size only changes the grid density uniform — it never touches
+    // the glyph atlas (atlas glyph metrics are driven by charset/font only).
+    if (patch.cellSize !== undefined)
+      this.updateCellCount();
+
+    // Charset or font changes require a full atlas rebuild and uniform sync.
     const needsAtlas = patch.charset !== undefined
       || patch.fontSize   !== undefined
       || patch.fontFamily !== undefined;
@@ -124,13 +139,19 @@ export class AsciiRenderer {
     this.edgeFBO.setSize(w, h);
     this.edgeMat.uniforms['uTexelSize'].value.set(1 / w, 1 / h);
 
-    const cols = Math.max(1, Math.floor(cssWidth  / this.config.cellSize));
-    const rows = Math.max(1, Math.floor(cssHeight / this.config.cellSize));
-    this.asciiMat.uniforms['uCellCount'].value.set(cols, rows);
+    this.updateCellCount();
   }
 
   render(): void {
-    if (!this.sourceTex) return;
+    // No committed source (initial debug texture not yet set, or a source
+    // switch is in progress): present a clean background frame.  We must
+    // never run the edge/ascii passes against the previous source's texture —
+    // it may already be disposed by the switcher.
+    if (!this.sourceTex) {
+      this.renderer.setRenderTarget(null);
+      this.renderer.clear();
+      return;
+    }
 
     // Pass 1: edge detection to FBO
     this.renderer.setRenderTarget(this.edgeFBO);
@@ -199,8 +220,11 @@ export class AsciiRenderer {
 
     const { cellSize, charset } = this.config;
     const n    = charset.length;
-    const cols = Math.max(1, Math.floor(w / cellSize));
-    const rows = Math.max(1, Math.floor(h / cellSize));
+    // Match the shader grid: uCellCount is derived from CSS (logical) pixels,
+    // not the DPR-scaled drawing buffer.
+    const logical = this.renderer.getSize(new THREE.Vector2());
+    const cols = Math.max(1, Math.floor(logical.x / cellSize));
+    const rows = Math.max(1, Math.floor(logical.y / cellSize));
     const lines: string[] = [];
 
     for (let row = 0; row < rows; row++) {
@@ -294,6 +318,19 @@ export class AsciiRenderer {
         uCharCount:  { value: metrics.charCount },
       },
     });
+  }
+
+  /**
+   * Recompute the character grid from the current CSS canvas size and
+   * cellSize and sync only uCellCount.  Deliberately does NOT touch the
+   * glyph atlas — cell size is a grid-density parameter, not an atlas
+   * content parameter.
+   */
+  private updateCellCount(): void {
+    const size = this.renderer.getSize(new THREE.Vector2());
+    const cols = Math.max(1, Math.floor(size.x / this.config.cellSize));
+    const rows = Math.max(1, Math.floor(size.y / this.config.cellSize));
+    this.asciiMat.uniforms['uCellCount'].value.set(cols, rows);
   }
 
   private rebuildAtlas(): void {
