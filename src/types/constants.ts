@@ -52,6 +52,8 @@ export const DestroyReasons = {
   TrackStuckMaxTracksErroredPerTime: "TrackStuckMaxTracksErroredPerTime",
   EmptyVoiceChannel: "EmptyVoiceChannel",
   ManualDestroy: "ManualDestroy",
+  /** A snapshot restore failed or timed out; the half-built player (and its persisted state) is released */
+  RestoreFailed: "RestoreFailed",
 } as const;
 
 export type DestroyReason = (typeof DestroyReasons)[keyof typeof DestroyReasons] | string;

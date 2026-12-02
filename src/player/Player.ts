@@ -63,6 +63,7 @@ import type { InternalVoiceState, RepeatMode } from "../types/internal.ts";
 import { PlayerNotConnectedError, PlayerError } from "../errors/index.ts";
 import { EventDispatcher } from "../ws/EventDispatcher.ts";
 import { TTLCache } from "../utils/TTLCache.ts";
+import { encodeTrackInfo } from "../tracks/TrackEncoder.ts";
 import type { EventName, EventCallback } from "../types/internal.ts";
 import { DestroyReasons } from "../types/constants.ts";
 
@@ -113,6 +114,12 @@ export interface PlayerJson {
   fading?: FadingSettings | null;
   /** NodeLink only */
   crossfade?: CrossfadeSettings | null;
+  /**
+   * Node id whose encoder produced the current/queued `encoded` strings. When a
+   * snapshot is restored onto a *different* node, those strings are re-encoded
+   * locally (see {@link Player.reencodeTracksFor}) so the target accepts them.
+   */
+  encodedByNodeId?: string | null;
 }
 
 export interface PlayerOptions {
@@ -843,6 +850,9 @@ export class Player<TTrack extends TrackData = TrackData> {
     }
 
     if (this._status === "playing" && this.currentTrack != null) {
+      // Tracks were encoded by the old node — re-encode for the target so the
+      // new node never receives a string only the old node could decode.
+      this.reencodeTracksFor(node);
       await this.playTrack(this.currentTrack, { position: this.position });
     } else {
       // Not playing — still register the player (voice + volume/filters) on the new node
@@ -864,6 +874,20 @@ export class Player<TTrack extends TrackData = TrackData> {
           "debug",
           `Dropped filter "${filter.name}" on move to node ${node.id} (${node.type}) — unsupported there`,
         );
+      }
+    }
+    // Plugin filters (LavaDSPX etc.) are checked against the same capability
+    // set, but only when the target is known to lack extra-filter support —
+    // a plain Lavalink node might still run a plugin that reports it.
+    if (!node.supports("extraFilters")) {
+      for (const name of this.filters.getPluginFilterNames()) {
+        if (!node.supportsPluginFilter(name)) {
+          this.filters.setPluginFilter(name, false);
+          this.events.emit(
+            "debug",
+            `Dropped plugin filter "${name}" on move to node ${node.id} (${node.type}) — unsupported there`,
+          );
+        }
       }
     }
   }
@@ -1104,6 +1128,7 @@ export class Player<TTrack extends TrackData = TrackData> {
       queue: this.queue.export() as SerializedQueue<TrackData>,
       filters: this.filters.toPayload() as Record<string, unknown>,
       voiceState: this.voiceState,
+      encodedByNodeId: this._node.id,
       loudnessNormalizer: this._loudnessNormalizer,
       ducking: this._ducking,
       fading: this._fading,
@@ -1192,12 +1217,111 @@ export class Player<TTrack extends TrackData = TrackData> {
     this._position = state.position ?? 0;
     this._positionTimestamp = 0;
     if (state.filters != null && Object.keys(state.filters).length > 0) {
-      this.filters.apply(state.filters as import("../types/protocol.ts").FiltersObject);
+      // Capability-aware: a snapshot restored onto a node that lacks some of
+      // the persisted filters keeps the rest instead of failing the chain.
+      this.rebuildFiltersForNode(state.filters as FiltersObject);
     }
     this._loudnessNormalizer = state.loudnessNormalizer ?? false;
     this._ducking = state.ducking ?? false;
     this._fading = state.fading ?? null;
     this._crossfade = state.crossfade ?? null;
+  }
+
+  /**
+   * Rebuilds the filter chain from a persisted snapshot for THIS player's
+   * current node, keeping only the filters the node reports it can run. Standard
+   * filters and `pluginFilters` are both checked; any the target lacks are
+   * skipped individually (with a debug line) rather than failing the whole
+   * chain — critical when a restored session lands on a different server family
+   * (NodeLink extras onto plain Lavalink, or vice versa).
+   *
+   * @param filters The snapshot's raw filters payload
+   * @returns Names of filters dropped because the target can't run them
+   */
+  public rebuildFiltersForNode(filters: FiltersObject | Record<string, unknown>): string[] {
+    const dropped = this.filters.applyCompatible(
+      filters as FiltersObject,
+      (name) => this._node.supportsFilter(name) || this._node.supportsPluginFilter(name),
+    );
+    for (const name of dropped) {
+      this.events.emit(
+        "debug",
+        `Skipped filter "${name}" while restoring guild ${this.guildId} on node ${this._node.id} (${this._node.type}) — unsupported there`,
+      );
+    }
+    return dropped;
+  }
+
+  /**
+   * Re-encodes every track in this player's queue (current + upcoming +
+   * history) with Yukumo's local encoder, so a snapshot restored onto a node
+   * that did not produce the original `encoded` strings gets encodings the
+   * target accepts. Old-node encodings are never reused. Tracks whose info is
+   * missing/unparseable are left untouched (there is nothing to rebuild from).
+   *
+   * @param targetNode The node the re-encoded tracks will be played on
+   * @returns Number of tracks re-encoded
+   */
+  public reencodeTracksFor(targetNode: Node = this._node): number {
+    const seen = new Set<string>();
+    let count = 0;
+
+    const encode = (track: TTrack): TTrack => {
+      if (track == null) return track;
+      if (seen.has(track.encoded)) {
+        // Same source string means identical info — reuse the first local
+        // encoding instead of spending another encode on a duplicate track.
+        return track;
+      }
+      seen.add(track.encoded);
+      const encoded = this.reencodeTrack(track);
+      if (encoded == null) return track;
+      seen.add(encoded);
+      count += 1;
+      return { ...track, encoded };
+    };
+
+    const state = this.queue.export();
+    state.tracks = (state.tracks as TTrack[]).map(encode);
+    state.history = (state.history as TTrack[]).map(encode);
+    if (state.detachedCurrent != null) {
+      state.detachedCurrent = encode(state.detachedCurrent as TTrack);
+    }
+    this.queue.import(state);
+    if (count > 0) {
+      this.events.emit(
+        "debug",
+        `Re-encoded ${count} track(s) for guild ${this.guildId} onto node ${targetNode.id}`,
+      );
+    }
+    return count;
+  }
+
+  /** Encodes one track's info locally, or null when it can't be rebuilt from info. */
+  private reencodeTrack(track: TTrack): string | null {
+    const info = track?.info;
+    if (info == null || typeof info !== "object") return null;
+    if (typeof info.title !== "string" || typeof info.author !== "string") return null;
+    try {
+      // The local encoder needs every v4 field; defaults fill anything a
+      // partial snapshot omitted, so the target still receives a valid blob.
+      const encoded = encodeTrackInfo({
+        identifier: info.identifier ?? "",
+        title: info.title,
+        author: info.author,
+        length: info.length ?? 0,
+        uri: info.uri ?? null,
+        sourceName: info.sourceName ?? "local",
+        position: info.position ?? 0,
+        isStream: info.isStream ?? false,
+        isSeekable: info.isSeekable ?? !info.isStream,
+        artworkUrl: info.artworkUrl ?? null,
+        isrc: info.isrc ?? null,
+      });
+      return encoded;
+    } catch {
+      return null;
+    }
   }
 
   /**

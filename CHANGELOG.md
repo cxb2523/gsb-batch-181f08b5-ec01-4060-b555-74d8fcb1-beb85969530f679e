@@ -5,6 +5,8 @@ All notable changes to the `yukumo` Lavalink client library will be documented i
 ## [Unreleased]
 
 ### Added
+- **Cross-Node Snapshot Recovery**: restored players now re-encode every queued/current/history track with Yukumo's local encoder when the snapshot lands on a node that did not produce the original strings (`Player.reencodeTracksFor`, `PlayerJson.encodedByNodeId`), so the target never receives another node's encoding. Restored filter chains are rebuilt capability-aware (`FilterChain.applyCompatible`, `Player.rebuildFiltersForNode`): standard filters **and** `pluginFilters` are checked against the target's reported set, and unsupported ones are skipped individually (with a debug line) instead of failing the whole chain. `Player.setNode()` re-encodes on voluntary migration too.
+- **Restore Lifecycle Guards**: `resuming.restoreTimeoutMs` (default `15000`) bounds each restore. Concurrent restores / `createPlayer()` calls for the same guild share one in-flight player, so two players never hold a guild. A failed or timed-out restore destroys its half-built player (`DestroyReasons.RestoreFailed`) and deletes the stale snapshot + index entry, so later normal playback is never polluted.
 - **Batch Enqueue**: `Queue.add(track | track[])` and `Queue.enqueueMany(tracks[])` allow enqueuing collections in a single operation with a single change notification.
 - **Queue Duration**: `Queue.duration` getter returns the sum of all queued track lengths (including detached active track).
 - **Player Restart**: `Player.restart()` seeks current playback to 0ms.

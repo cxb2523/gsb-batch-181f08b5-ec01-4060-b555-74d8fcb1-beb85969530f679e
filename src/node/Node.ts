@@ -6,7 +6,8 @@ import { EventDispatcher } from "../ws/EventDispatcher.ts";
 import type { EventName, EventCallback } from "../types/internal.ts";
 import { NodeStateCode } from "../types/constants.ts";
 import { YukumoUnsupportedFeatureError } from "../errors/index.ts";
-import { buildCapabilities, type NodeCapabilities, type NodeFeature, type NodeType } from "./capabilities.ts";
+import { buildCapabilities, STANDARD_FILTERS, NODELINK_EXTRA_FILTERS } from "./capabilities.ts";
+import type { NodeCapabilities, NodeFeature, NodeType } from "./capabilities.ts";
 
 export type { NodeState };
 export type { NodeCapabilities, NodeFeature, NodeType };
@@ -194,6 +195,25 @@ export class Node {
   public supportsFilter(name: string): boolean {
     const caps = this._capabilities ?? buildCapabilities(this.type, null);
     return caps.filters.has(name);
+  }
+
+  /**
+   * Whether this node can run a server-side plugin filter (a key under
+   * Lavalink v4's `pluginFilters`, e.g. LavaDSPX's `normalization` or `echo`).
+   * Plugins report their filter names through `/v4/info.filters`, so this uses
+   * the same capability set as {@link supportsFilter} — there is no separate
+   * plugin registry to consult. Unknown/unreported plugin filters are assumed
+   * supported so a restore never strips a filter the node might actually run.
+   */
+  public supportsPluginFilter(name: string): boolean {
+    if (this._capabilities != null) return this._capabilities.filters.has(name);
+    // Capabilities not resolved yet: known filter names answer from the type-
+    // derived default set, but arbitrary plugin filter names are assumed
+    // supported so a restore never strips a plugin filter it could actually run.
+    if (STANDARD_FILTERS.has(name) || NODELINK_EXTRA_FILTERS.has(name)) {
+      return buildCapabilities(this.type, null).filters.has(name);
+    }
+    return true;
   }
 
   /** Throws {@link YukumoUnsupportedFeatureError} when the feature is unavailable. */

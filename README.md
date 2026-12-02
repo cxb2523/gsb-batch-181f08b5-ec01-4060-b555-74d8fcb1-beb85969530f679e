@@ -249,10 +249,11 @@ Configuration passed to the `YuKumo` constructor:
 | `send` | `(guildId, payload) => void` | `undefined` | Gateway dispatch handler. Automatically set by official adapters. |
 | `defaultSearchSource` | `string` | `"ytsearch"` | Default search source prefix (`ytsearch`, `ytmsearch`, `scsearch`, `spsearch`). |
 | `defaultNodeSelector` | `NodeSelector` | `LeastPenaltySelector` | Node load balancing strategy. |
-| `resuming` | `object` | `undefined` | Session resuming options: `{ enabled, timeout, persistPlayers }`. |
+| `resuming` | `object` | `undefined` | Session resuming options: `{ enabled, timeout, persistPlayers, restoreTimeoutMs }`. |
 | `resuming.enabled` | `boolean` | `false` | Enables Lavalink/NodeLink session recovery across restarts. |
 | `resuming.timeout` | `number` | `60` | Duration in seconds the server preserves sessions after client disconnect. |
 | `resuming.persistPlayers` | `boolean` | `true` | Automatically restores queues, filters, and player flags on restart. |
+| `resuming.restoreTimeoutMs` | `number` | `15000` | Per-player restore timeout. A failed/timed-out restore releases its player and deletes the stale snapshot. |
 | `storageAdapter` | `StorageAdapter` | `MemoryStorage` | Backend storage adapter (`MemoryStorage` or `RedisStorage`). |
 | `voiceConnectionTimeout`| `number` | `15000` | Milliseconds to await voice handshake before throwing. |
 | `voiceConnectionRetries`| `number` | `0` | Reconnection retry count for establishing voice channel links. |

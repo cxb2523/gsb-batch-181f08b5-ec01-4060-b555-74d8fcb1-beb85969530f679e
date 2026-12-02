@@ -131,11 +131,15 @@ export interface ManagerOptions {
    * - persistPlayers: persist full player state (queue, position, volume,
    *   filters, repeat/autoplay flags) and restore players automatically on
    *   init() (default true when enabled).
+   * - restoreTimeoutMs: per-player restore timeout in milliseconds (default
+   *   15000). A restore that fails or exceeds this releases its player and
+   *   deletes the stale snapshot so later playback is never polluted.
    */
   resuming?: {
     enabled?: boolean;
     timeout?: number;
     persistPlayers?: boolean;
+    restoreTimeoutMs?: number;
   };
   defaultNodeSelector?: import("../node/NodeSelector.ts").NodeSelector;
   storageAdapter?: StorageAdapter;

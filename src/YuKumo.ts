@@ -196,7 +196,14 @@ export class YuKumo {
   /** Queue behavior defaults (persistence) */
   private readonly queueOptions: NonNullable<ManagerOptions["queueOptions"]>;
   /** Session + player resuming across restarts (see ManagerOptions.resuming) */
-  private readonly resuming: { enabled: boolean; timeout: number; persistPlayers: boolean };
+  private readonly resuming: {
+    enabled: boolean;
+    timeout: number;
+    persistPlayers: boolean;
+    restoreTimeoutMs: number;
+  };
+  /** Per-guild in-flight snapshot restores, so concurrent restores never double-create a player */
+  private readonly pendingRestores = new Map<string, Promise<boolean>>();
   /**
    * Deferred player migrations for nodes whose session-resume window is still
    * open after a disconnect (nodeId -> timer). Cleared when the node reconnects
@@ -239,6 +246,7 @@ export class YuKumo {
       enabled: options.resuming?.enabled ?? false,
       timeout: options.resuming?.timeout ?? 60,
       persistPlayers: options.resuming?.persistPlayers ?? options.resuming?.enabled ?? false,
+      restoreTimeoutMs: options.resuming?.restoreTimeoutMs ?? 15000,
     };
     this.events = new EventDispatcher();
     this.voice = new VoiceStateTracker(this.events);
@@ -362,7 +370,9 @@ export class YuKumo {
    * snapshot: recreate the player, restore queue/volume/filters/flags, rejoin
    * the voice channel, then either adopt the node's still-live player (session
    * resumed — audio never stopped) or re-send the play request at the saved
-   * position. Emits "playerRestored" (guildId, resumedLive) per player.
+   * position. When the snapshot's source node differs from the target, tracks
+   * are re-encoded locally and the filter chain is rebuilt capability-aware.
+   * Emits "playerRestored" (guildId, resumedLive) per player.
    */
   public async restorePlayers(): Promise<number> {
     let snapshots: import("./player/Player.ts").PlayerJson[];
@@ -389,8 +399,8 @@ export class YuKumo {
     let restored = 0;
     for (const snapshot of snapshots) {
       try {
-        await this.restorePlayerFromSnapshot(snapshot);
-        restored++;
+        const ok = await this.restorePlayerFromSnapshot(snapshot);
+        if (ok) restored++;
       } catch (err) {
         this.logger.warn(
           `Failed to restore player for guild ${snapshot.guildId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -400,56 +410,147 @@ export class YuKumo {
     return restored;
   }
 
-  private async restorePlayerFromSnapshot(snapshot: import("./player/Player.ts").PlayerJson): Promise<void> {
-    if (this.players.has(snapshot.guildId)) return;
+  /**
+   * Restores one persisted snapshot. Guarded per guild so an in-flight restore
+   * and a competing restore/creation never produce two live players for the
+   * same guild; a restore that fails or exceeds `restoreTimeoutMs` releases the
+   * half-built player and deletes the stale snapshot so later playback starts
+   * clean. Returns true when the snapshot was restored.
+   */
+  private restorePlayerFromSnapshot(snapshot: import("./player/Player.ts").PlayerJson): Promise<boolean> {
+    const guildId = snapshot.guildId;
+    const pending = this.pendingRestores.get(guildId);
+    // Join an in-flight restore, but only the call that started it counts as a
+    // restore — a concurrent pass must not double-count the same guild.
+    if (pending != null) return pending.then(() => false);
+    if (this.players.has(guildId)) return Promise.resolve(false);
 
-    const preferredNode = this.nodes.get(snapshot.nodeId);
-    const node =
-      preferredNode != null && preferredNode.state === "connected"
-        ? preferredNode
-        : this.nodes.pick(snapshot.guildId);
-    if (node == null) throw new Error("No available nodes");
+    let player: Player | null = null;
+    const work = async (): Promise<boolean> => {
+      const preferredNode = this.nodes.get(snapshot.nodeId);
+      const node =
+        preferredNode != null && preferredNode.state === "connected"
+          ? preferredNode
+          : this.nodes.pick(guildId);
+      if (node == null) throw new Error("No available nodes");
 
-    const player = this.players.create({
-      guildId: snapshot.guildId,
-      node,
-      voiceChannelId: snapshot.voiceChannelId,
-      textChannelId: snapshot.textChannelId ?? undefined,
-      maxErrorsPerTime: this.playerDefaults.maxErrorsPerTime,
-      minAutoPlayMs: this.playerDefaults.minAutoPlayMs,
-      queueEmptyDestroyMs: this.playerDefaults.queueEmptyDestroyMs,
-      persistQueue: this.queueOptions.persist,
-      persistState: true,
-      autoplay: this.playerDefaults.autoplay,
-    });
-    player.restoreFromState(snapshot);
-    this.bindPlayerEvents(player);
+      // Re-check after the node pick: another path may have created a player
+      // for this guild while we were awaiting (the pendingRestores guard only
+      // covers other restores, not createPlayer). That player means this call
+      // restored nothing.
+      if (this.players.has(guildId)) return false;
 
-    // A resumed session may still be playing this guild — adopt it silently
-    let live: import("./types/protocol.ts").PlayerData | null = null;
-    if (node.ws.resumed && node.id === snapshot.nodeId) {
-      live = await node.rest.getPlayer(node.rest.sessionId, snapshot.guildId).catch(() => null);
-    }
-
-    if (live != null && live.track != null) {
-      player.adoptLiveState(live);
-      this.events.emit("playerRestored", snapshot.guildId, true);
-      return;
-    }
-
-    // Session gone (or NodeLink): rejoin voice and replay at the saved position
-    if (this.sendGatewayPayload != null) {
-      player.connect();
-    }
-    const current = player.currentTrack;
-    if (current != null && (snapshot.status === "playing" || snapshot.status === "paused")) {
-      await player.playTrack(current, {
-        position: snapshot.position,
-        paused: snapshot.paused,
-        volume: snapshot.volume,
+      player = this.players.create({
+        guildId,
+        node,
+        voiceChannelId: snapshot.voiceChannelId,
+        textChannelId: snapshot.textChannelId ?? undefined,
+        maxErrorsPerTime: this.playerDefaults.maxErrorsPerTime,
+        minAutoPlayMs: this.playerDefaults.minAutoPlayMs,
+        queueEmptyDestroyMs: this.playerDefaults.queueEmptyDestroyMs,
+        persistQueue: this.queueOptions.persist,
+        persistState: true,
+        autoplay: this.playerDefaults.autoplay,
       });
-    }
-    this.events.emit("playerRestored", snapshot.guildId, false);
+      this.bindPlayerEvents(player);
+      player.restoreFromState(snapshot);
+
+      // The node whose encoder produced the snapshot's track strings. Legacy
+      // snapshots predate `encodedByNodeId`; there the recorded nodeId is the
+      // source node.
+      const sourceNodeId = snapshot.encodedByNodeId ?? snapshot.nodeId;
+      const movedNode = sourceNodeId !== node.id;
+
+      // Moving onto a different node than the one that encoded the snapshot:
+      // re-encode tracks with the local encoder and rebuild only the filters
+      // the target can run — BOTH before any play request, so the new node
+      // never receives an old node's encoded string or an unknown filter.
+      if (movedNode) {
+        const reencoded = player.reencodeTracksFor(node);
+        const dropped = player.rebuildFiltersForNode(snapshot.filters ?? {});
+        this.logger.debug(
+          `Restored guild ${guildId} on node ${node.id}: re-encoded ${reencoded} track(s), skipped ${dropped.length} unsupported filter(s)`,
+        );
+      }
+
+      // A resumed session may still be playing this guild on the SAME node —
+      // adopt it silently (audio never stops)
+      let live: import("./types/protocol.ts").PlayerData | null = null;
+      if (!movedNode && node.ws.resumed && node.id === snapshot.nodeId) {
+        live = await node.rest.getPlayer(node.rest.sessionId, guildId).catch(() => null);
+      }
+
+      if (live != null && live.track != null) {
+        player.adoptLiveState(live);
+        // Keep only the snapshot filters the node can actually run
+        player.rebuildFiltersForNode(snapshot.filters ?? {});
+        this.events.emit("playerRestored", guildId, true);
+        return true;
+      }
+
+      // Session gone (or NodeLink): rejoin voice and replay at the saved position
+      if (this.sendGatewayPayload != null) {
+        player.connect();
+      }
+      const current = player.currentTrack;
+      if (current != null && (snapshot.status === "playing" || snapshot.status === "paused")) {
+        await player.playTrack(current, {
+          position: snapshot.position,
+          paused: snapshot.paused,
+          volume: snapshot.volume,
+        });
+      }
+      this.events.emit("playerRestored", guildId, false);
+      return true;
+    };
+
+    const withTimeout = new Promise<boolean>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Restore for guild ${guildId} timed out after ${this.resuming.restoreTimeoutMs}ms`));
+      }, this.resuming.restoreTimeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+      work().then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (err: unknown) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+
+    const cleanup = async (): Promise<void> => {
+      const half = player;
+      player = null;
+      // Nothing was created (e.g. no available node): keep the snapshot so a
+      // later process/startup with nodes online can still restore it.
+      if (half == null) return;
+      // Only tear down a player this restore still owns — if something else
+      // destroyed/replaced it mid-flight, that lifecycle is not ours to end.
+      if (!half.destroyed && this.players.get(guildId) === half) {
+        // Destroy releases node playerCount, listeners and voice state.
+        await this.players.destroy(guildId, DestroyReasons.RestoreFailed).catch(() => undefined);
+      }
+      // A created player means the guild got far enough to touch server state;
+      // never leave its stale snapshot behind — the next normal play would
+      // otherwise pick it up and replay dead audio.
+      await Promise.resolve(this.storage.delete(`yukumo:player:${guildId}`)).catch(() => undefined);
+      await this.updatePlayersIndex().catch(() => undefined);
+    };
+
+    const guarded = withTimeout
+      .catch(async (err: unknown) => {
+        await cleanup();
+        throw err;
+      })
+      .finally(() => {
+        this.pendingRestores.delete(guildId);
+      });
+
+    this.pendingRestores.set(guildId, guarded);
+    return guarded;
   }
 
   /** Common per-player global event wiring (used by doCreatePlayer and restore) */
@@ -536,8 +637,8 @@ export class YuKumo {
     let restored = 0;
     for (const snapshot of state.players) {
       try {
-        await this.restorePlayerFromSnapshot(snapshot);
-        restored++;
+        const ok = await this.restorePlayerFromSnapshot(snapshot);
+        if (ok) restored++;
       } catch (err) {
         this.logger.warn(
           `Failed to import player for guild ${snapshot.guildId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -586,6 +687,7 @@ export class YuKumo {
     }
     this.searchCache.clear();
     this.pendingPlayerCreates.clear();
+    this.pendingRestores.clear();
     for (const timer of this.pendingFailovers.values()) {
       clearTimeout(timer);
     }
@@ -822,6 +924,15 @@ export class YuKumo {
   public async createPlayer(options: YuKumoPlayerCreateOptions): Promise<Player> {
     const existing = this.players.get(options.guildId);
     if (existing != null && !existing.destroyed) return existing;
+
+    // A restore for this guild is still in flight — never hand back its half-
+    // built player. Wait for it to settle, then reuse it if it succeeded.
+    const restoring = this.pendingRestores.get(options.guildId);
+    if (restoring != null) {
+      await restoring.catch(() => false);
+      const restored = this.players.get(options.guildId);
+      if (restored != null && !restored.destroyed) return restored;
+    }
 
     // Concurrent calls for the same guild await the same in-flight creation instead of
     // racing past the existence check (which would duplicate events and listeners)

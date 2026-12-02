@@ -23,6 +23,30 @@ import {
 } from "./Filters.ts";
 import type { FiltersObject } from "../types/protocol.ts";
 
+/** Constructs a filter instance from its raw Lavalink v4 payload value. */
+const FILTER_FACTORIES: Partial<Record<keyof FiltersObject, (value: never) => Filter>> = {
+  volume: (value) => new VolumeFilter(value),
+  equalizer: (value) => new EqualizerFilter(value),
+  karaoke: (value) => new KaraokeFilter(value),
+  timescale: (value) => new TimescaleFilter(value),
+  tremolo: (value) => new TremoloFilter(value),
+  vibrato: (value) => new VibratoFilter(value),
+  rotation: (value) => new RotationFilter(value),
+  distortion: (value) => new DistortionFilter(value),
+  channelMix: (value) => new ChannelMixFilter(value),
+  lowPass: (value) => new LowPassFilter(value),
+  echo: (value) => new EchoFilter(value),
+  chorus: (value) => new ChorusFilter(value),
+  compressor: (value) => new CompressorFilter(value),
+  phaser: (value) => new PhaserFilter(value),
+  highpass: (value) => new HighPassFilter(value),
+  flanger: (value) => new FlangerFilter(value),
+  reverb: (value) => new ReverbFilter(value),
+  spatial: (value) => new SpatialFilter(value),
+  phonograph: (value) => new PhonographFilter(value),
+  tesseract: (value) => new TesseractFilter(value),
+};
+
 export type BassBoostLevel = "low" | "medium" | "high" | "extreme";
 
 export type AudioOutput = "mono" | "stereo" | "left" | "right";
@@ -130,6 +154,11 @@ export class FilterChain {
     return this.pluginFilters.has(name);
   }
 
+  /** Names of every active plugin filter (serialized under `pluginFilters`) */
+  public getPluginFilterNames(): string[] {
+    return Array.from(this.pluginFilters.keys());
+  }
+
   /** Converts active filters to Lavalink v4 REST payload structure */
   public toPayload(): FiltersObject {
     const payload: FiltersObject = {};
@@ -148,6 +177,59 @@ export class FilterChain {
     }
 
     return payload;
+  }
+
+  /** Applies a raw plugin filter with settings, no capability checks. */
+  private addPluginFilterRaw(name: string, settings: Record<string, unknown>): void {
+    this.pluginFilters.set(name, settings);
+  }
+
+  /**
+   * Rebuilds this chain from a persisted Lavalink filters payload, dropping any
+   * filter (standard or plugin) the target node's capabilities reject. Unlike
+   * {@link apply}, which applies every key, a partially-capable node keeps the
+   * filters it can actually run instead of failing the whole restore. Unsupported
+   * capabilities are skipped individually; everything else is preserved verbatim.
+   *
+   * @param payload Raw filters snapshot (`FilterChain.toPayload()` shape)
+   * @param supported Predicate answering whether the node supports a filter name
+   * @returns Names of the filters that were dropped because they were unsupported
+   */
+  public applyCompatible(payload: FiltersObject, supported: (name: string) => boolean): string[] {
+    this.clear();
+    const dropped: string[] = [];
+
+    for (const [name, value] of Object.entries(payload)) {
+      if (name === "pluginFilters") continue;
+      if (value === undefined || value === null) continue;
+
+      if (!supported(name)) {
+        dropped.push(name);
+        continue;
+      }
+      const factory = (FILTER_FACTORIES as Record<string, ((value: unknown) => Filter) | undefined>)[name];
+      if (factory == null) {
+        // Unknown standard key with no constructor — keep it as a raw plugin filter
+        this.addPluginFilterRaw(name, value as Record<string, unknown>);
+        continue;
+      }
+      const cloned = value !== null && typeof value === "object" ? structuredClone(value) : value;
+      this.add(factory(cloned));
+    }
+
+    const pluginFilters = payload.pluginFilters;
+    if (pluginFilters != null) {
+      for (const [name, settings] of Object.entries(pluginFilters)) {
+        if (settings == null) continue;
+        if (supported(name)) {
+          this.addPluginFilterRaw(name, settings);
+        } else {
+          dropped.push(name);
+        }
+      }
+    }
+
+    return dropped;
   }
 
   /** Applies a Lavalink filters object payload to populate internal filter states */
