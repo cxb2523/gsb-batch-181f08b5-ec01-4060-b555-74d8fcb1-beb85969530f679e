@@ -40,6 +40,16 @@
     <label>sens <input type="range" id="sensitivity" min="-30" max="30" value="-12" step="1"><span id="sensitivity-val">-12</span>dB</label>
     <label>speed <input type="range" id="scroll-speed" min="1" max="20" value="8" step="1"><span id="scroll-speed-val">8</span>px</label>
   </div>
+  <div id="transport-bar" role="group" aria-label="Playback transport">
+    <button id="pause-btn" type="button" data-mode="pause" aria-pressed="false" aria-label="Pause microphone and freeze the picture">
+      <svg class="icon icon-pause" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="3" y="2" width="3.5" height="12" rx="1"></rect><rect x="9.5" y="2" width="3.5" height="12" rx="1"></rect></svg>
+      <svg class="icon icon-play" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 2.5v11l9-5.5z"></path></svg>
+      <span id="pause-label">Pause</span>
+    </button>
+    <span id="transport-status" class="transport-status" aria-live="polite">ready</span>
+    <span id="pause-badge" class="pause-badge" hidden>paused · microphone released · scroll frozen</span>
+    <span id="transport-error" class="transport-error" role="alert" hidden></span>
+  </div>
   </main>
   <script type="module" src="./src/main.js"></script>
 <nav id="project-links" popover aria-label="Source and related projects">

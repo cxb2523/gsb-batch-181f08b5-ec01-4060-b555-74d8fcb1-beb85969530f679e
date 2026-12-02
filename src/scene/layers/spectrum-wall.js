@@ -160,6 +160,14 @@ export function setScrollSpeed(px) {
   scrollSpeed = Math.max(1, Math.min(20, px));
 }
 
+export function getSensitivity() {
+  return sensitivity;
+}
+
+export function getScrollSpeed() {
+  return scrollSpeed;
+}
+
 export function setFeatGain(g) {
   featGain = Math.max(1, Math.min(50, g));
 }
@@ -373,12 +381,41 @@ function buildLabels() {
   container.appendChild(mfccLabel);
 }
 
-export function createSpectrumWall(sampleRate = SAMPLE_RATE, fftSize = FFT_SIZE, noteSpectrum) {
+export function createSpectrumWall(sampleRate = SAMPLE_RATE, fftSize = FFT_SIZE, initialNoteSpectrum) {
   // Frequency labels stay in Hz at every capture rate. Resolve the short
   // spectrum at each row and keep the narrower bins for note overlays.
-  const binCount = fftSize / 2;
-  const rowBins = Float64Array.from({ length: NUM_FREQ_ROWS }, (_, r) => rowToFreq(r) * fftSize / sampleRate);
-  const binHz = noteSpectrum ? sampleRate / (2 * noteSpectrum.length) : sampleRate / fftSize;
+  // These bindings are mutable via reconfigure(): a pause/resume session may
+  // come back at a different device sample rate or FFT size, and the new
+  // note analyser has its own frequency-bin buffer/length.
+  let noteSpectrum = initialNoteSpectrum;
+  let currentSampleRate = sampleRate;
+  let currentFftSize = fftSize;
+  let binCount = currentFftSize / 2;
+  let rowBins = buildRowBins(currentSampleRate, currentFftSize);
+  let binHz = noteSpectrum ? currentSampleRate / (2 * noteSpectrum.length)
+    : currentSampleRate / currentFftSize;
+
+  function buildRowBins(sr, fft) {
+    return Float64Array.from({ length: NUM_FREQ_ROWS }, (_, r) => rowToFreq(r) * fft / sr);
+  }
+
+  // Rebind all frequency-dependent geometry to a freshly built session and
+  // clear per-frame temporal state. The canvas pixel buffer (the preserved
+  // scroll history) is deliberately NOT cleared — scrolling continues from
+  // the frozen columns.
+  function configureGeometry(opts = {}) {
+    const sr = opts.sampleRate ?? currentSampleRate;
+    const fft = opts.fftSize ?? currentFftSize;
+    const ns = Object.prototype.hasOwnProperty.call(opts, 'noteSpectrum')
+      ? opts.noteSpectrum : noteSpectrum;
+    currentSampleRate = sr;
+    currentFftSize = fft;
+    noteSpectrum = ns;
+    binCount = currentFftSize / 2;
+    rowBins = buildRowBins(currentSampleRate, currentFftSize);
+    binHz = noteSpectrum ? currentSampleRate / (2 * noteSpectrum.length)
+      : currentSampleRate / currentFftSize;
+  }
   const canvas = document.createElement('canvas');
   canvas.width = CANVAS_W;
   canvas.height = CANVAS_H;
@@ -512,8 +549,85 @@ export function createSpectrumWall(sampleRate = SAMPLE_RATE, fftSize = FFT_SIZE,
   const curGamma = new Float32Array(NUM_FREQ_ROWS);
   const chordNotes = new Uint8Array(12);
 
+  // Reset every piece of frame-internal renderer state that depends on the
+  // previous session's time/spectrum history. Called when a new capture
+  // session is activated after pause/resume. Canvas bitmaps and the user's
+  // sensitivity/scroll-speed settings are intentionally left intact.
+  function resetVisualState() {
+    // Multi-pitch cache is keyed by binHz and self-rebuilds; drop it too so
+    // no stale scores array survives a rate/FFT change.
+    _dmpScores = null;
+    _dmpBinHz = null;
+    _dmpMinBin = 0;
+    _dmpMaxBin = 0;
+
+    btOdf.fill(0);
+    btCumScore.fill(0);
+    btACorrBuf.fill(0);
+    btIdx = 0;
+    btPeriod = 0;
+    btCounter = 999;
+    btOdfEnergy = 0;
+    btConfirmedBeats = 0;
+    btShowBeats = false;
+    btSilenceTimer = 0;
+    btFrameCount = 0;
+    beatFlash = 0;
+    btBeatCount = 0;
+    btShowBpm = 0;
+    btLastBeatTime = 0;
+    prevFlux = 0;
+    brightBinAvg = 0;
+    prevDomY = -1;
+    prevDomRow = -1;
+    domStableFrames = 0;
+    transientCooldown = 0;
+    noiseGateSmooth = 0;
+    prevCentroid = 0;
+    centroidStable = 0;
+    prevFluxY = -1;
+    prevDerivY = -1;
+    btTempoCounter = 0;
+    beatPulse = 0;
+    btPhaseAccuracy = 0;
+
+    mfccMin.fill(0);
+    mfccMax.fill(1);
+    mfccInitFrames = 0;
+
+    timbreTrailX.fill(0);
+    timbreTrailY.fill(0);
+    timbreTrailR.fill(0);
+    timbreTrailG.fill(0);
+    timbreTrailB.fill(0);
+    trailIdx = 0;
+    trailCount = 0;
+
+    displayKey = '';
+    displayChord = '';
+    pendingChord = '';
+    keyHoldFrames = 0;
+    chordHoldFrames = 0;
+
+    prevHarmAmps.fill(0);
+    prevGamma.fill(0);
+    curGamma.fill(0);
+    chordNotes.fill(0);
+  }
+
   return {
     mesh: null,
+
+    // Rebind geometry for a new audio session and clear temporal renderer
+    // state. The frozen canvas content is preserved.
+    reconfigure(opts) {
+      configureGeometry(opts);
+      resetVisualState();
+    },
+
+    resetState() {
+      resetVisualState();
+    },
 
     update(storeRef, dt, time) {
       ctx.drawImage(canvas, -scrollSpeed, 0);

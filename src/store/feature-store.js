@@ -99,3 +99,83 @@ export const store = {
   tristimulus: new Float32Array(3),    // T1 (fundamental), T2 (H2-H4), T3 (H5+)
   inharmonicity: 0,                    // deviation of partials from harmonic series
 };
+
+/**
+ * Reset every frame-accumulated analysis value to its boot-time defaults.
+ * Called when a fresh microphone session is built after pause/resume so the
+ * new sample rate / FFT size never inherits smoothed buffers, voting
+ * accumulators, or the previous session's key/chord verdicts.
+ *
+ * User-controlled values (`_sensitivity`) are preserved; the scroll speed and
+ * sensitivity live in the renderer module and are likewise untouched.
+ */
+export function resetAnalysisState() {
+  const s = store;
+  s.bandEnergy.fill(0);
+  s.bandEnergySmooth.fill(0);
+  s.bandPeak.fill(0);
+  s.bandEnvelopeDelta.fill(0);
+  s.bandPeriodicity.fill(0);
+  s.bandRoughness.fill(0);
+  for (const h of s.bandHistory) h.fill(0);
+  s.historyIndex = 0;
+  s.bandModulation.fill(0);
+
+  s.spectrumDb.fill(-100);
+
+  s.pitch = 0;
+  s.pitchConfidence = 0;
+  s.pitchSmooth = 0;
+  s.pitchHistory.fill(0);
+  s.pitchHistoryIndex = 0;
+
+  s.spectralCentroid = 0;
+  s.spectralCentroidSmooth = 0;
+  s.spectralSpread = 0;
+  s.spectralFlatness = 0;
+  s.spectralSlope = 0;
+  s.spectralRolloff = 0;
+  s.harmonicity = 0;
+
+  s.rms = 0;
+  s.rmsSmooth = 0;
+  s.overallLoudness = 0;
+  s.noiseFloor = 0.01; // match initFeatures() bootstrap
+  s.signalAboveNoise = 0;
+  s.signalPresent = false;
+  s._silenceFrames = 0;
+
+  s.modulationDepth = 0;
+  s.modulationRate = 0;
+
+  s.noisiness = 0;
+  s.noiseEnergy = 0;
+  s.tonalEnergy = 0;
+
+  s.onsetStrength = 0;
+  s.isOnset = false;
+  s.onsetBrightness = 0;
+  s.onsetBandwidth = 0;
+
+  s.harmonicAmplitudes.fill(0);
+  s.harmonicAmplitudesRaw.fill(0);
+
+  s.formant1 = 0; s.formant2 = 0; s.formant3 = 0;
+  s.formant1Smooth = 0; s.formant2Smooth = 0; s.formant3Smooth = 0;
+
+  s.soundClass = 0;
+  s._plosiveHold = 0;
+
+  s.spectralFlux = 0;
+  s.spectralFluxSmooth = 0;
+
+  s.chroma.fill(0);
+  s.detectedKey = '';
+  s.detectedKeyConfidence = 0;
+  s.detectedChord = '';
+  s.detectedChordConfidence = 0;
+
+  s.mfcc.fill(0);
+  s.tristimulus.fill(0);
+  s.inharmonicity = 0;
+}

@@ -1,13 +1,13 @@
 // Per-frame feature extraction: energy, spectral shape, pitch, harmonicity,
 // modulation, onsets, roughness. Reads from filterbank analysers + full-spectrum analyser.
 
-import { NUM_BANDS, HISTORY_LEN, SPECTRUM_BINS, NUM_MOD_BANDS, store } from '../store/feature-store.js';
+import { NUM_BANDS, HISTORY_LEN, SPECTRUM_BINS, NUM_MOD_BANDS, store, resetAnalysisState } from '../store/feature-store.js';
 import { bands } from './filterbank.js';
-import { detectPitch } from './pitch.js';
-import { updateModulation } from './modulation.js';
-import { initFormants, detectFormants } from './formants.js';
+import { detectPitch, resetPitch } from './pitch.js';
+import { updateModulation, resetModulation } from './modulation.js';
+import { initFormants, detectFormants, resetFormants } from './formants.js';
 import { initChroma, updateChroma, resetChroma } from './chroma.js';
-import { initTimbre, updateTimbre } from './timbre.js';
+import { initTimbre, updateTimbre, resetTimbre } from './timbre.js';
 
 // ── Smoothing constants ──
 const SMOOTH_ATTACK = 0.3;
@@ -41,12 +41,28 @@ export function initFeatures(analyser, sr, noteFFTSize = analyser.fftSize) {
   fullTimeDomain = new Float32Array(analyser.fftSize);
   fullFreqData = new Float32Array(analyser.frequencyBinCount);
 
+  // A new capture session (pause → resume may even yield a different device
+  // sample rate / FFT size) must start from clean frame state. Reset every
+  // shared accumulator plus the module-local onset/envelope history and the
+  // per-module intra-frame buffers so the first frame cannot compare against
+  // stale buffers or emit a phantom onset / pitch / chord.
+  resetAnalysisState();
+  prevEnergy.fill(0);
+  onsetMedian = 0;
+  envelopeHistory.fill(0);
+  envHistIdx = 0;
+
   // Initialize noise floor high so it adapts down
   store.noiseFloor = 0.01;
 
   initFormants(sr, analyser.fftSize);
+  resetFormants();
   initChroma(sr, noteFFTSize);
+  resetChroma();
   initTimbre(sr, analyser.fftSize);
+  resetTimbre();
+  resetPitch();
+  resetModulation();
 }
 
 export function updateFeatures(noteSpectrum) {

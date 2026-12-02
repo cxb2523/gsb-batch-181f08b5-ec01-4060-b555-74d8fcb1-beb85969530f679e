@@ -244,8 +244,50 @@ npx gh-pages -d dist
 ```
 
 Click "click to start" to grant microphone access. Controls:
-- **sens**: Sensitivity offset in dB (shifts the brightness curve)
-- **speed**: Scroll speed in pixels per frame (1-20)
+- **Pause / Resume** (top-center pill, or press `P`): freezes the scrolling
+  wall in place and **fully releases the microphone tracks and closes the
+  `AudioContext`** — the audio graph is not left running. Resume re-requests
+  the microphone and rebuilds the entire analysis chain (filterbank, pitch,
+  chroma/key/chord, formants, timbre/MFCC, modulation) against the new sample
+  rate and FFT size with all frame accumulators reset, while the canvas bitmap
+  is kept so scrolling continues from the frozen columns instead of clearing.
+  Rapid repeated clicks are coalesced by a last-intent-wins state machine
+  with epoch guards: a late `getUserMedia` result for a superseded resume is
+  torn down and can never overwrite the paused state or create a second graph.
+  If permission is denied on resume, an error is shown and the control stays in
+  Paused; clicking Resume again retries.
+- **sens**: Sensitivity offset in dB (shifts the brightness curve and chroma
+  noise gate). Still adjustable while paused; the new value applies on the
+  next frame after resume.
+- **speed**: Scroll speed in pixels per frame (1-20). Still adjustable while
+  paused; the first resumed column shift uses the new value.
+
+After a pause (or ~2 s of sustained silence while live), key/chord detection
+restarts from a clean accumulator rather than re-displaying the pre-pause
+verdict.
+
+### Verification
+
+The checks are dependency-free (Node's built-in test runner + a small in-memory
+Web Audio mock; the browser check drives the system Chrome/Edge over CDP with
+Chromium's fake microphone):
+
+```bash
+pnpm test          # 10 Node tests: transport race semantics + real-module
+                   # lifecycle (pause/release, 44.1k→96k/FFT rebuild, clean
+                   # key/chord re-accumulation, >2s silence reset, permission
+                   # denial retry, full-stack late-getUserMedia race)
+pnpm test:e2e      # builds + serves dist and runs 7 CDP browser checks in
+                   # real Chrome/Edge with --use-fake-device-for-media-stream:
+                   # start/animate, pause release+pixel freeze, sliders during
+                   # pause, exact shifted-frame continuity on resume,
+                   # denial→retry (A6), and the rapid-click late-GUM race (A3)
+```
+
+`pnpm test:e2e` auto-discovers Chrome or Edge; set `SOUNDVIEW_BROWSER` to an
+explicit executable, or `SOUNDVIEW_URL` to point at an already-running server
+(and `SOUNDVIEW_PORT` to pin the preview port). The browser harness uses only
+Node built-ins (no Playwright/Puppeteer install needed).
 
 ### Tech Stack
 

@@ -19,6 +19,14 @@ export function initPitch(sr) {
   nsdf = new Float32Array(maxLag);
 }
 
+// Drop the autocorrelation work buffer so the first frame of a rebuilt
+// session allocates against the (possibly new) sample rate instead of reusing
+// a buffer sized for the previous device.
+export function resetPitch() {
+  nsdf = null;
+  if (typeof detectPitch._dbg !== 'undefined') detectPitch._dbg = 0;
+}
+
 /**
  * Detect pitch from time-domain audio buffer.
  * Returns { freq, confidence } where freq=0 means no pitch detected.

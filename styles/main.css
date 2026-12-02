@@ -128,6 +128,92 @@ body {
   text-align: right;
 }
 
+/* ── Pause / resume transport bar ── */
+#transport-bar {
+  position: fixed;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  padding: 6px 10px;
+  background: rgba(8, 8, 20, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  font-size: 12px;
+  line-height: 1;
+}
+
+#pause-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  padding: 7px 18px;
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+  border-radius: 999px;
+  transition: border-color 0.2s, background 0.2s, transform 0.1s;
+}
+
+#pause-btn:hover {
+  border-color: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.12);
+}
+
+#pause-btn:active {
+  transform: scale(0.97);
+}
+
+#pause-btn:focus-visible {
+  outline: 2px solid #8ab4ff;
+  outline-offset: 2px;
+}
+
+#pause-btn .icon {
+  width: 12px;
+  height: 12px;
+  fill: currentColor;
+  flex: none;
+}
+
+#pause-btn[data-mode="pause"] .icon-play { display: none; }
+#pause-btn[data-mode="resume"] .icon-pause { display: none; }
+
+#transport-status {
+  color: rgba(255, 255, 255, 0.72);
+  white-space: nowrap;
+}
+
+#pause-badge {
+  color: #ffd479;
+  border: 1px solid rgba(255, 212, 121, 0.4);
+  background: rgba(40, 30, 5, 0.55);
+  padding: 5px 12px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+#transport-error {
+  color: #ff9a9a;
+  max-width: 340px;
+  white-space: normal;
+}
+
+@media (max-width: 640px) {
+  #transport-status { display: none; }
+  #pause-badge { font-size: 11px; padding: 4px 9px; }
+  #transport-error { max-width: 180px; }
+}
+
 /* The existing credit opens the project links without taking space from the instrument. */
 button.project-trigger, button.project-trigger:hover {
   appearance: none; padding: 0; border: 0; border-radius: 0; background: transparent;

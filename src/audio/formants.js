@@ -18,6 +18,14 @@ export function initFormants(sr, fft) {
   binHz = sr / fft;
 }
 
+// Clear the smoothed envelope / previous-spectrum rings. Without this the
+// first frame after a rebuild computes spectral flux against the previous
+// session's spectrum, producing a phantom onset / formant jump.
+export function resetFormants() {
+  spectralEnv.fill(0);
+  prevSpectrum.fill(0);
+}
+
 export function detectFormants() {
   const minBin = Math.max(1, Math.floor(150 / binHz));
   const maxBin = Math.min(Math.floor(5000 / binHz), SPECTRUM_BINS - 1, MAX_ENV - 1);

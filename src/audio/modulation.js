@@ -77,6 +77,15 @@ function fft(re, im, N) {
 
 let frameCounter = 0;
 
+// Restart the every-4th-frame FFT phase for a freshly built session. The FFT
+// scratch buffers are overwritten in place on each computation.
+export function resetModulation() {
+  frameCounter = 0;
+  fftRe.fill(0);
+  fftIm.fill(0);
+  fftMag.fill(0);
+}
+
 /**
  * Update modulation spectrum for all bands.
  * Called every frame, but only recomputes FFT every 4th frame.

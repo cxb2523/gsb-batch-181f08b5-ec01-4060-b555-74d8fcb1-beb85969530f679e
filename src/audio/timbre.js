@@ -55,6 +55,13 @@ export function initTimbre(sr, fft) {
   }
 }
 
+// The mel energy scratch array is fully overwritten every frame, but clear it
+// anyway so a rebuilt session never reads a stale coefficient on its first
+// partial frame.
+export function resetTimbre() {
+  melEnergies.fill(0);
+}
+
 export function updateTimbre() {
   if (!melFilters) return;
 
