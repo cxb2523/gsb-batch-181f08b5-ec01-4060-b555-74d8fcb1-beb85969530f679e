@@ -606,9 +606,9 @@ async function runCapture(file, url, start, end) {
     const fpsCap = +$("captureFps").value;
     const res = await captureVideo(file, { url, start, end, model: $("mpModel").value, fps: fpsCap, canvas: $("progressCanvas"), signal: job,
       onProgress: (f, i, n, msg) => { $("progressBar").style.width = (f * 100).toFixed(1) + "%"; $("progressText").textContent = msg || `Tracking body… ${i}/${n} frames`; } });
-    const cap = captureFromMediaPipe(res.frames, res.fps);
+    const cap = captureFromMediaPipe(res.frames, res.fps, res.clip || { start: res.start, end: res.end, duration: res.duration });
     $("optTrimA").value = 0; $("optTrimB").value = "";
-    addClip({ name: baseName(file.name), kind: "video", capture: cap, video: res.url, videoOffset: res.start });
+    addClip({ name: baseName(file.name), kind: "video", capture: cap, video: res.url, videoOffset: res.clip?.start ?? res.start, clip: res.clip || null });
     toast("Video converted to R6 — press Space to play");
   } catch (err) { if (err.message !== "cancelled") { console.error(err); toast("Video capture failed: " + err.message, 7000); } }
   finally { job = null; $("progress").classList.add("hidden"); }

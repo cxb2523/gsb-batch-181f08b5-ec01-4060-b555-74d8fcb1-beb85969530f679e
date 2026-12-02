@@ -1,4 +1,5 @@
 // Built-in video motion capture with MediaPipe Pose Landmarker (runs fully in the browser).
+import { normalizeClipRange } from "./retarget.js";
 const MP_VER = "0.10.14";
 const MP_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${MP_VER}`;
 const MODELS = {
@@ -30,7 +31,12 @@ function seek(video, t) {
 }
 
 /**
- * Analyse a video file. Returns {frames:[{world,image,aspect}|null], fps, duration, url}.
+ * Analyse a video file. Returns {frames:[{world,image,aspect}|null], fps, duration, url,
+ * start, end, clip:{start,end,duration}, sourceDuration}.
+ * `fps` is the target sampling rate used for the clip; `start`/`end`/`clip` are the kept interval
+ * in SOURCE video seconds (already clamped/validated), and `duration` === clip.duration is the
+ * effective clip length. The returned frames cover only that interval, sampled at `fps`, so the
+ * retarget stage can treat the clip timeline as 0..duration without knowing the source video fps.
  * onProgress(fraction, frameIndex, total), preview canvas for live skeleton overlay, signal {cancelled}.
  */
 let lastTs = 0; // MediaPipe VIDEO mode needs strictly increasing timestamps across ALL videos analysed in this page
@@ -42,9 +48,12 @@ export async function captureVideo(file, { model = "full", fps = 30, start = 0, 
   await new Promise((res, rej) => { video.onloadeddata = res; video.onerror = () => rej(new Error("This video format can't be decoded by the browser. Try MP4 (H.264) or WebM.")); });
   const fullDuration = video.duration;
   if (!isFinite(fullDuration) || fullDuration <= 0) throw new Error("Could not read the video length.");
-  start = Math.max(0, Math.min(fullDuration - 0.05, start || 0));
-  const stop = Math.min(fullDuration, end ?? fullDuration);
-  const duration = Math.max(0.05, stop - start);
+  // Validate/clamp the cutter interval up front: inverted or out-of-range handles become a finite
+  // sliver instead of NaN sampling times. The same helper is used by captureToR6 for trim opts.
+  const clip = normalizeClipRange({ start, end, full: fullDuration, minDuration: 0.05 });
+  start = clip.start;
+  const stop = clip.end;
+  const duration = clip.duration;
   onProgress?.(0, 0, 0, "Loading pose model…");
   const lm = await getLandmarker(model);
   const total = Math.max(2, Math.floor(duration * fps));
@@ -70,5 +79,5 @@ export async function captureVideo(file, { model = "full", fps = 30, start = 0, 
     onProgress?.((i + 1) / total, i + 1, total);
   }
   if (found < total * 0.2) throw new Error(`A person was found in only ${found} of ${total} frames. Use a video where the whole body is visible.`);
-  return { frames, fps, duration, url, start };
+  return { frames, fps, duration, url, start: clip.start, end: clip.end, clip: { ...clip }, sourceDuration: fullDuration };
 }

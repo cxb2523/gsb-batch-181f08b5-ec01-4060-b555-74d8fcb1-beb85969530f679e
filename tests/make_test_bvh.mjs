@@ -1,5 +1,6 @@
-// Writes a synthetic RGBMocap-style BVH (22 SMPL joints, Y-up, cm, facing +Z) with a 2 s walk cycle.
-// Usage: node tests/make_test_bvh.mjs [outfile]
+// Writes a synthetic RGBMocap-style BVH (22 SMPL joints, Y-up, cm, facing +Z) with a walk cycle.
+// Usage: node tests/make_test_bvh.mjs [outfile] [frames]
+//   outfile defaults to walk_test.bvh; frames defaults to 60 (2 s at 30 fps). Pass e.g. 300 for a 10 s clip.
 import { writeFileSync } from "node:fs";
 const J = [
   ["Hips", -1, [0, 95, 0]], ["LeftUpLeg", 0, [9, -5, 0]], ["RightUpLeg", 0, [-9, -5, 0]], ["Spine", 0, [0, 10, 0]],
@@ -20,7 +21,8 @@ const visit = (i, d) => {
   lines.push(`${pad}}`);
 };
 visit(0, 0);
-const N = 60; lines.push("MOTION", `Frames: ${N}`, "Frame Time: 0.0333333");
+const N = Math.max(2, Number(process.argv[3]) || 60);
+lines.push("MOTION", `Frames: ${N}`, "Frame Time: 0.0333333");
 for (let f = 0; f < N; f++) {
   const ph = (f / 30) * Math.PI * 2; const s = Math.sin(ph);
   const rot = { // [Z, X, Y] degrees

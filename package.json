@@ -1,1 +1,7 @@
-{"type":"module"}
+{
+  "type": "module",
+  "scripts": {
+    "test": "node tests/retarget.test.mjs && node tests/trim.test.mjs",
+    "make-test-bvh": "node tests/make_test_bvh.mjs"
+  }
+}

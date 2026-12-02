@@ -195,7 +195,16 @@ There is no build step: edit the files and refresh the browser.
 
 ```bash
 node tests/retarget.test.mjs      # solver tests (Node.js 18+)
+node tests/trim.test.mjs          # clip interval / trim consistency (A1-A5 + negative cases)
+npm test                          # runs both suites
+node tests/make_test_bvh.mjs walk_test.bvh 300   # synthetic 10 s walk BVH (default 60 frames / 2 s)
 ```
+
+Cut intervals are carried end-to-end: `captureVideo` returns `clip: { start, end, duration }`
+(source-video seconds; the frames are already resampled to the capture fps over that window),
+`captureFromMediaPipe` propagates it, and `captureToR6` builds the output timeline from the clip
+length — resampling at the output fps, t from 0, `duration` == the kept interval — so a trimmed
+clip is never stretched by the source video fps or total frame count.
 
 ## Troubleshooting
 

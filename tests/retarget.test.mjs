@@ -1,5 +1,5 @@
 // Run: node tests/retarget.test.mjs
-import { PARTS, parseBVH, captureFromBVH, captureFromMediaPipe, captureToR6, q, m3, samplePose, r6LowestY, fixGround } from "../web/js/retarget.js";
+import { PARTS, parseBVH, captureFromBVH, captureFromMediaPipe, captureToR6, q, m3, samplePose, r6LowestY, fixGround, normalizeClipRange } from "../web/js/retarget.js";
 import { toRbxmx, toLua, motorTransform, cframeComponents } from "../web/js/roblox.js";
 import assert from "node:assert/strict";
 
@@ -267,5 +267,56 @@ assert.ok(walkAnim.tracks.Torso.every((k) => k.ease === "Cubic"), "keys use smoo
 const wx = toRbxmx(walkAnim);
 assert.ok(wx.includes('<token name="EasingStyle">3</token>') && wx.includes('<token name="EasingDirection">2</token>'), "rbxmx carries Cubic InOut easing");
 assert.equal((wx.match(/class="Keyframe"/g) || []).length, walkAnim.tracks.Torso.length, "one Roblox keyframe per shared key (no resampling)");
+
+// 9) trimmed video intervals: the capture's clip {start,end,duration} drives the timeline, resampling,
+//    normalization and duration (full A1-A5 coverage lives in tests/trim.test.mjs)
+{
+  const N9 = 240; // 8 s @30fps, straight walk with a 30-frame cycle (constant heading)
+  const walk9 = Array.from({ length: N9 }, (_, f) => {
+    const ph = (f / 30) * Math.PI * 2, s = Math.sin(ph);
+    return { root: [0, 95 + 2 * Math.abs(Math.cos(ph)), f * 4],
+      LeftArm: [-75, -35 * s, 0], RightArm: [75, 35 * s, 0], LeftForeArm: [0, 0, -20], RightForeArm: [0, 0, 20],
+      LeftUpLeg: [0, 30 * s, 0], RightUpLeg: [0, -30 * s, 0],
+      LeftLeg: [0, Math.max(0, 40 * Math.sin(ph + 1)), 0], RightLeg: [0, Math.max(0, -40 * Math.sin(ph + 1)), 0],
+      Head: [0, 8 * Math.sin(ph * 2), 10 * s], Spine1: [0, 0, -6 * s] };
+  });
+  const full9 = captureFromBVH(parseBVH(makeBVH(walk9)));
+  const exact9 = { smoothing: 0, tolerance: 0 };
+  const fullAnim9 = captureToR6(full9, exact9);
+  const SRC_FPS9 = 1 / 0.0333333;
+  // Mimic captureVideo's clipped output: only the window's samples + an explicit clip descriptor.
+  const clip9 = (a, b, capFps = 30) => {
+    const D = b - a, total = Math.max(2, Math.floor(D * capFps));
+    const frames = Array.from({ length: total }, (_, i) => full9.frames[Math.min(N9 - 1, Math.round((a + i / capFps) * SRC_FPS9))]);
+    return { source: "bvh", fps: capFps, frames, clip: { start: a, end: b, duration: D } };
+  };
+  const cuts = [["whole", 0, 8, 8], ["middle-start-nonzero", 2, 5, 3], ["clip-to-end", 5, 8, 3], ["trim-both-ends", 1, 7, 6]];
+  for (const [name, a, b, D] of cuts) {
+    const ca = captureToR6(clip9(a, b), exact9);
+    assert.equal(ca.tracks.Torso[0].t, 0, `trim ${name}: timeline restarts at 0`);
+    assert.ok(Math.abs(ca.duration - D) < 1e-4, `trim ${name}: duration ${ca.duration} == clip length ${D}`);
+    assert.ok(Math.abs(ca.tracks.Torso.at(-1).t - D) < 1e-4, `trim ${name}: last key time == ${D}`);
+    for (const p of PARTS) for (const k of ca.tracks[p]) for (const x of [...k.q, ...(k.p || [])]) assert.ok(Number.isFinite(x), `trim ${name}: finite ${p} keys`);
+    // A5: clipped first pose matches the full conversion at the clip's source start frame (<5 deg/part)
+    const fi = Math.round(a * SRC_FPS9);
+    const d = Math.max(...PARTS.map((p) => q.angle(samplePose(fullAnim9, fi / 30)[p].q, samplePose(ca, 0)[p].q) * 180 / Math.PI));
+    assert.ok(d < 5, `trim ${name}: first-frame parity ${d.toFixed(2)}deg`);
+  }
+  // A2: clip-to-end r6LowestY fluctuation range tracks the full conversion (no global lift/sink)
+  const rangeOf = (a) => { let lo = Infinity, hi = -Infinity; for (let t = 0; t <= a.duration + 1e-9; t += 1 / 60) { const l = r6LowestY(samplePose(a, Math.min(t, a.duration))); lo = Math.min(lo, l); hi = Math.max(hi, l); } return { lo, hi }; };
+  const fr = rangeOf(captureToR6(full9, {}));
+  const er = rangeOf(captureToR6(clip9(5, 8), {}));
+  assert.ok(Math.abs(er.lo - fr.lo) < 0.1 && Math.abs(er.hi - fr.hi) < 0.1, `trim to-end ground range stable: full ${fr.lo.toFixed(3)}..${fr.hi.toFixed(3)} clip ${er.lo.toFixed(3)}..${er.hi.toFixed(3)}`);
+  // A4: the same 3s clip at source capture fps 24/30/60 yields the same duration and stable key counts
+  const keyCounts = [24, 30, 60].map((f) => captureToR6(clip9(2, 5, f), { fps: 30 }).tracks.Torso.length);
+  assert.ok(Math.max(...keyCounts) / Math.min(...keyCounts) < 2.5, `trim A4 key counts across source fps stable: ${keyCounts.join("/")}`);
+  // A3 negative: illegal trim intervals clamp to a finite animation instead of producing NaN
+  for (const bad of [{ trimStart: 999, trimEnd: 1 }, { trimStart: 6, trimEnd: 1 }, { trimStart: NaN }]) {
+    const ba = captureToR6(full9, { ...exact9, ...bad });
+    assert.ok(Number.isFinite(ba.duration) && ba.duration > 0, "bad trim: finite positive duration");
+    for (const p of PARTS) for (const k of ba.tracks[p]) for (const x of [...k.q, ...(k.p || [])]) assert.ok(Number.isFinite(x), "bad trim: all keys finite");
+  }
+  assert.equal(typeof normalizeClipRange, "function", "normalizeClipRange is exported");
+}
 
 console.log("All retarget tests passed.", Object.fromEntries(Object.entries(anim.tracks).map(([k, t]) => [k, t.length])));

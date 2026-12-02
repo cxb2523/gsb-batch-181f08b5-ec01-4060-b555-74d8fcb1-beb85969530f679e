@@ -98,6 +98,52 @@ export const q = {
   angle(a, b) { return 2 * Math.acos(Math.min(1, Math.abs(q.dot(a, b)))); },
 };
 
+// ---------- clip / trim interval handling ----------
+// The built-in cutter keeps a [start, end] window of the source video and captureVideo samples only
+// that window. The resolved interval (never the raw source fps × total frame count) is the single
+// source of truth for resampling, root/ground normalization, jump windows, key times and duration.
+export const MIN_CLIP_SECONDS = 0.05;
+const roundSec = (x) => Math.round(x * 1e6) / 1e6;
+
+// Clamp a kept interval to [0, full] seconds. Out-of-range, inverted, zero-length or non-finite
+// input is clamped into a finite, non-empty interval (a minimum sliver) instead of producing NaN.
+// Pass full = null for an unbounded timeline. Returns { start, end, duration } in seconds.
+export function normalizeClipRange(range = {}) {
+  const minDur = Number.isFinite(+range.minDuration) && +range.minDuration > 0 ? +range.minDuration : MIN_CLIP_SECONDS;
+  const hasFull = Number.isFinite(+range.full) && +range.full > 0;
+  const full = hasFull ? +range.full : null;
+  const clampToFull = (x) => (full == null ? x : Math.min(Math.max(x, 0), full));
+  let s = Number.isFinite(+range.start) ? +range.start : 0;
+  let e;
+  if (range.end != null && Number.isFinite(+range.end)) e = +range.end;
+  else if (Number.isFinite(+range.duration)) e = s + +range.duration;
+  else e = full == null ? s + minDur : full;
+  s = clampToFull(s); e = clampToFull(e);
+  if (!(e > s)) { // inverted (start > end) or zero-length: anchor at the start, keep a sliver after it
+    e = Math.min(full == null ? Infinity : full, s + minDur);
+    s = Math.max(0, e - minDur);
+  }
+  if (e - s < minDur) { // expand a too-short window, sliding it back when it touches the source end
+    s = Math.max(0, (s + e) / 2 - minDur / 2);
+    e = s + minDur;
+    if (full != null && e > full) { e = full; s = Math.max(0, e - minDur); }
+  }
+  return { start: roundSec(s), end: roundSec(e), duration: roundSec(e - s) };
+}
+
+// Read the clip descriptor carried by a capture. Accepts the canonical nested `clip` object (the
+// shape captureVideo returns and captureFromMediaPipe propagates), flat clipStart/clipEnd/
+// clipDuration fields, or the legacy { start, duration } fields on a capture-like object.
+function readCaptureClip(capture) {
+  const c = capture?.clip;
+  if (c && typeof c === "object" && (c.duration != null || c.end != null || c.start != null)) return c;
+  if (capture?.clipDuration != null || capture?.clipStart != null)
+    return { start: capture.clipStart ?? 0, end: capture.clipEnd ?? null, duration: capture.clipDuration };
+  if (capture && capture.start != null && capture.duration != null && Number.isFinite(+capture.duration) && +capture.duration > 0)
+    return { start: capture.start, end: capture.end ?? null, duration: capture.duration };
+  return null;
+}
+
 // ---------- BVH parsing + forward kinematics ----------
 export function parseBVH(text) {
   const tok = text.split(/\s+/).filter(Boolean);
@@ -222,7 +268,11 @@ export function captureFromBVH(bvh) {
 }
 
 // MediaPipe pose landmarker -> capture. Each input frame: {world:[33 x {x,y,z}], image:[33 x {x,y,z}], aspect} or null.
-export function captureFromMediaPipe(mpFrames, fps) {
+// `fps` is the sampling/target fps the frames were captured at. `clip` is the cutter interval descriptor
+// {start,end,duration} in SOURCE-video seconds; the frames already cover only that interval (timeline
+// restarts at 0). It is carried on the capture so captureToR6 uses the kept interval's length instead
+// of reverse-engineering it from the raw frame count.
+export function captureFromMediaPipe(mpFrames, fps, clip = null) {
   const frames = [];
   let last = null;
   for (const fr of mpFrames) {
@@ -248,7 +298,9 @@ export function captureFromMediaPipe(mpFrames, fps) {
   const firstGood = frames.find(Boolean);
   if (!firstGood) throw new Error("No person was detected in the video.");
   for (let k = 0; k < frames.length && !frames[k]; k++) frames[k] = firstGood;
-  return { source: "mediapipe", fps, frames, upAxis: [0, 1, 0] };
+  const cap = { source: "mediapipe", fps, frames, upAxis: [0, 1, 0] };
+  if (clip && typeof clip === "object" && Number.isFinite(+clip.duration) && +clip.duration > 0) cap.clip = normalizeClipRange(clip);
+  return cap;
 }
 
 // ---------- capture -> R6 animation ----------
@@ -539,19 +591,66 @@ function reducePoses(times, dense, roots, ease, tolDeg, tolPos, lift, minGap, gr
 
 /**
  * Convert a capture into an R6 animation.
- * opts: { fps=30, smoothing=0.6, tolerance=4 (deg; 0 = every frame), ease="Cubic"|"Linear",
+ * opts: { fps=30 (OUTPUT/target fps), smoothing=0.6, tolerance=4 (deg; 0 = every frame), ease="Cubic"|"Linear",
  *         rootMotion: "full"|"vertical"|"none", jumps=true, mirror=false, trimStart=0, trimEnd=null, cleanup=true, name }
+ * Clip interval: a capture from captureVideo carries `clip = {start,end,duration}` (source seconds; its frames
+ * are already the clipped samples at capture.fps, timeline restarted at 0). captureToR6 builds the output
+ * timeline from that interval: resampling at opts.fps, t from 0, duration = clip length. Without clip metadata
+ * (plain BVH / MediaPipe captures) trimStart/trimEnd select a window on the capture's own frame timeline.
+ * Invalid intervals are clamped (never NaN). Smoothing / key-reduction windows are always scaled by opts.fps.
  *  - the body is ALWAYS planted on the floor; it only leaves the floor in a detected jump (jumps=true and rootMotion != "none").
  */
 export function captureToR6(capture, opts = {}) {
   const o = { fps: 30, smoothing: 0.6, tolerance: 4, ease: "Cubic", rootMotion: "full", jumps: true, mirror: false, trimStart: 0, trimEnd: null, cleanup: true, detach: "all", name: "Animation", ...opts };
-  const srcFps = capture.fps; const srcN = capture.frames.length; const srcDur = (srcN - 1) / srcFps;
-  const t0 = Math.max(0, o.trimStart), t1 = Math.min(srcDur, o.trimEnd ?? srcDur);
-  const n = Math.max(2, Math.round((t1 - t0) * o.fps) + 1);
-  const sample = (t) => capture.frames[Math.min(srcN - 1, Math.max(0, Math.round(t * srcFps)))];
-  const fpsScale = o.fps / 30;
+  const srcFps = Number.isFinite(capture?.fps) && capture.fps > 0 ? capture.fps : 30;
+  const srcN = Array.isArray(capture?.frames) ? capture.frames.length : 0;
+  if (!srcN) throw new Error("captureToR6: capture has no frames");
+  const outFps = Number.isFinite(o.fps) && o.fps > 0 ? o.fps : 30;
+  const fpsScale = outFps / 30;
 
-  let pts = []; for (let i = 0; i < n; i++) pts.push(sample(t0 + i / o.fps));
+  // Resolve the kept interval once, from the clip descriptor when present and from trim opts otherwise.
+  // `sampleAt(t)` maps an output-relative time t in [0, D] (D = kept length in seconds, timeline at 0)
+  // to the nearest captured frame. Every later stage (root motion, foot lift, jumps, keys, duration)
+  // consumes only the resampled `pts` / the target-fps time grid below.
+  const meta = readCaptureClip(capture);
+  let rangeStart = 0, D;
+  let sampleAt;
+  const frameAt = (tau) => capture.frames[Math.min(srcN - 1, Math.max(0, Math.round(tau * srcFps)))];
+  if (meta) {
+    const metaStart = Number.isFinite(+meta.start) ? +meta.start : 0;
+    const metaDur = Number.isFinite(+meta.duration) && +meta.duration > 0 ? +meta.duration
+      : Number.isFinite(+meta.end) ? +meta.end - metaStart : srcN / srcFps;
+    const metaEnd = Number.isFinite(+meta.end) ? +meta.end : metaStart + metaDur;
+    const srcSpan = srcN / srcFps;
+    // A clip descriptor on a frame array that still spans the WHOLE source (much longer than the clip)
+    // asks us to SELECT the [start,end] window; otherwise the frames are already the clipped samples
+    // (the captureVideo -> captureFromMediaPipe contract) and the clip timeline restarts at 0.
+    const selectWindow = metaStart > 0 && srcSpan > metaDur + 2 / srcFps;
+    if (selectWindow) {
+      const tr = normalizeClipRange({ start: metaStart, end: metaEnd, full: Math.max(srcSpan, metaEnd), minDuration: 1 / outFps });
+      rangeStart = tr.start; D = tr.duration;
+      sampleAt = (t) => frameAt(rangeStart + t);
+    } else {
+      // The frames are the clip's samples: N samples at srcFps span at most N/f plus one sample
+      // interval of tail, so clamp a contradictory/garbage meta duration to what the frames support.
+      const baseDur = Math.min(Math.max(metaDur, 0), (srcN + 1) / srcFps);
+      const tr = normalizeClipRange({ start: o.trimStart ?? 0, end: o.trimEnd == null ? baseDur : o.trimEnd, full: baseDur, minDuration: 1 / outFps });
+      rangeStart = tr.start; D = tr.duration; // tr.start is an optional extra trim inside the clip
+      sampleAt = (t) => frameAt(rangeStart + t);
+    }
+  } else {
+    const srcDur = (srcN - 1) / srcFps; // timestamp of the last captured frame (legacy frame indexing)
+    const tr = normalizeClipRange({ start: o.trimStart ?? 0, end: o.trimEnd == null ? srcDur : o.trimEnd, full: srcDur, minDuration: 1 / outFps });
+    rangeStart = tr.start; D = tr.duration;
+    sampleAt = (t) => frameAt(rangeStart + t);
+  }
+
+  // Resample the kept interval at the OUTPUT (target) fps. Interior points sit on the exact 1/outFps
+  // grid; the final point is pinned to D so the timeline ends exactly at the interval length.
+  const n = Math.max(2, Math.round(D * outFps) + 1);
+  const timeAt = (i) => (i >= n - 1 ? D : i / outFps);
+
+  let pts = []; for (let i = 0; i < n; i++) pts.push(sampleAt(timeAt(i)));
   if (o.mirror) pts = pts.map(mirrorFrame);
   if (o.cleanup && capture.source !== "bvh") { pts = fixSwaps(pts); pts = medianPoints(pts, Math.max(1, Math.round(2 * fpsScale))); }
 
@@ -605,7 +704,7 @@ export function captureToR6(capture, opts = {}) {
       while (t - prev > Math.PI) t -= 2 * Math.PI; while (t - prev < -Math.PI) t += 2 * Math.PI;
       tw.push(t); prev = t;
     });
-    let twS = smoothScalars(tw, Math.max(2, sigma * 2), conf);
+    let twS = smoothScalars(tw, o.smoothing > 0 ? Math.max(2, sigma * 2) : 0, conf);
     const lim = TWIST_LIMIT[part];
     twS = twS.map((t) => Math.max(-lim, Math.min(lim, t)));
     dense[part] = solved.map((s, i) => q.mul(s[part].base, q.axisAngle([0, 1, 0], twS[i])));
@@ -640,7 +739,7 @@ export function captureToR6(capture, opts = {}) {
   const offs = {};
   for (const part of detachParts) {
     const raw = solved.map((s, i) => { const o3 = detachOffset(part, dense[part][i], s[part].reachVec, s[part].target); const l = v.len(o3); return l > 2.5 ? v.mul(o3, 2.5 / l) : o3; });
-    offs[part] = smoothVecs(raw, Math.max(sigma, 1));
+    offs[part] = smoothVecs(raw, o.smoothing > 0 ? Math.max(sigma, 1) : 0);
   }
   const offAt = (p, i) => (offs[p] ? offs[p][i] : [0, 0, 0]);
 
@@ -650,7 +749,8 @@ export function captureToR6(capture, opts = {}) {
   roots = plantRoots(roots, poses, lift);
 
   // shared key times, chosen for the eased interpolation; keys are at least ~2 frames apart
-  const times = dense.Torso.map((_, i) => +(i / o.fps).toFixed(5));
+  // shared key times on the target-fps grid; the last time is pinned to the clip interval length D
+  const times = dense.Torso.map((_, i) => +timeAt(i).toFixed(5));
   const ease = o.ease === "Linear" ? "Linear" : "Cubic";
   const idx = reducePoses(times, dense, roots, ease, o.tolerance, 0.06, lift, o.tolerance > 0 ? Math.max(2, Math.round(2 * fpsScale)) : 1, o.groundTol ?? 0.1, detachParts.length ? offs : null);
   const tracks = {};
