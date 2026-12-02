@@ -1,0 +1,86 @@
+{
+  "name": "@xort/cga",
+  "version": "0.1.0",
+  "description": "Computational geometry algorithms for JavaScript and TypeScript",
+  "main": "./dist/index.cjs",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test",
+    "test:coverage": "npm run build && node --experimental-test-coverage --test",
+    "dev": "vite --host 127.0.0.1",
+    "build:demo": "vite build",
+    "docs:dev": "vitepress dev docs",
+    "docs:build": "vitepress build docs",
+    "docs:preview": "vitepress preview docs",
+    "format": "node scripts/format.mjs --write",
+    "format:check": "node scripts/format.mjs",
+    "prepublishOnly": "npm run typecheck && npm test"
+  },
+  "private": false,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yszhao91/cga.js.git"
+  },
+  "author": "Zhao YS",
+  "keywords": [
+    "cga",
+    "cgajs",
+    "cga.js",
+    "计算几何库",
+    "webgl",
+    "threejs",
+    "compute geometry algorithm",
+    "MIT",
+    "开源",
+    "gis"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "decimal.js": "^10.6.0",
+    "earcut": "^3.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/earcut": "^3.0.0",
+    "prettier": "3.10.1",
+    "rollup": "4.69.2",
+    "rollup-plugin-dts": "6.5.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.1",
+    "vitepress": "2.0.0-alpha.21",
+    "vue": "3.5.46"
+  },
+  "module": "./dist/index.js",
+  "unpkg": "./build/@xort_cga.js",
+  "files": [
+    "dist",
+    "build",
+    "readme.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "sideEffects": false,
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

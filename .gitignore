@@ -1,0 +1,26 @@
+.DS_Store
+node_modules/
+.build/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
+demo-dist/
+root/
+/root/
+/out
+/out/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+/test/unit/coverage/
+dist
+dist/
+*/dist
+*/dist/
+# Editor directories and files
+.idea
+.vscode
+*.suo
+*.ntvs*
+*.njsproj
+*.sln 
+test
