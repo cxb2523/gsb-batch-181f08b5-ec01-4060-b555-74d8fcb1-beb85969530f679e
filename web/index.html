@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoAnime · R6 Motion Studio</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect x='5' y='1' width='6' height='4' fill='%23ccc'/><rect x='4' y='5' width='8' height='6' fill='%23e3263b'/><rect x='4' y='11' width='3.5' height='4' fill='%23e3263b'/><rect x='8.5' y='11' width='3.5' height='4' fill='%23e3263b'/></svg>">
+<link rel="stylesheet" href="css/style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">Ro<b>Anime</b></span><span class="tag">R6</span></div>
+  <div class="spacer"></div>
+  <span class="mono muted" id="clipTitle">Untitled · 0.00s</span>
+  <button class="btn ghost" id="btnHelp" title="Shortcuts">⌨ Shortcuts</button>
+  <button class="btn" id="btnSaveProject">Save project</button>
+  <button class="btn dark" id="btnQuickExport">Export .rbxmx</button>
+</header>
+
+<main class="layout">
+  <!-- ============ LEFT PANEL ============ -->
+  <aside class="side">
+    <div class="tabs">
+      <button class="tab active" data-tab="create">Create</button>
+      <button class="tab" data-tab="export">Export &amp; Roblox</button>
+    </div>
+
+    <section class="pane" id="pane-create">
+      <div class="drop" id="drop">
+        <input type="file" id="fileInput" accept="video/*,.gif,image/gif,.bvh,.json" hidden>
+        <div class="drop-icon">⤓</div>
+        <div class="drop-title">Drop a video or GIF here</div>
+        <div class="drop-sub">or a <b>.bvh</b> from RGBMocap · or a RoAnime <b>.json</b> project</div>
+        <button class="btn" id="btnBrowse">Browse…</button>
+        <form class="linkrow" id="linkForm" title="YouTube, Shorts and most video sites. Downloaded with yt-dlp into mocap/videos, then opens in the cutter.">
+          <input type="text" id="linkInput" placeholder="…or paste a YouTube / video link" autocomplete="off" spellcheck="false">
+          <button class="btn dark" id="linkGo" type="submit">Get</button>
+        </form>
+      </div>
+
+      <div class="group">
+        <label class="lbl">Video → motion engine</label>
+        <div class="seg" id="engineSeg">
+          <button data-engine="builtin" class="on">Built-in AI<small>instant · in browser</small></button>
+          <button data-engine="rgbmocap">RGBMocap<small>coming soon</small></button>
+        </div>
+        <div class="row tight" id="builtinOpts">
+          <label class="lbl inline">Model</label>
+          <select id="mpModel"><option value="lite">Lite (fast)</option><option value="full" selected>Full</option><option value="heavy">Heavy (best)</option></select>
+          <label class="lbl inline">FPS</label>
+          <select id="captureFps"><option>24</option><option selected>30</option><option>60</option></select>
+        </div>
+      </div>
+
+      <div class="progress hidden" id="progress">
+        <canvas id="progressCanvas" width="320" height="180"></canvas>
+        <div class="bar"><div id="progressBar"></div></div>
+        <div class="row"><span id="progressText" class="small">Analysing…</span><button class="btn small" id="btnCancel">Cancel</button></div>
+      </div>
+
+      <div class="group" id="rgbPanel">
+        <div class="row"><label class="lbl">RGBMocap inbox</label><span class="pill" id="inboxStatus">checking…</span></div>
+        <p class="small muted" id="rgbHelp">In RGBMocap use <b>File → Export… → BVH</b> and save into<br><code id="inboxPath">mocap/exports</code> <button class="link" id="btnCopyInbox">copy</button><br>New exports are converted to R6 automatically.</p>
+        <div class="row tight">
+          <label class="check"><input type="checkbox" id="autoImport" checked> Auto-import new exports</label>
+          <button class="btn small" id="btnLaunchMocap">Open RGBMocap</button>
+        </div>
+        <ul class="list" id="inboxList"></ul>
+      </div>
+
+      <div class="group">
+        <div class="row"><label class="lbl">Conversion</label><button class="btn small" id="btnReconvert" disabled>Re-apply</button></div>
+        <div class="field"><span>Smoothing</span><input type="range" id="optSmooth" min="0" max="1.5" step="0.05" value="0.6"><output id="optSmoothV">0.60</output></div>
+        <div class="field" title="Higher = fewer keyframes (smoother, less exact). 0 = every frame."><span>Fewer keys</span><input type="range" id="optTol" min="0" max="12" step="0.5" value="4"><output id="optTolV">4°</output></div>
+        <div class="field"><span>Transitions</span><select id="optEase"><option value="Cubic" selected>Smooth (Cubic ease)</option><option value="Linear">Linear</option></select></div>
+        <div class="field"><span>Root motion</span><select id="optRoot"><option value="vertical" selected>In place + jumps</option><option value="full">Move + jumps</option><option value="none">Fully in place</option></select></div>
+        <div class="field" title="Roblox style: slide the arm and leg blocks so the hands and feet land where the real ones are (e.g. a boxing guard at the chest)"><span>Detach limbs</span><select id="optDetach"><option value="all" selected>Arms + legs (Roblox style)</option><option value="arms">Arms only</option><option value="none">Off (attached)</option></select></div>
+        <div class="field" title="Tracks a sword (or stick, bat...) held in a fist from the hand's knuckles and adds a placeholder sword part that exports to Roblox"><span>Prop</span><select id="optProp"><option value="" selected>None</option><option value="right">Sword in right hand</option><option value="left">Sword in left hand</option></select></div>
+        <div class="field"><span>Output FPS</span><select id="optFps"><option>24</option><option selected>30</option><option>60</option></select></div>
+        <div class="field"><span>Trim (s)</span><input type="number" id="optTrimA" step="0.1" min="0" value="0"><input type="number" id="optTrimB" step="0.1" min="0" placeholder="end"></div>
+        <label class="check" title="The body is always planted on the floor. With this on, it only leaves the floor when the video shows a real jump."><input type="checkbox" id="optJumps" checked> Allow real jumps (otherwise always on the floor)</label>
+        <label class="check" title="Repair left/right swaps and single-frame tracking spikes from video"><input type="checkbox" id="optCleanup" checked> Clean tracking glitches</label>
+        <label class="check"><input type="checkbox" id="optMirror"> Mirror left/right</label>
+      </div>
+
+      <div class="group">
+        <label class="lbl">Clips</label>
+        <ul class="list" id="clipList"><li class="muted small">No clips yet — drop a video or a BVH.</li></ul>
+      </div>
+    </section>
+
+    <section class="pane hidden" id="pane-export">
+      <div class="group">
+        <div class="field"><span>Name</span><input type="text" id="animName" value="Animation"></div>
+        <div class="field"><span>Priority</span><select id="animPriority"><option>Idle</option><option>Movement</option><option selected>Action</option><option>Action2</option><option>Action3</option><option>Action4</option><option>Core</option></select></div>
+        <div class="field"><span>Length (s)</span><input type="number" id="animLength" step="0.05" min="0.05"></div>
+        <label class="check"><input type="checkbox" id="animLoop"> Looped</label>
+      </div>
+      <div class="group">
+        <button class="btn dark wide" id="btnRbxmx">Download KeyframeSequence (.rbxmx)</button>
+        <button class="btn wide" id="btnSaveServer">Save .rbxmx + .lua to exports/ folder</button>
+        <button class="btn wide" id="btnLua">Copy Lua (Studio command bar)</button>
+        <button class="btn wide" id="btnProject">Download project (.json)</button>
+        <p class="small muted" id="exportMsg"></p>
+      </div>
+      <div class="group howto">
+        <label class="lbl">Getting it into Roblox Studio</label>
+        <ol class="small">
+          <li><b>.rbxmx:</b> In Studio, right-click your R6 rig → <i>Insert from File…</i> → pick the file. Move the <i>KeyframeSequence</i> into the rig's <i>AnimSaves</i>.</li>
+          <li>Or <b>Lua:</b> select your rig, paste into the <i>Command Bar</i>, press Enter.</li>
+          <li>Open the <b>Animation Editor</b> on the rig → ⋯ → <i>Load</i> → your animation → <i>Publish to Roblox</i> to get an asset ID.</li>
+          <li>Events become <i>KeyframeMarkers</i>: use <code>track:GetMarkerReachedSignal("HitboxActive")</code> in scripts.</li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="inspector" id="inspector">
+      <div class="row"><b id="insTitle">Nothing selected</b><span class="small muted" id="insSub">Click a body part</span></div>
+      <div id="insBody" class="hidden">
+        <div class="field"><span>Rotate X</span><input type="number" id="insRX" step="1"><span>Y</span><input type="number" id="insRY" step="1"><span>Z</span><input type="number" id="insRZ" step="1"></div>
+        <div class="field" id="insPosRow"><span>Move X</span><input type="number" id="insPX" step="0.05"><span>Y</span><input type="number" id="insPY" step="0.05"><span>Z</span><input type="number" id="insPZ" step="0.05"></div>
+        <div class="row tight">
+          <select id="insEase" title="Transition from this key to the next"><option value="Cubic">Smooth</option><option>Linear</option><option>Constant</option></select>
+          <button class="btn small" id="btnKey" title="K">◆ Key part</button>
+          <button class="btn small" id="btnKeyAll" title="Shift+K">◆ Key all</button>
+          <button class="btn small" id="btnDelKey" title="Delete">Delete key</button>
+          <button class="btn small" id="btnResetPart" title="Reset part to rest">Reset</button>
+        </div>
+      </div>
+    </section>
+  </aside>
+
+  <!-- ============ VIEWPORT + TIMELINE ============ -->
+  <section class="stage">
+    <div class="viewport" id="viewport">
+      <div class="vp-tools">
+        <button class="btn small on" id="modeRotate" title="E">⟳ Rotate</button>
+        <button class="btn small" id="modeMove" title="W">✥ Move (torso)</button>
+        <button class="btn small" id="btnSpace" title="Gizmo space">Local</button>
+        <button class="btn small" id="btnRef" title="Show reference video">🎞 Reference</button>
+        <button class="btn small" id="btnFrame" title="F">Frame</button>
+        <button class="btn small" id="btnFixGround" title="Lift the body wherever it goes through the floor and plant hovering feet">🦶 Fix ground</button>
+        <button class="btn small" id="btnSword" title="Add / remove a placeholder sword in the right hand (Shift+click: left hand). Click the sword to rotate it.">🗡 Sword</button>
+        <button class="btn small" id="btnSmooth" title="Smooth the selected part (or every part if nothing is selected)">〰 Smooth</button>
+        <button class="btn small" id="btnSimplify" title="Re-pick fewer keyframes with smooth transitions (uses the 'Fewer keys' slider)">✂ Fewer keys</button>
+      </div>
+      <div class="refbox" id="refBox">
+        <div class="refbar" id="refBar" title="Drag to move · double-click to reset"><span>⠿ Reference video</span><button id="refClose" title="Hide">✕</button></div>
+        <video id="refVideo" class="ref hidden" muted playsinline></video>
+        <div class="refgrip" id="refGrip" title="Drag to resize"></div>
+      </div>
+      <div class="vp-empty" id="vpEmpty">Drop a video anywhere to start</div>
+    </div>
+
+    <div class="transport">
+      <button class="icon" id="btnStart" title="Home">⏮</button>
+      <button class="icon play" id="btnPlay" title="Space">▶</button>
+      <button class="icon" id="btnEnd" title="End">⏭</button>
+      <input type="range" id="scrub" min="0" max="1" step="0.0001" value="0">
+      <span class="mono" id="timeText">0.00s · f0</span>
+      <select id="speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+      <button class="icon on" id="btnLoopPlay" title="Loop playback">⟲</button>
+    </div>
+
+    <div class="timeline">
+      <div class="tl-head">
+        <span class="tl-title">TIMELINE</span><span class="mono muted" id="tlStats">0 keys · 0 events</span>
+        <div class="spacer"></div>
+        <span class="small muted">Add event:</span>
+        <button class="ev" data-ev="HitboxActive"><i style="--c:#e0413a"></i>HitboxActive</button>
+        <button class="ev" data-ev="VFX_Trigger"><i style="--c:#1f8fc9"></i>VFX_Trigger</button>
+        <button class="ev" data-ev="Footstep"><i style="--c:#2e9e5b"></i>Footstep</button>
+        <button class="ev" data-ev="Sound"><i style="--c:#c9921f"></i>Sound</button>
+        <button class="ev" data-ev="custom"><i style="--c:#8a63d2"></i>Custom…</button>
+        <input type="range" id="tlZoom" min="1" max="12" step="0.25" value="1" title="Zoom (Ctrl+wheel)">
+      </div>
+      <div class="tl-body"><canvas id="tl"></canvas></div>
+    </div>
+  </section>
+</main>
+
+<dialog id="helpDlg">
+  <h3>Shortcuts</h3>
+  <table class="small">
+    <tr><td><kbd>Space</kbd></td><td>Play / pause</td></tr>
+    <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>Previous / next frame (<kbd>Shift</kbd>: previous / next key)</td></tr>
+    <tr><td><kbd>Home</kbd> <kbd>End</kbd></td><td>Go to start / end</td></tr>
+    <tr><td><kbd>E</kbd> / <kbd>W</kbd></td><td>Rotate / move gizmo</td></tr>
+    <tr><td><kbd>K</kbd> / <kbd>Shift+K</kbd></td><td>Key selected part / key all parts</td></tr>
+    <tr><td><kbd>Delete</kbd></td><td>Delete selected key or event</td></tr>
+    <tr><td><kbd>Ctrl+C</kbd> / <kbd>Ctrl+V</kbd></td><td>Copy / paste the whole pose at the playhead</td></tr>
+    <tr><td><kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Y</kbd></td><td>Undo / redo</td></tr>
+    <tr><td><kbd>F</kbd></td><td>Frame the character</td></tr>
+    <tr><td>Timeline</td><td>Drag diamonds to retime · double-click a row to add a key · double-click an event to rename · Ctrl+wheel to zoom</td></tr>
+  </table>
+  <form method="dialog"><button class="btn">Close</button></form>
+</dialog>
+<dialog id="trimDlg" class="trim">
+  <div class="row"><b>Cut the video</b><span class="small muted mono" id="trimName"></span></div>
+  <div class="trim-view"><video id="trimVideo" playsinline muted preload="auto"></video></div>
+  <canvas id="trimCanvas" height="64"></canvas>
+  <div class="row trim-controls">
+    <div class="row tight" style="margin:0">
+      <button class="btn small" id="trimPlay" title="Space">▶ Play selection</button>
+      <button class="btn small" id="trimSetIn" title="I">[ Set start</button>
+      <button class="btn small" id="trimSetOut" title="O">Set end ]</button>
+      <button class="btn small" id="trimReset">Reset</button>
+    </div>
+    <span class="mono small" id="trimInfo"></span>
+  </div>
+  <p class="small muted">Drag the yellow handles (or press <kbd>I</kbd>/<kbd>O</kbd> at the playhead) to keep only the move you want. Shorter clips analyse faster.</p>
+  <div class="row">
+    <span class="small muted" id="trimEngine"></span>
+    <div class="row tight" style="margin:0"><button class="btn" id="trimCancel">Cancel</button><button class="btn dark" id="trimGo">Generate animation</button></div>
+  </div>
+</dialog>
+<div class="toast hidden" id="toast"></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

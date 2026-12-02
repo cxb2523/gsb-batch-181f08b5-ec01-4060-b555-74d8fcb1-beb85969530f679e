@@ -1,0 +1,30 @@
+# Your own media and results (never committed)
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.gif
+mocap/videos/
+mocap/exports/*
+!mocap/exports/.gitkeep
+exports/*
+!exports/.gitkeep
+mocap/install.log
+*.log
+
+# RGBMocap is installed separately (mocap/RGBMocap is an optional local link to it)
+mocap/RGBMocap
+
+# Local tool / editor settings
+.claude/
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+node_modules/
+Thumbnail_*.png
+
+# OS junk
+Thumbs.db
+desktop.ini
+.DS_Store
